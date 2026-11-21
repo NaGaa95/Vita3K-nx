@@ -17,8 +17,13 @@
 
 #include <util/log.h>
 
+#include <mutex>
+
 
 namespace {
+
+std::mutex s_cpu_boost_mutex;
+unsigned s_cpu_boost_holders = 0;
 
 constexpr int32_t IDEAL_CORE_DONT_CARE = -1;
 #ifdef __SWITCH2__
@@ -209,17 +214,27 @@ void switch_apply_guest_thread_priority(int vita_priority) {
 }
 
 SwitchCpuBoost::SwitchCpuBoost(const char *what) {
-    const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+    const std::lock_guard lock(s_cpu_boost_mutex);
+    const Result rc = s_cpu_boost_holders == 0 ? appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad) : 0;
     m_held = R_SUCCEEDED(rc);
-    if (m_held)
+    if (m_held) {
+        ++s_cpu_boost_holders;
         LOG_INFO("[switch] CPU boost held for {}", what);
-    else
+    } else {
         LOG_WARN("Could not boost the CPU for {} (rc=0x{:X})", what, rc);
+    }
 }
 
 SwitchCpuBoost::~SwitchCpuBoost() {
-    if (m_held)
-        appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    if (!m_held)
+        return;
+
+    const std::lock_guard lock(s_cpu_boost_mutex);
+    if (--s_cpu_boost_holders == 0) {
+        const Result rc = appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+        if (R_FAILED(rc))
+            LOG_WARN("Could not restore normal CPU mode (rc=0x{:X})", rc);
+    }
 }
 
 #endif

@@ -43,15 +43,17 @@ void switch_apply_guest_thread_priority(int vita_priority);
 // guest gets, a spinning thread starves every lower-priority one outright.
 int switch_mapped_guest_priority(int vita_priority);
 
-// Holds Horizon's FastLoad boost for a phase that is CPU bound and draws
-// nothing. It raises the CPU clock and drops the GPU to its minimum, so it must
-// never cover a phase that renders the game.
+// Holds Horizon FastLoad for a CPU-bound phase. Multiple users can hold it
+// at once, including the optional Switch 2 gameplay boost.
 class SwitchCpuBoost {
 public:
     explicit SwitchCpuBoost(const char *what);
     ~SwitchCpuBoost();
     SwitchCpuBoost(const SwitchCpuBoost &) = delete;
     SwitchCpuBoost &operator=(const SwitchCpuBoost &) = delete;
+#ifdef __SWITCH2__
+    bool is_active() const { return m_held; }
+#endif
 
 private:
     bool m_held = false;

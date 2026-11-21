@@ -17,19 +17,33 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-#pragma once
-
 #include <overlay/controls.h>
 #include <overlay/overlay.h>
 
 #include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace overlay {
+
+enum QuickMenuEntry {
+    QUICK_MENU_RESUME,
+#ifdef __SWITCH2__
+    QUICK_MENU_CPU_BOOST,
+#endif
+    QUICK_MENU_FRAME_GEN,
+    QUICK_MENU_VIRTUAL_MOUSE,
+    QUICK_MENU_TROPHIES,
+    QUICK_MENU_CHEATS,
+    QUICK_MENU_SETTINGS,
+    QUICK_MENU_LAUNCHER,
+    QUICK_MENU_EXIT,
+    QUICK_MENU_COUNT,
+};
 
 // One row of the Switch quick menu's generic list screen. The frontend owns all
 // semantics; this is only what has to be drawn.
@@ -39,10 +53,11 @@ struct list_row {
     std::string value; ///< optional right-aligned value
     std::string icon_path; ///< optional host path to a PNG
     bool dimmed = false;
+    std::optional<bool> toggle;
 };
 
 struct pause_overlay : public overlay {
-    static constexpr int k_menu_entries = 8;
+    static constexpr int k_menu_entries = QUICK_MENU_COUNT;
     static constexpr int k_list_visible_rows = 5;
 
     pause_overlay();
@@ -56,6 +71,9 @@ struct pause_overlay : public overlay {
         int virtual_mouse = 0);
     void set_switch_menu_selection(int selected);
     void set_switch_menu_lsfg(bool available, bool enabled);
+#ifdef __SWITCH2__
+    void set_switch_menu_cpu_boost(bool enabled);
+#endif
     // 0 off, 1 stick, 2 Joy-Con mouse (Switch 2).
     void set_switch_menu_virtual_mouse(int mode);
     // Only the colour: a game with no cheat file greys the entry out, like frame generation.
@@ -63,20 +81,35 @@ struct pause_overlay : public overlay {
 
     // Generic list screen, used for the trophy browser and the in-game settings.
     // Passing an empty row vector returns to the quick menu.
-    void set_list(const std::string &title, const std::string &subtitle,
-        std::vector<list_row> rows, int selected);
+    void set_list(const std::string &title, std::vector<list_row> rows, int selected);
     void set_list_selection(int selected);
     // Drawn on the title row, so it stays put while the list scrolls. Cleared by set_list().
     void set_list_status(const std::string &text);
     void close_list();
 
 private:
+    struct toggle_indicator {
+        rounded_rect track;
+        rounded_rect knob;
+
+        void set(int16_t right, int16_t center, bool enabled, bool dimmed = false);
+        void draw(compiled_resource &result);
+    };
+
+    struct menu_slot {
+        label name;
+        label value;
+        toggle_indicator indicator;
+        std::optional<bool> toggle;
+    };
+
     struct list_slot {
         rounded_rect highlight;
         image_view icon;
         label primary;
         label secondary;
         label value;
+        toggle_indicator indicator;
         bool icon_bound = false;
     };
 
@@ -85,7 +118,7 @@ private:
     rounded_rect m_selection;
     label m_title_label;
     label m_subtitle_label;
-    std::array<label, k_menu_entries> m_menu_labels;
+    std::array<menu_slot, k_menu_entries> m_menu_slots;
 
     std::array<list_slot, k_list_visible_rows> m_list_slots;
     // Decoded icons live here for as long as this overlay does. The overlay
@@ -103,15 +136,14 @@ private:
     mutable std::mutex m_mutex;
     bool m_switch_menu = false;
     bool m_list_mode = false;
-    bool m_lsfg_available = false;
-    int m_virtual_mouse = 0;
-    bool m_lsfg_enabled = false;
     int m_selected = 0;
     int m_list_selected = 0;
     int m_list_top = 0;
 
     void layout();
     void layout_list();
+    void update_frame_generation(bool available, bool enabled);
+    void update_virtual_mouse(int mode);
     void refresh_elements();
     void rebuild_list_slots();
     void clamp_list_scroll();
@@ -128,9 +160,9 @@ private:
     static constexpr int16_t k_menu_first_item_y = 54;
     static constexpr int16_t k_menu_item_stride = 38;
     static constexpr uint16_t k_menu_card_h =
-        k_menu_first_item_y + k_menu_entries * k_menu_item_stride + 48;
+        k_menu_first_item_y + k_menu_entries * k_menu_item_stride + 12;
     static constexpr uint16_t k_list_card_w = 860;
-    static constexpr uint16_t k_list_card_h = 476;
+    static constexpr uint16_t k_list_card_h = 428;
     static constexpr uint16_t k_list_row_h = 72;
     static constexpr size_t k_icon_cache_max = 256;
 };

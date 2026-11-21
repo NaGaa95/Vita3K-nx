@@ -1228,18 +1228,7 @@ private:
 // ---------------------------------------------------------------------------
 
 // Entries of the top-level quick menu, in the order pause_overlay draws them.
-enum QuickMenuEntry {
-    QUICK_MENU_RESUME = 0,
-    QUICK_MENU_FRAME_GEN,
-    QUICK_MENU_VIRTUAL_MOUSE,
-    QUICK_MENU_TROPHIES,
-    QUICK_MENU_CHEATS,
-    QUICK_MENU_SETTINGS,
-    QUICK_MENU_LAUNCHER,
-    QUICK_MENU_EXIT,
-};
-static_assert(overlay::pause_overlay::k_menu_entries == QUICK_MENU_EXIT + 1,
-    "quick menu entry list and pause_overlay label count disagree");
+using enum overlay::QuickMenuEntry;
 
 enum class QuickMenuScreen {
     Menu,
@@ -1409,10 +1398,6 @@ static std::vector<const char *> supported_screen_filters(EmuEnvState &emuenv) {
     return filters;
 }
 
-static const char *on_off(bool value) {
-    return value ? "On" : "Off";
-}
-
 static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuenv) {
     static constexpr std::array<const char *, 4> detail_names = {
         "Minimum", "Low", "Medium", "Maximum"
@@ -1428,17 +1413,17 @@ static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuen
     rows[LIVE_SCREEN_FILTER].primary = "Screen filter";
     rows[LIVE_SCREEN_FILTER].value = cc.screen_filter.empty() ? "None" : cc.screen_filter;
     rows[LIVE_VSYNC].primary = "VSync";
-    rows[LIVE_VSYNC].value = on_off(cc.v_sync);
+    rows[LIVE_VSYNC].toggle = cc.v_sync;
     rows[LIVE_STRETCH].primary = "Stretch to screen";
-    rows[LIVE_STRETCH].value = on_off(cc.stretch_the_display_area);
+    rows[LIVE_STRETCH].toggle = cc.stretch_the_display_area;
     rows[LIVE_FPS_HACK].primary = "FPS hack";
-    rows[LIVE_FPS_HACK].value = on_off(cc.fps_hack);
+    rows[LIVE_FPS_HACK].toggle = cc.fps_hack;
     rows[LIVE_SURFACE_SYNC].primary = "Disable surface sync";
-    rows[LIVE_SURFACE_SYNC].value = on_off(cc.disable_surface_sync);
+    rows[LIVE_SURFACE_SYNC].toggle = cc.disable_surface_sync;
     rows[LIVE_AUDIO_VOLUME].primary = "Audio volume";
     rows[LIVE_AUDIO_VOLUME].value = fmt::format("{}%", cc.audio_volume);
     rows[LIVE_PERF_OVERLAY].primary = "Performance overlay";
-    rows[LIVE_PERF_OVERLAY].value = on_off(emuenv.cfg.performance_overlay);
+    rows[LIVE_PERF_OVERLAY].toggle = emuenv.cfg.performance_overlay;
 
     const int detail = std::clamp(emuenv.cfg.performance_overlay_detail, 0,
         static_cast<int>(detail_names.size()) - 1);
@@ -1541,7 +1526,7 @@ static std::vector<overlay::list_row> build_cheat_rows(EmuEnvState &emuenv, cons
     const bool bundled = !file.path.empty() && file.path.parent_path() == emuenv.bundled_cheat_path;
     master_row.secondary = file.header.empty() ? fs_utils::path_to_utf8(file.path.filename()) : file.header;
     master_row.secondary += bundled ? "    Built-in database" : "    From the cheats folder on the SD card";
-    master_row.value = on_off(master);
+    master_row.toggle = master;
     rows.push_back(std::move(master_row));
 
     for (const auto &cheat : file.cheats) {
@@ -1550,7 +1535,7 @@ static std::vector<overlay::list_row> build_cheat_rows(EmuEnvState &emuenv, cons
         row.secondary = fmt::format("{} code line{}", cheat.lines.size(), cheat.lines.size() == 1 ? "" : "s");
         if (cheat.broken)
             row.secondary += "    Could not be applied, see the log";
-        row.value = on_off(cheat.enabled);
+        row.toggle = cheat.enabled;
         row.dimmed = !master || cheat.broken;
         rows.push_back(std::move(row));
     }
@@ -1602,7 +1587,8 @@ static void hide_switch_quick_menu(app::AppSessionController &controller,
 
 // Per-game boot + event loop. Mirrors main_android.cpp's SDL_main body without
 // the JNI/IME plumbing.
-SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
+SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
+    [[maybe_unused]] bool keep_cpu_boost) {
     SwitchRunResult result{};
     result.title_id = title_id;
     // After the last consoleExit, which resets the stderr device libnx owns.
@@ -1629,6 +1615,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
 
     do {
         relaunch_requested = false;
+#ifdef __SWITCH2__
+        std::optional<SwitchCpuBoost> game_boost;
+        if (keep_cpu_boost)
+            game_boost.emplace("gameplay");
+        const auto boost_active = [&] { return game_boost && game_boost->is_active(); };
+#endif
         SwitchFrameHost frame_host(nwindow);
         std::optional<AppLaunchRequest> pending_launch_request;
 
@@ -1873,6 +1865,10 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                     quick_menu_overlay = show_switch_quick_menu(
                         *emuenv, *session_controller, touch_tracker, quick_menu_selection,
                         virtual_mouse.menu_mode());
+#ifdef __SWITCH2__
+                    if (quick_menu_overlay)
+                        quick_menu_overlay->set_switch_menu_cpu_boost(boost_active());
+#endif
                     quick_menu_open = static_cast<bool>(quick_menu_overlay);
                 }
             } else if (quick_menu_open) {
@@ -1909,16 +1905,17 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                         quick_menu_overlay->close_list();
                 };
                 const auto refresh_settings_rows = [&] {
-                    if (quick_menu_overlay)
+                    if (quick_menu_overlay) {
                         quick_menu_overlay->set_list("Settings",
-                            "A / Left / Right: change    B: back    Changes last until the game closes",
                             build_live_setting_rows(*emuenv), quick_menu_list_selection);
+                        quick_menu_overlay->set_list_status("This session");
+                    }
                 };
                 const auto refresh_cheat_rows = [&] {
                     cheat_view = cheat::snapshot(emuenv->cheat);
                     if (!quick_menu_overlay)
                         return;
-                    quick_menu_overlay->set_list("Cheats", "A: toggle    B: back    Y: save",
+                    quick_menu_overlay->set_list("Cheats",
                         build_cheat_rows(*emuenv, cheat_view), quick_menu_list_selection);
                     quick_menu_overlay->set_list_status(cheats_dirty ? "Unsaved changes" : "Saved");
                 };
@@ -1976,7 +1973,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                         quick_menu_screen = QuickMenuScreen::TrophyGroups;
                         quick_menu_list_selection = trophy_group_selection;
                         if (quick_menu_overlay)
-                            quick_menu_overlay->set_list("Trophies", "A: open    B: back",
+                            quick_menu_overlay->set_list("Trophies",
                                 build_trophy_group_rows(trophy_groups), quick_menu_list_selection);
                         break;
                     default:
@@ -2023,6 +2020,16 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                                 quick_menu_overlay->set_switch_menu_virtual_mouse(
                                     virtual_mouse.menu_mode());
                             break;
+#ifdef __SWITCH2__
+                        case QUICK_MENU_CPU_BOOST:
+                            if (boost_active())
+                                game_boost.reset();
+                            else
+                                game_boost.emplace("gameplay");
+                            if (quick_menu_overlay)
+                                quick_menu_overlay->set_switch_menu_cpu_boost(boost_active());
+                            break;
+#endif
                         case QUICK_MENU_TROPHIES:
                             // Guest threads are suspended by the Menu pause
                             // reason, so the guest IO layer is safe to touch.
@@ -2031,7 +2038,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                             quick_menu_list_selection = 0;
                             quick_menu_screen = QuickMenuScreen::TrophyGroups;
                             if (quick_menu_overlay)
-                                quick_menu_overlay->set_list("Trophies", "A: open    B: back",
+                                quick_menu_overlay->set_list("Trophies",
                                     build_trophy_group_rows(trophy_groups), 0);
                             break;
                         case QUICK_MENU_CHEATS:
@@ -2064,9 +2071,8 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                         quick_menu_screen = QuickMenuScreen::TrophyList;
                         if (quick_menu_overlay) {
                             const auto &group = trophy_groups[static_cast<size_t>(trophy_group_selection)];
-                            quick_menu_overlay->set_list(group.title,
-                                fmt::format("{} of {} earned    B: back", group.unlocked, group.total),
-                                build_trophy_rows(group), 0);
+                            quick_menu_overlay->set_list(group.title, build_trophy_rows(group), 0);
+                            quick_menu_overlay->set_list_status(fmt::format("{} of {} earned", group.unlocked, group.total));
                         }
                         break;
 
@@ -2178,11 +2184,16 @@ int main(int argc, char *argv[]) {
     // memory pool, no Vulkan, no threads) so nothing heavyweight survives the
     // envSetNextLoad chainload back to the launcher.
     bool install_mode = false;
+    bool keep_cpu_boost = false;
     std::string return_path;
     for (int i = 1; i < argc; i++) {
         const std::string argument = argv[i];
         if (argument == "--install") {
             install_mode = true;
+#ifdef __SWITCH2__
+        } else if (argument == "--cpu-boost") {
+            keep_cpu_boost = true;
+#endif
         } else if (argument == "--return" && i + 1 < argc) {
             return_path = argv[++i];
         }
@@ -2292,7 +2303,7 @@ int main(int argc, char *argv[]) {
     SwitchRunResult run_result{};
     if (!title_id.empty()) {
         NWindow *nwindow = nwindowGetDefault();
-        run_result = run_game(title_id, nwindow);
+        run_result = run_game(title_id, nwindow, keep_cpu_boost);
         exit_code = run_result.exit_code;
     }
 

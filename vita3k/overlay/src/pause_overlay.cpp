@@ -33,7 +33,31 @@ constexpr color4f k_text_dim = { 0.627f, 0.627f, 0.627f, 1.f };
 constexpr color4f k_text_disabled = { 0.42f, 0.42f, 0.42f, 1.f };
 constexpr color4f k_value = { 1.f, 0.84f, 0.47f, 1.f };
 constexpr color4f k_transparent = { 0.f, 0.f, 0.f, 0.f };
+constexpr int16_t k_toggle_w = 36;
 } // namespace
+
+void pause_overlay::toggle_indicator::set(int16_t right, int16_t center, bool enabled, bool dimmed) {
+    constexpr int16_t height = 20, inset = 3, knob_size = height - 2 * inset;
+    const int16_t left = right - k_toggle_w;
+    const int16_t top = center - height / 2;
+    track.set_pos(left, top);
+    track.set_size(k_toggle_w, height);
+    track.border_radius = height / 2;
+    track.back_color = enabled
+        ? color4f{ 0.29f, 0.61f, 0.87f, dimmed ? 0.45f : 1.f }
+        : color4f{ 0.23f, 0.27f, 0.32f, 1.f };
+    knob.set_pos(enabled ? right - inset - knob_size : left + inset, top + inset);
+    knob.set_size(knob_size, knob_size);
+    knob.border_radius = knob_size / 2;
+    knob.back_color = dimmed ? k_text_disabled : color4f{ 0.96f, 0.98f, 1.f, 1.f };
+    track.refresh();
+    knob.refresh();
+}
+
+void pause_overlay::toggle_indicator::draw(compiled_resource &result) {
+    result.add(track.get_compiled());
+    result.add(knob.get_compiled());
+}
 
 pause_overlay::pause_overlay() {
     visible = true;
@@ -62,23 +86,34 @@ pause_overlay::pause_overlay() {
     m_subtitle_label.align_text(overlay_element::center);
 
     constexpr std::array<const char *, k_menu_entries> menu_text = {
-        "Resume game",
-        "Frame generation: unavailable",
-        "Virtual mouse: Off",
+        "Resume Game",
+#ifdef __SWITCH2__
+        "CPU Boost",
+#endif
+        "Frame generation",
+        "Virtual mouse",
         "Trophies",
         "Cheats",
         "Settings",
         "Return to launcher",
         "Exit emulator",
     };
-    for (size_t i = 0; i < m_menu_labels.size(); ++i) {
-        auto &entry = m_menu_labels[i];
-        entry.fore_color = k_text;
-        entry.back_color = k_transparent;
-        entry.set_font(default_font_name, 14);
-        entry.set_text(menu_text[i]);
-        entry.align_text(overlay_element::center);
+    for (size_t i = 0; i < m_menu_slots.size(); ++i) {
+        auto &entry = m_menu_slots[i];
+        entry.name.fore_color = k_text;
+        entry.name.back_color = k_transparent;
+        entry.name.set_font(default_font_name, 14);
+        entry.name.set_text(menu_text[i]);
+        entry.value.fore_color = k_text_dim;
+        entry.value.back_color = k_transparent;
+        entry.value.set_font(default_font_name, 12);
+        entry.value.align_text(overlay_element::right);
     }
+    update_frame_generation(false, false);
+    update_virtual_mouse(0);
+#ifdef __SWITCH2__
+    m_menu_slots[QUICK_MENU_CPU_BOOST].toggle = false;
+#endif
 
     for (auto &slot : m_list_slots) {
         slot.highlight.back_color = { 0.20f, 0.42f, 0.62f, 0.92f };
@@ -142,13 +177,18 @@ void pause_overlay::layout() {
     m_selection.set_pos(static_cast<int16_t>(card_x + 24),
         static_cast<int16_t>(card_y + first_item_y + m_selected * item_stride));
     m_selection.set_size(static_cast<uint16_t>(card_w - 48), 32);
-    for (size_t i = 0; i < m_menu_labels.size(); ++i) {
-        m_menu_labels[i].set_pos(static_cast<int16_t>(card_x + 24),
-            static_cast<int16_t>(card_y + first_item_y + static_cast<int>(i) * item_stride + 3));
-        m_menu_labels[i].set_size(static_cast<uint16_t>(card_w - 48), 26);
+    const int16_t left = card_x + 38;
+    const int16_t right = card_x + card_w - 38;
+    for (size_t i = 0; i < m_menu_slots.size(); ++i) {
+        auto &entry = m_menu_slots[i];
+        const int16_t y = card_y + first_item_y + static_cast<int16_t>(i) * item_stride;
+        entry.name.set_pos(left, y + 3);
+        entry.name.set_size((right - left) * 3 / 5, 26);
+        entry.value.set_pos(left, y + 5);
+        entry.value.set_size(right - left - (entry.toggle ? k_toggle_w + 10 : 0), 24);
+        if (entry.toggle)
+            entry.indicator.set(right, y + 16, *entry.toggle);
     }
-    m_subtitle_label.set_pos(card_x, static_cast<int16_t>(card_y + card_h - 35));
-    m_subtitle_label.set_size(card_w, 22);
 }
 
 int pause_overlay::scrolled_top(int selected, int top) const {
@@ -210,8 +250,6 @@ void pause_overlay::layout_list() {
 
     m_title_label.set_pos(card_x, static_cast<int16_t>(card_y + 14));
     m_title_label.set_size(k_list_card_w, 26);
-    m_subtitle_label.set_pos(card_x, static_cast<int16_t>(card_y + k_list_card_h - 32));
-    m_subtitle_label.set_size(k_list_card_w, 22);
 
     m_list_empty_label.set_pos(card_x, static_cast<int16_t>(card_y + k_list_card_h / 2 - 12));
     m_list_empty_label.set_size(k_list_card_w, 26);
@@ -289,6 +327,10 @@ void pause_overlay::rebuild_list_slots() {
         slot.secondary.fore_color = row.dimmed ? k_text_disabled : k_text_dim;
         slot.value.set_text(row.value);
         slot.value.fore_color = row.dimmed ? k_text_disabled : k_value;
+        if (row.toggle) {
+            const int16_t right = slot.highlight.x + slot.highlight.w - 14;
+            slot.indicator.set(right, slot.highlight.y + slot.highlight.h / 2, *row.toggle, row.dimmed);
+        }
 
         const image_info *icon = row.icon_path.empty() ? nullptr : cached_icon(row.icon_path);
         slot.icon_bound = icon != nullptr;
@@ -304,8 +346,10 @@ void pause_overlay::refresh_elements() {
     m_selection.refresh();
     m_title_label.refresh();
     m_subtitle_label.refresh();
-    for (auto &entry : m_menu_labels)
-        entry.refresh();
+    for (auto &entry : m_menu_slots) {
+        entry.name.refresh();
+        entry.value.refresh();
+    }
     if (!m_list_mode)
         return;
     m_list_empty_label.refresh();
@@ -321,11 +365,18 @@ void pause_overlay::refresh_elements() {
     }
 }
 
-static const char *virtual_mouse_label(int mode) {
+void pause_overlay::update_frame_generation(bool available, bool enabled) {
+    auto &entry = m_menu_slots[QUICK_MENU_FRAME_GEN];
+    entry.toggle = available ? std::optional{ enabled } : std::nullopt;
+    entry.name.fore_color = available ? k_text : k_text_disabled;
+    entry.value.set_text(available ? "" : "Unavailable");
+}
+
+void pause_overlay::update_virtual_mouse(int mode) {
+    auto &entry = m_menu_slots[QUICK_MENU_VIRTUAL_MOUSE];
+    entry.toggle = mode != 0;
 #ifdef __SWITCH2__
-    return mode == 2 ? "Virtual mouse: Mouse" : mode ? "Virtual mouse: Joystick" : "Virtual mouse: Off";
-#else
-    return mode ? "Virtual mouse: On" : "Virtual mouse: Off";
+    entry.value.set_text(mode == 2 ? "Joy-Con mouse" : mode == 1 ? "Joystick" : "");
 #endif
 }
 
@@ -336,18 +387,11 @@ void pause_overlay::set_switch_menu(bool enabled, int selected,
         m_switch_menu = enabled;
         m_list_mode = false;
         m_list_rows.clear();
-        m_lsfg_available = lsfg_available;
-        m_lsfg_enabled = lsfg_enabled;
-        m_virtual_mouse = virtual_mouse;
-        m_selected = std::clamp(selected, 0, static_cast<int>(m_menu_labels.size()) - 1);
+        m_selected = std::clamp(selected, 0, k_menu_entries - 1);
         if (m_switch_menu) {
             m_title_label.set_text("Vita3K quick menu");
-            m_subtitle_label.set_text("A: select    B: resume    L + R + Plus: menu");
-            m_menu_labels[1].set_text(m_lsfg_available
-                    ? (m_lsfg_enabled ? "Frame generation: On" : "Frame generation: Off")
-                    : "Frame generation: unavailable");
-            m_menu_labels[1].fore_color = m_lsfg_available ? k_text : k_text_disabled;
-            m_menu_labels[2].set_text(virtual_mouse_label(m_virtual_mouse));
+            update_frame_generation(lsfg_available, lsfg_enabled);
+            update_virtual_mouse(virtual_mouse);
         } else {
             m_title_label.set_text(lang::get(lang::str::emulation_paused));
             m_subtitle_label.set_text(lang::get(lang::str::press_ps_to_continue));
@@ -361,23 +405,34 @@ void pause_overlay::set_switch_menu(bool enabled, int selected,
 void pause_overlay::set_switch_menu_lsfg(bool available, bool enabled) {
     {
         std::lock_guard lock(m_mutex);
-        m_lsfg_available = available;
-        m_lsfg_enabled = enabled;
-        m_menu_labels[1].set_text(available
-                ? (enabled ? "Frame generation: On" : "Frame generation: Off")
-                : "Frame generation: unavailable");
-        m_menu_labels[1].fore_color = available ? k_text : k_text_disabled;
-        m_menu_labels[1].refresh();
+        update_frame_generation(available, enabled);
+        layout();
+        refresh_elements();
     }
     overlay::refresh();
 }
 
+#ifdef __SWITCH2__
+void pause_overlay::set_switch_menu_cpu_boost(bool enabled) {
+    {
+        std::lock_guard lock(m_mutex);
+        auto &entry = m_menu_slots[QUICK_MENU_CPU_BOOST];
+        if (entry.toggle == enabled)
+            return;
+
+        entry.toggle = enabled;
+        layout();
+    }
+    overlay::refresh();
+}
+#endif
+
 void pause_overlay::set_switch_menu_virtual_mouse(int mode) {
     {
         std::lock_guard lock(m_mutex);
-        m_virtual_mouse = mode;
-        m_menu_labels[2].set_text(virtual_mouse_label(mode));
-        m_menu_labels[2].refresh();
+        update_virtual_mouse(mode);
+        layout();
+        m_menu_slots[QUICK_MENU_VIRTUAL_MOUSE].value.refresh();
     }
     overlay::refresh();
 }
@@ -385,8 +440,9 @@ void pause_overlay::set_switch_menu_virtual_mouse(int mode) {
 void pause_overlay::set_switch_menu_cheats(bool available) {
     {
         std::lock_guard lock(m_mutex);
-        m_menu_labels[4].fore_color = available ? k_text : k_text_disabled;
-        m_menu_labels[4].refresh();
+        auto &name = m_menu_slots[QUICK_MENU_CHEATS].name;
+        name.fore_color = available ? k_text : k_text_disabled;
+        name.refresh();
     }
     overlay::refresh();
 }
@@ -396,7 +452,7 @@ void pause_overlay::set_switch_menu_selection(int selected) {
         std::lock_guard lock(m_mutex);
         if (!m_switch_menu || m_list_mode)
             return;
-        const int next = std::clamp(selected, 0, static_cast<int>(m_menu_labels.size()) - 1);
+        const int next = std::clamp(selected, 0, k_menu_entries - 1);
         if (next == m_selected)
             return;
         m_selected = next;
@@ -406,8 +462,7 @@ void pause_overlay::set_switch_menu_selection(int selected) {
     overlay::refresh();
 }
 
-void pause_overlay::set_list(const std::string &title, const std::string &subtitle,
-    std::vector<list_row> rows, int selected) {
+void pause_overlay::set_list(const std::string &title, std::vector<list_row> rows, int selected) {
     // m_list_* and m_icon_cache are written only from the frontend thread, so
     // the scroll window can be resolved and its icons decoded here. Reading the
     // SD card under m_mutex would stall the render thread in get_compiled().
@@ -425,7 +480,6 @@ void pause_overlay::set_list(const std::string &title, const std::string &subtit
         m_list_top = top;
         clamp_list_scroll();
         m_title_label.set_text(title);
-        m_subtitle_label.set_text(subtitle);
         m_list_empty_label.set_text("Nothing to show here");
         // A screen that wants a status sets it after this call.
         m_list_status_text.clear();
@@ -483,7 +537,6 @@ void pause_overlay::close_list() {
             slot.icon_bound = false;
         }
         m_title_label.set_text("Vita3K quick menu");
-        m_subtitle_label.set_text("A: select    B: resume    L + R + Plus: menu");
         layout();
         refresh_elements();
     }
@@ -518,10 +571,13 @@ compiled_resource pause_overlay::get_compiled() {
                 if (slot.icon_bound)
                     result.add(slot.icon.get_compiled());
                 result.add(slot.primary.get_compiled());
-                if (!m_list_rows[static_cast<size_t>(index)].secondary.empty())
+                const auto &row = m_list_rows[static_cast<size_t>(index)];
+                if (!row.secondary.empty())
                     result.add(slot.secondary.get_compiled());
-                if (!m_list_rows[static_cast<size_t>(index)].value.empty())
+                if (!row.value.empty())
                     result.add(slot.value.get_compiled());
+                if (row.toggle)
+                    slot.indicator.draw(result);
             }
             if (count > k_list_visible_rows) {
                 result.add(m_scroll_track.get_compiled());
@@ -530,11 +586,15 @@ compiled_resource pause_overlay::get_compiled() {
         }
     } else if (m_switch_menu) {
         result.add(m_selection.get_compiled());
-        for (auto &entry : m_menu_labels)
-            result.add(entry.get_compiled());
+        for (auto &entry : m_menu_slots) {
+            result.add(entry.name.get_compiled());
+            result.add(entry.value.get_compiled());
+            if (entry.toggle)
+                entry.indicator.draw(result);
+        }
+    } else {
+        result.add(m_subtitle_label.get_compiled());
     }
-
-    result.add(m_subtitle_label.get_compiled());
 
     return result;
 }
