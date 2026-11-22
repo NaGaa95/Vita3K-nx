@@ -238,8 +238,16 @@ static int allowedCpuCores() {
 #endif
 }
 
+// Checked at most once a second: the settings screens ask every frame.
 static bool lsfgDllInstalled() {
-  return regularFileExists(LSFG_DLL_FILE);
+  static bool installed=false;
+  static Uint32 checked=0;
+  const Uint32 now=SDL_GetTicks();
+  if(!checked||now-checked>=1000){
+    installed=regularFileExists(LSFG_DLL_FILE);
+    checked=now?now:1;
+  }
+  return installed;
 }
 
 static bool recoverAtomicFile(const std::string &path) {
