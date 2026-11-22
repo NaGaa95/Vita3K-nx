@@ -7,9 +7,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-SDK_VERSION=26.2.7
-# mesa-nx's build-switch2.sh (dist/mesa-26.2.7-switch2-horizon-sdk.zip).
-SDK_ARCHIVE_SHA256=e5cf87483ff242b1082e27af5a49fadc71279c55a5f0663986b8b4d76d404971
+SDK_VERSION=26.3.1
+# mesa-nx's build-switch2.sh (dist/mesa-26.3.1-switch2-horizon-sdk.zip).
+SDK_ARCHIVE_SHA256=8ddb44134226073f3cfd57ca00893229474605bbee2959fd64dd86b7050cc961
 SDK_NAME="mesa-${SDK_VERSION}-switch2-horizon-sdk"
 BUILD_ROOT="${ROOT}/build-switch2-deps"
 ARCHIVE=""

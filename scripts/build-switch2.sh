@@ -10,7 +10,7 @@
 # (build-switch-*, switch-launcher/build) and output names (Vita3K.nro).
 #
 # Environment:
-#   SWITCH2_MESA_SDK_ZIP       mesa-26.2.7-switch2-horizon-sdk.zip (default: ../mesa-nx/dist/ next to this checkout)
+#   SWITCH2_MESA_SDK_ZIP       mesa-26.3.1-switch2-horizon-sdk.zip (default: ../mesa-nx/dist/ next to this checkout)
 #   VITA3K_SWITCH_OPENSSL_DIR  the OpenSSL 4.0.1 build from scripts/prepare-switch-openssl.sh (default
 #                              build-switch-deps/openssl-4.0.1-armv8-crypto; plain ARMv8 code shared with the Switch build)
 #   JOBS                       parallel jobs (default: all CPUs)
@@ -79,7 +79,7 @@ export TEMP
 export TMP="${TEMP}"
 
 # The Switch 2 Mesa SDK (verified and extracted once).
-MESA_SDK_ZIP="${SWITCH2_MESA_SDK_ZIP:-${ROOT}/../mesa-nx/dist/mesa-26.2.7-switch2-horizon-sdk.zip}"
+MESA_SDK_ZIP="${SWITCH2_MESA_SDK_ZIP:-${ROOT}/../mesa-nx/dist/mesa-26.3.1-switch2-horizon-sdk.zip}"
 MESA_SDK="$(bash "${ROOT}/scripts/prepare-switch2-mesa-sdk.sh" --build-root "${DEPS_DIR}" --archive "${MESA_SDK_ZIP}" | tail -n 1)"
 [[ -d "${MESA_SDK}" ]] || { echo "Could not prepare the Switch 2 Mesa SDK" >&2; exit 1; }
 
