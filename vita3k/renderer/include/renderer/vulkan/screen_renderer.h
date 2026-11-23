@@ -21,6 +21,7 @@
 
 #include "screen_filters.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -94,7 +95,28 @@ public:
     void swap_window();
     void set_filter(const std::string_view &filter);
 
+#ifdef __SWITCH2__
+    // GameShare's guest screen: a swapchain on the guest's window (an NWindow*) that swap_window copies
+    // each frame into, scaled, overlays included. Any thread.
+    bool open_guest_screen(void *window);
+    void close_guest_screen();
+#endif
+
 private:
+#ifdef __SWITCH2__
+    // Called with guest_mutex held, after the frame's render pass: false when this frame is not copied
+    bool record_guest_copy();
+    void destroy_guest_screen();
+    bool swapchain_copyable = false;
+    std::mutex guest_mutex;
+    vk::SurfaceKHR guest_surface;
+    vk::SwapchainKHR guest_swapchain;
+    vk::Extent2D guest_extent;
+    std::vector<vk::Image> guest_images;
+    std::vector<vk::Semaphore> guest_rendered; // per image, signalled by the frame that copies into it
+    std::array<vk::Semaphore, 8> guest_acquired{};
+    uint32_t guest_image_idx = 0;
+#endif
     void create_render_pass();
     void create_layout_sync();
     void create_swapchain();

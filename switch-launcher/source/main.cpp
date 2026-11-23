@@ -345,6 +345,9 @@ struct Opt {
 // (see vita3k/config/include/config/config.h). Bools are yaml "true"/"false".
 static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_gyroSource[] = { {"Right Joy-Con","right"}, {"Left Joy-Con","left"} };
+#ifdef __SWITCH2__
+static const Choice C_gamesharePlayer[] = { {"Shared","shared"}, {"Guest only","guest"} };
+#endif
 static const Choice C_boolint[]  = { {"Off","0"}, {"On","1"} };   // int-typed on/off (e.g. psn-signed-in)
 static const Choice C_backend[]  = { {"Vulkan (NVK)","Vulkan"}, {"OpenGL (NVC0)","OpenGL"},
                                      {"Zink (OpenGL on NVK)","Zink"}
@@ -431,6 +434,9 @@ static const Opt S_framegen[] = {
 // is only consulted when the mode is not Automatic, so the picker is gated on it.
 #ifdef __SWITCH2__
 static constexpr char CPU_BOOST_KEY[]="switch-keep-cpu-boost";
+// GameShare (Minus on a game): the other console plays with this one, or alone. The core gets it as an
+// argument, not through config.yml.
+static constexpr char GAMESHARE_PLAYER_KEY[]="switch-gameshare-player";
 #endif
 
 static const Opt S_emulation[] = {
@@ -503,6 +509,9 @@ static const Opt S_controller[] = {
   O_CHOICE("Stick sensitivity",   "controller-analog-multiplier", C_analog,    "1.0"),
   O_RANGE ("Stick deadzone (%)",  "switch-stick-deadzone",        0, 40, 2,    "15"),
   O_CHOICE("Swap L/R with ZL/ZR", "switch-swap-shoulders",         C_bool,      "false"),
+#ifdef __SWITCH2__
+  O_CHOICE("GameShare player",    GAMESHARE_PLAYER_KEY,           C_gamesharePlayer, "shared"),
+#endif
   O_SUB("Touch controls", SCR_TOUCH),
   O_CHOICE("Switch A maps to",    "switch-button-a",              C_vitaface,  "circle"),
   O_CHOICE("Switch B maps to",    "switch-button-b",              C_vitaface,  "cross"),
@@ -571,7 +580,7 @@ static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
       const Opt &o = g_screens[s].opts[i];
       if (!o.key) continue;
 #ifdef __SWITCH2__
-      if (strcmp(o.key,CPU_BOOST_KEY)==0) continue;
+      if (strcmp(o.key,CPU_BOOST_KEY)==0 || strcmp(o.key,GAMESHARE_PLAYER_KEY)==0) continue;
 #endif
       const char *v = nullptr;
       for (auto &e : perGame.kv)  if (e.k == o.key) { v = e.v.c_str(); break; }
@@ -1444,7 +1453,7 @@ static void makeFlags(){ g_flag[1]=makeFlagTex(1,36,24); g_flag[2]=makeFlagTex(2
 
 // --- Nintendo-style button glyphs (drawn once): face buttons are circles, shoulders pills.
 static SDL_Texture *g_gA=nullptr,*g_gB=nullptr,*g_gX=nullptr,*g_gY=nullptr,
-                   *g_gPlus=nullptr,*g_gLeftRight=nullptr;
+                   *g_gPlus=nullptr,*g_gMinus=nullptr,*g_gLeftRight=nullptr;
 // Supersample: render at GLYPH_SSx the display size and downscale for smooth edges.
 static const int GLYPH_SS = 3;
 static SDL_Texture *makeGlyph(const char *label, bool pill){
@@ -1475,7 +1484,7 @@ static SDL_Texture *makeGlyph(const char *label, bool pill){
 static void makeGlyphs(){
   g_gA=makeGlyph("A",false); g_gB=makeGlyph("B",false);
   g_gX=makeGlyph("X",false); g_gY=makeGlyph("Y",false);
-  g_gPlus=makeGlyph("+",false);
+  g_gPlus=makeGlyph("+",false); g_gMinus=makeGlyph("-",false);
   g_gLeftRight=makeGlyph("< >",true);
 }
 
@@ -1487,7 +1496,7 @@ static PlSharedFontType requestedUiFontType(){
 }
 
 static void destroyGlyphs(){
-  SDL_Texture **glyphs[] = { &g_gA, &g_gB, &g_gX, &g_gY, &g_gPlus, &g_gLeftRight };
+  SDL_Texture **glyphs[] = { &g_gA, &g_gB, &g_gX, &g_gY, &g_gPlus, &g_gMinus, &g_gLeftRight };
   for(SDL_Texture **glyph:glyphs){
     if(*glyph) SDL_DestroyTexture(*glyph);
     *glyph=nullptr;
@@ -1547,6 +1556,7 @@ static SDL_Texture *buttonGlyph(const char *button){
   if(!strcmp(button,"X")) return g_gX;
   if(!strcmp(button,"Y")) return g_gY;
   if(!strcmp(button,"+")) return g_gPlus;
+  if(!strcmp(button,"-")) return g_gMinus;
   if(!strcmp(button,"Left / Right")) return g_gLeftRight;
   return nullptr;
 }
@@ -1645,7 +1655,8 @@ static void drawFooterHints(const FootItem *it,int n,int cy){
           !strcmp(button,"B")?BTN_CANCEL:
           !strcmp(button,"X")?BTN_SETTINGS:
           !strcmp(button,"Y")?SDL_CONTROLLER_BUTTON_X:
-          !strcmp(button,"+")?SDL_CONTROLLER_BUTTON_START:-1;
+          !strcmp(button,"+")?SDL_CONTROLLER_BUTTON_START:
+          !strcmp(button,"-")?SDL_CONTROLLER_BUTTON_BACK:-1;
         g_footN++;
       }
       if(i+1<layout.rowEnd[row]) x+=layout.gapAfter[i];
@@ -1653,9 +1664,17 @@ static void drawFooterHints(const FootItem *it,int n,int cy){
   }
 }
 
+#ifdef __SWITCH2__
+static std::array<FootItem,4> libraryFooter(){
+  return {{{"A","Launch"},{"Y","Game menu"},{"-","GameShare"},{"B","Quit"}}};
+}
+// Minus on a game: it starts with a GameShare session
+static bool g_gameShareRequested=false;
+#else
 static std::array<FootItem,3> libraryFooter(){
   return {{{"A","Launch"},{"Y","Game menu"},{"B","Quit"}}};
 }
+#endif
 
 
 static bool pressFooterButton(int x,int y){
@@ -2820,6 +2839,7 @@ struct SettingHelpEntry { const char *key; const char *kind; const char *text; }
 static const SettingHelpEntry SETTING_HELP[] = {
 #ifdef __SWITCH2__
   {CPU_BOOST_KEY, "Console clocks", "Keeps CPU boost active throughout the game. It raises the CPU clock and lowers the GPU clock. The quick menu can change it for the current session."},
+  {GAMESHARE_PLAYER_KEY, "GameShare", "Press Minus on a game to play it with another Nintendo Switch or Switch 2 console. Shared lets both consoles drive the Vita; the other console's touch screen also reaches the front touch, and its gyro the motion. Guest only gives the controls to the other console alone, this console keeping the quick menu. The quick menu of either console can change it during play."},
 #endif
   {"modules-mode","Compatibility","Controls whether Vita system modules are loaded automatically or from a manual list. Automatic is recommended for most games."},
   {"lle-modules","Compatibility","Chooses which decrypted firmware modules are loaded natively instead of being emulated. It needs Modules mode set to something other than Automatic, and installed firmware. Picking nothing in Manual mode loads no modules at all, which is usually worse than Automatic."},
@@ -8530,6 +8550,19 @@ int main(int argc, char **argv){
             g_recentPosition=-1;beginScreenFx();
           }
           break;
+#ifdef __SWITCH2__
+        case SDL_CONTROLLER_BUTTON_BACK:
+          // Minus: the highlighted game with another Nintendo Switch or Switch 2 console playing it too
+          if(!g_libraryHeaderFocused)if(Game *game=visibleGame(sel)){
+            if(confirmBox("GameShare",{game->title,uiText("Play this game with another Nintendo Switch or Nintendo Switch 2 console?"),
+                                       "",uiText("kaiHEN must be running in a game that supports GameShare.")})){
+              g_gameShareRequested=true;
+              selectGame(*game);
+            }
+            beginScreenFx();
+          }
+          break;
+#endif
         case BTN_CANCEL:
           if(g_libraryHeaderFocused)g_libraryHeaderFocused=false;
           else if(confirmBox("Exit Vita3K?",{uiText("Return to the HOME Menu?"),uiText("Active background operations will be cancelled safely.")}))running=false;
@@ -8595,6 +8628,10 @@ int main(int argc, char **argv){
     std::string args=std::string(EMU_NRO)+" -r "+launchTid;
 #ifdef __SWITCH2__
     if(!strcmp(storeGet(g_global,CPU_BOOST_KEY,"false"),"true")) args+=" --cpu-boost";
+    if(g_gameShareRequested){
+      args+=" --gameshare";
+      if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
+    }
 #endif
     if(!g_forwarderSelfPath.empty()) args+=" --return "+g_forwarderSelfPath;
     envSetNextLoad(EMU_NRO,args.c_str());

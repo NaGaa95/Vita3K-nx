@@ -92,6 +92,9 @@ pause_overlay::pause_overlay() {
 #endif
         "Frame generation",
         "Virtual mouse",
+#ifdef __SWITCH2__
+        "GameShare player",
+#endif
         "Trophies",
         "Cheats",
         "Settings",
@@ -113,6 +116,7 @@ pause_overlay::pause_overlay() {
     update_virtual_mouse(0);
 #ifdef __SWITCH2__
     m_menu_slots[QUICK_MENU_CPU_BOOST].toggle = false;
+    m_menu_slots[QUICK_MENU_GAMESHARE].name.fore_color = k_text_disabled;
 #endif
 
     for (auto &slot : m_list_slots) {
@@ -422,6 +426,21 @@ void pause_overlay::set_switch_menu_cpu_boost(bool enabled) {
 
         entry.toggle = enabled;
         layout();
+    }
+    overlay::refresh();
+}
+#endif
+
+#ifdef __SWITCH2__
+void pause_overlay::set_switch_menu_gameshare(bool active, bool guest_only) {
+    {
+        std::lock_guard lock(m_mutex);
+        auto &entry = m_menu_slots[QUICK_MENU_GAMESHARE];
+        entry.name.fore_color = active ? k_text : k_text_disabled;
+        entry.name.refresh();
+        entry.value.set_text(active ? (guest_only ? "Guest only" : "Shared") : "");
+        layout();
+        entry.value.refresh();
     }
     overlay::refresh();
 }

@@ -19,6 +19,14 @@
 #include "util/log.h"
 #include "util/switch_thread.h"
 
+#ifdef __SWITCH2__
+#include <nx2_gameshare.h>
+
+#include <array>
+#include <cmath>
+#include <unordered_map>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -52,6 +60,95 @@ constexpr AudioRendererConfig AR_CONFIG = {
 size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
+
+#ifdef __SWITCH2__
+// GameShare's guest with a screen of its own hears a copy of the game. The audio DSP mixes the ports'
+// voices for this console only, so the copy is mixed in software: each port's PCM, resampled to 48 kHz
+// and scaled by its volume, is added into a ring at the port's own position, and the renderer-update
+// thread drains it at 48 kHz into the guest's queue.
+class GuestMix {
+public:
+    void add(const void *port, const int16_t *samples, int channels, int freq, int frames, float volume) {
+        if (!nx2GameShareSeparateActive() || frames <= 0 || freq <= 0 || channels < 1)
+            return;
+        std::lock_guard<std::mutex> lock(mutex);
+        Cursor &cursor = cursors[port];
+        const uint64_t out_frames = static_cast<uint64_t>(frames) * 48000 / static_cast<uint64_t>(freq) + 2;
+        // Behind the reader or too far ahead of it (a new port, a gap): start a little ahead of it
+        if (cursor.write < read || cursor.write + out_frames > read + CAPACITY)
+            cursor.write = read + LEAD;
+        const double step = static_cast<double>(freq) / 48000.0;
+        while (cursor.phase < frames) {
+            const int index = static_cast<int>(cursor.phase);
+            const float fraction = static_cast<float>(cursor.phase - index);
+            int32_t *frame = &ring[(cursor.write % CAPACITY) * 2];
+            for (int c = 0; c < 2; c++) {
+                const int source = channels == 1 ? 0 : c;
+                const float a = index == 0 ? cursor.last[c] : samples[(index - 1) * channels + source];
+                const float b = samples[index * channels + source];
+                frame[c] += static_cast<int32_t>((a + (b - a) * fraction) * volume);
+            }
+            cursor.write++;
+            cursor.phase += step;
+        }
+        cursor.phase -= frames;
+        for (int c = 0; c < 2; c++)
+            cursor.last[c] = samples[(frames - 1) * channels + (channels == 1 ? 0 : c)];
+    }
+
+    // Every renderer frame
+    void drain() {
+        if (!nx2GameShareSeparateActive()) {
+            last_ns = 0;
+            return;
+        }
+        const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+        if (!last_ns) {
+            last_ns = now;
+            return;
+        }
+        carry += static_cast<double>(now - last_ns) * 48000.0 / 1e9;
+        last_ns = now;
+        const uint32_t frames = static_cast<uint32_t>(std::min(carry, static_cast<double>(out.size() / 2)));
+        carry -= frames;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (uint32_t i = 0; i < frames; i++) {
+                int32_t *frame = &ring[(read % CAPACITY) * 2];
+                for (int c = 0; c < 2; c++) {
+                    out[i * 2 + c] = static_cast<int16_t>(std::clamp<int32_t>(frame[c], -32768, 32767));
+                    frame[c] = 0;
+                }
+                read++;
+            }
+        }
+        nx2GameShareWriteGuestAudio(out.data(), frames);
+    }
+
+private:
+    static constexpr uint64_t CAPACITY = 16384; // frames, about 340 ms
+    static constexpr uint64_t LEAD = 2400; // 50 ms ahead of the reader
+    struct Cursor {
+        uint64_t write = 0;
+        double phase = 0.0;
+        float last[2]{};
+    };
+    std::mutex mutex;
+    std::array<int32_t, CAPACITY * 2> ring{};
+    uint64_t read = 0;
+    std::unordered_map<const void *, Cursor> cursors;
+    uint64_t last_ns = 0;
+    double carry = 0.0;
+    std::array<int16_t, 4096 * 2> out{};
+};
+
+GuestMix &guest_mix() {
+    static GuestMix mix;
+    return mix;
+}
+#endif
 } // namespace
 
 SwitchAudioAdapter::SwitchAudioAdapter(AudioState &audio_state)
@@ -147,6 +244,9 @@ void SwitchAudioAdapter::update_thread_func() {
         }
         // A wavebuf may have completed; wake any port waiting for a free slot.
         wait_cond.notify_all();
+#ifdef __SWITCH2__
+        guest_mix().drain();
+#endif
     }
 }
 
@@ -310,6 +410,10 @@ void SwitchAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer
     void *const dst = static_cast<u8 *>(slot_base) + port.fill_offset;
     memcpy(dst, buffer, out_port.len_bytes);
     armDCacheFlush(dst, out_port.len_bytes);
+#ifdef __SWITCH2__
+    guest_mix().add(&port, static_cast<const int16_t *>(buffer), port.channels, port.freq,
+        out_port.len_bytes / (port.channels * static_cast<int>(sizeof(int16_t))), port.mix_volume);
+#endif
 
     port.submitted_samples += out_port.len_bytes / (port.channels * static_cast<int>(sizeof(int16_t)));
     port.fill_offset += out_port.len_bytes;
@@ -349,6 +453,7 @@ void SwitchAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer
 
 void SwitchAudioAdapter::set_volume(AudioOutPort &out_port, float volume) {
     auto &port = static_cast<SwitchAudioOutPort &>(out_port);
+    port.mix_volume = volume;
     if (port.voice_id < 0)
         return;
     std::lock_guard<std::mutex> dlock(driver_mutex);

@@ -174,8 +174,9 @@ struct VKState : public renderer::State {
     void submit_general_sequence(const std::vector<vk::CommandBuffer> &commands, vk::Fence fence = {});
     void wait_upload_fence(vk::Fence fence);
     vk::Result present_general(const vk::PresentInfoKHR &present_info);
+    // extra_present: another swapchain's image the submission renders too (GameShare's guest screen)
     vk::Result submit_and_present_general(const vk::SubmitInfo &submit_info,
-        vk::Fence fence, const vk::PresentInfoKHR &present_info);
+        vk::Fence fence, const vk::PresentInfoKHR &present_info, const vk::PresentInfoKHR *extra_present = nullptr);
     void wait_device_idle();
     OneTimeCommand create_one_time_command();
     void submit_one_time_command(OneTimeCommand command,

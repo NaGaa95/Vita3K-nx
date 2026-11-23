@@ -473,7 +473,7 @@ vk::Result VKState::present_general(const vk::PresentInfoKHR &present_info) {
 }
 
 vk::Result VKState::submit_and_present_general(const vk::SubmitInfo &submit_info,
-    vk::Fence fence, const vk::PresentInfoKHR &present_info) {
+    vk::Fence fence, const vk::PresentInfoKHR &present_info, const vk::PresentInfoKHR *extra_present) {
     // Present waits on a semaphore signalled by this submission. Keep the pair
     // atomic with respect to worker-thread uploads and surface synchronisation.
     const std::lock_guard<std::mutex> lock(general_queue_mutex);
@@ -482,6 +482,12 @@ vk::Result VKState::submit_and_present_general(const vk::SubmitInfo &submit_info
     } catch (const vk::SystemError &error) {
         LOG_CRITICAL("Vulkan swapchain frame submission failed: {}", error.what());
         throw;
+    }
+    if (extra_present) {
+        // (its result is its own: the guest's window going away does not concern the main swapchain)
+        const vk::Result extra_result = general_queue.presentKHR(extra_present);
+        if (extra_result != vk::Result::eSuccess && extra_result != vk::Result::eSuboptimalKHR)
+            LOG_WARN("The extra swapchain's present failed: {}", vk::to_string(extra_result));
     }
 #ifdef __SWITCH__
     return lsfg::present(*this, present_info);

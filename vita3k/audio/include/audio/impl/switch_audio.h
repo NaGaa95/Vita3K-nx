@@ -94,6 +94,8 @@ struct SwitchAudioOutPort : public AudioOutPort {
     int voice_id = -1;
     int channels = 2;
     int freq = 48000;
+    // The voice's volume (the port's times the global one), for GameShare's software copy
+    float mix_volume = 1.0f;
 
     // memory-pool-backed ring of PCM slots and their wavebufs
     void *pool = nullptr;

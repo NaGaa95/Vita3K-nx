@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "renderer/vulkan/screen_renderer.h"
+#include "renderer/vulkan/gameshare.h"
 
 #ifdef __SWITCH__
 #include "renderer/vulkan/lsfg.h"
@@ -317,6 +318,13 @@ void ScreenRenderer::create_swapchain() {
         }
 #endif
 
+#ifdef __SWITCH2__
+        // GameShare's guest screen copies the presented image
+        if (supported_usage & vk::ImageUsageFlagBits::eTransferSrc)
+            surface_usage |= vk::ImageUsageFlagBits::eTransferSrc;
+        swapchain_copyable = static_cast<bool>(surface_usage & vk::ImageUsageFlagBits::eTransferSrc);
+#endif
+
         vk::CompositeAlphaFlagBitsKHR comp_alpha = vk::CompositeAlphaFlagBitsKHR::eOpaque;
         if (!(surface_capabilities.supportedCompositeAlpha & comp_alpha))
             comp_alpha = vk::CompositeAlphaFlagBitsKHR::eInherit;
@@ -615,17 +623,33 @@ void ScreenRenderer::swap_window() {
 
     // first submit the command buffer
     current_cmd_buffer.endRenderPass();
+#ifdef __SWITCH2__
+    // GameShare's guest screen gets the frame too (lock order: guest_mutex, then the queue's)
+    std::unique_lock<std::mutex> guest_lock(guest_mutex);
+    const bool guest_copy = record_guest_copy();
+#else
+    constexpr bool guest_copy = false;
+#endif
     current_cmd_buffer.end();
     vk::SubmitInfo submit_info{};
-    std::array<vk::Semaphore, 1> wait_semaphores = { image_acquired_semaphores[current_frame] };
-    std::array<vk::PipelineStageFlags, 1> dst_masks
-        = { vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer };
-    submit_info.setWaitSemaphores(wait_semaphores);
-    submit_info.setWaitDstStageMask(dst_masks);
-
+    std::array<vk::Semaphore, 2> wait_semaphores = { image_acquired_semaphores[current_frame] };
+    std::array<vk::PipelineStageFlags, 2> dst_masks
+        = { vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer,
+              vk::PipelineStageFlagBits::eTransfer };
     // Presentation may still be waiting on this semaphore after the submit fence signals.
     // Reuse it only when the same swapchain image is acquired again.
-    submit_info.setSignalSemaphores(image_ready_semaphores[swapchain_image_idx]);
+    std::array<vk::Semaphore, 2> signal_semaphores = { image_ready_semaphores[swapchain_image_idx] };
+#ifdef __SWITCH2__
+    if (guest_copy) {
+        wait_semaphores[1] = guest_acquired[current_frame % guest_acquired.size()];
+        signal_semaphores[1] = guest_rendered[guest_image_idx];
+    }
+#endif
+    submit_info.waitSemaphoreCount = guest_copy ? 2 : 1;
+    submit_info.pWaitSemaphores = wait_semaphores.data();
+    submit_info.pWaitDstStageMask = dst_masks.data();
+    submit_info.signalSemaphoreCount = guest_copy ? 2 : 1;
+    submit_info.pSignalSemaphores = signal_semaphores.data();
     submit_info.setCommandBuffers(current_cmd_buffer);
 
     // then present the surface
@@ -638,8 +662,22 @@ void ScreenRenderer::swap_window() {
     };
 
     // Image reacquisition synchronizes present-semaphore reuse; keep submit and present adjacent.
+#ifdef __SWITCH2__
+    vk::PresentInfoKHR guest_present_info{};
+    if (guest_copy) {
+        guest_present_info.waitSemaphoreCount = 1;
+        guest_present_info.pWaitSemaphores = &signal_semaphores[1];
+        guest_present_info.swapchainCount = 1;
+        guest_present_info.pSwapchains = &guest_swapchain;
+        guest_present_info.pImageIndices = &guest_image_idx;
+    }
+    auto result = state.submit_and_present_general(submit_info,
+        fences[swapchain_image_idx], present_info, guest_copy ? &guest_present_info : nullptr);
+    guest_lock.unlock();
+#else
     auto result = state.submit_and_present_general(submit_info,
         fences[swapchain_image_idx], present_info);
+#endif
     if (result == vk::Result::eSuboptimalKHR) {
         need_rebuild = !surface_matches_window_size();
     } else if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
@@ -655,6 +693,153 @@ void ScreenRenderer::swap_window() {
     swapchain_image_idx = ~0;
     current_cmd_buffer = nullptr;
 }
+
+#ifdef __SWITCH2__
+bool ScreenRenderer::open_guest_screen(void *window) {
+    close_guest_screen();
+    std::lock_guard<std::mutex> lock(guest_mutex);
+    try {
+        vk::ViSurfaceCreateInfoNN surface_info{};
+        surface_info.window = window;
+        guest_surface = state.instance.createViSurfaceNN(surface_info);
+        const vk::SurfaceCapabilitiesKHR caps = state.physical_device.getSurfaceCapabilitiesKHR(guest_surface);
+        const auto formats = state.physical_device.getSurfaceFormatsKHR(guest_surface);
+        if (!state.physical_device.getSurfaceSupportKHR(state.general_family_index, guest_surface)
+            || !(caps.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferDst) || formats.empty()) {
+            LOG_ERROR("The GameShare guest's window cannot be presented to");
+            destroy_guest_screen();
+            return false;
+        }
+        vk::SurfaceFormatKHR format = formats[0];
+        for (const vk::SurfaceFormatKHR &candidate : formats)
+            if (candidate.format == vk::Format::eR8G8B8A8Unorm || candidate.format == vk::Format::eB8G8R8A8Unorm) {
+                format = candidate;
+                break;
+            }
+        guest_extent = caps.currentExtent;
+        if (guest_extent.width == 0xFFFFFFFF || guest_extent.width == 0)
+            guest_extent = vk::Extent2D{ 1280, 720 };
+        uint32_t image_count = std::max(caps.minImageCount, 3u);
+        if (caps.maxImageCount)
+            image_count = std::min(image_count, caps.maxImageCount);
+        vk::SwapchainCreateInfoKHR swapchain_info{
+            .surface = guest_surface,
+            .minImageCount = image_count,
+            .imageFormat = format.format,
+            .imageColorSpace = format.colorSpace,
+            .imageExtent = guest_extent,
+            .imageArrayLayers = 1,
+            .imageUsage = vk::ImageUsageFlagBits::eTransferDst,
+            .imageSharingMode = vk::SharingMode::eExclusive,
+            .preTransform = caps.currentTransform,
+            .compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque,
+            .presentMode = vk::PresentModeKHR::eFifo,
+            .clipped = true,
+        };
+        guest_swapchain = state.device.createSwapchainKHR(swapchain_info);
+        guest_images = state.device.getSwapchainImagesKHR(guest_swapchain);
+        for (size_t i = 0; i < guest_images.size(); i++)
+            guest_rendered.push_back(state.device.createSemaphore(vk::SemaphoreCreateInfo{}));
+        for (vk::Semaphore &semaphore : guest_acquired)
+            semaphore = state.device.createSemaphore(vk::SemaphoreCreateInfo{});
+    } catch (const vk::SystemError &error) {
+        LOG_ERROR("The GameShare guest screen could not be made: {}", error.what());
+        destroy_guest_screen();
+        return false;
+    }
+    LOG_INFO("GameShare guest screen {}x{}, {} images", guest_extent.width, guest_extent.height, guest_images.size());
+    return true;
+}
+
+void ScreenRenderer::close_guest_screen() {
+    std::lock_guard<std::mutex> lock(guest_mutex);
+    if (!guest_surface)
+        return;
+    state.wait_device_idle();
+    destroy_guest_screen();
+}
+
+void ScreenRenderer::destroy_guest_screen() {
+    for (vk::Semaphore semaphore : guest_rendered)
+        state.device.destroySemaphore(semaphore);
+    guest_rendered.clear();
+    for (vk::Semaphore &semaphore : guest_acquired) {
+        if (semaphore)
+            state.device.destroySemaphore(semaphore);
+        semaphore = nullptr;
+    }
+    guest_images.clear();
+    if (guest_swapchain)
+        state.device.destroySwapchainKHR(guest_swapchain);
+    guest_swapchain = nullptr;
+    if (guest_surface)
+        state.instance.destroySurfaceKHR(guest_surface);
+    guest_surface = nullptr;
+}
+
+bool ScreenRenderer::record_guest_copy() {
+    if (!guest_swapchain || !swapchain_copyable || swapchain_image_idx >= swapchain_images.size())
+        return false;
+    // No image free (the guest's display shows them slower): this frame is not copied
+    uint32_t index = 0;
+    const vk::Result acquired = state.device.acquireNextImageKHR(guest_swapchain, 0,
+        guest_acquired[current_frame % guest_acquired.size()], vk::Fence(), &index);
+    if ((acquired != vk::Result::eSuccess && acquired != vk::Result::eSuboptimalKHR) || index >= guest_images.size())
+        return false;
+    guest_image_idx = index;
+
+    const vk::Image host = swapchain_images[swapchain_image_idx];
+    const vk::Image guest = guest_images[index];
+    const vk::ImageSubresourceRange range{ vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1 };
+    std::array<vk::ImageMemoryBarrier, 2> barriers{
+        vk::ImageMemoryBarrier{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+            .oldLayout = vk::ImageLayout::ePresentSrcKHR,
+            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = host,
+            .subresourceRange = range },
+        vk::ImageMemoryBarrier{
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = guest,
+            .subresourceRange = range },
+    };
+    current_cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, barriers);
+    vk::ImageBlit blit{};
+    blit.srcSubresource = vk::ImageSubresourceLayers{ vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+    blit.srcOffsets[1] = vk::Offset3D{ static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1 };
+    blit.dstSubresource = vk::ImageSubresourceLayers{ vk::ImageAspectFlagBits::eColor, 0, 0, 1 };
+    blit.dstOffsets[1] = vk::Offset3D{ static_cast<int32_t>(guest_extent.width), static_cast<int32_t>(guest_extent.height), 1 };
+    current_cmd_buffer.blitImage(host, vk::ImageLayout::eTransferSrcOptimal, guest, vk::ImageLayout::eTransferDstOptimal,
+        blit, vk::Filter::eLinear);
+    barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferRead;
+    barriers[0].dstAccessMask = {};
+    barriers[0].oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+    barriers[0].newLayout = vk::ImageLayout::ePresentSrcKHR;
+    barriers[1].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barriers[1].dstAccessMask = {};
+    barriers[1].oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    barriers[1].newLayout = vk::ImageLayout::ePresentSrcKHR;
+    current_cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eBottomOfPipe,
+        {}, {}, {}, barriers);
+    return true;
+}
+
+bool open_gameshare_screen(renderer::State &state, void *window) {
+    return static_cast<VKState &>(state).screen_renderer.open_guest_screen(window);
+}
+
+void close_gameshare_screen(renderer::State &state) {
+    static_cast<VKState &>(state).screen_renderer.close_guest_screen();
+}
+#endif
 
 void ScreenRenderer::set_filter(const std::string_view &filter) {
     if (this->filter && filter == this->filter->get_name())
