@@ -424,6 +424,7 @@ void OverlayRenderer::render(const overlay::display_manager &manager,
     GLboolean last_depth = glIsEnabled(GL_DEPTH_TEST);
     GLboolean last_cull = glIsEnabled(GL_CULL_FACE);
     GLboolean last_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean last_stencil = glIsEnabled(GL_STENCIL_TEST);
     GLint last_blend_src_rgb, last_blend_dst_rgb, last_blend_src_alpha, last_blend_dst_alpha;
     glGetIntegerv(GL_BLEND_SRC_RGB, &last_blend_src_rgb);
     glGetIntegerv(GL_BLEND_DST_RGB, &last_blend_dst_rgb);
@@ -441,7 +442,6 @@ void OverlayRenderer::render(const overlay::display_manager &manager,
     // diagonals where the glyph quads' triangles meet.
     GLint last_polygon_mode[2];
     glGetIntegerv(GL_POLYGON_MODE, last_polygon_mode);
-    GLboolean last_stencil = glIsEnabled(GL_STENCIL_TEST);
     GLboolean last_poly_offset_fill = glIsEnabled(GL_POLYGON_OFFSET_FILL);
     GLfloat last_line_width;
     glGetFloatv(GL_LINE_WIDTH, &last_line_width);
@@ -455,12 +455,12 @@ void OverlayRenderer::render(const overlay::display_manager &manager,
     glBlendEquation(GL_FUNC_ADD);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
     glEnable(GL_SCISSOR_TEST);
     glScissor(static_cast<GLint>(viewport_x), static_cast<GLint>(viewport_y),
         static_cast<GLsizei>(viewport_w), static_cast<GLsizei>(viewport_h));
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-    glDisable(GL_STENCIL_TEST);
     glDisable(GL_POLYGON_OFFSET_FILL);
     glLineWidth(1.f);
 
@@ -533,14 +533,14 @@ void OverlayRenderer::render(const overlay::display_manager &manager,
         glEnable(GL_SCISSOR_TEST);
     else
         glDisable(GL_SCISSOR_TEST);
-    glColorMask(last_color_mask[0], last_color_mask[1], last_color_mask[2], last_color_mask[3]);
-    // GL_POLYGON_MODE reports front and back separately, but only the combined
-    // setter exists in core profiles; the game always sets them together.
-    glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(last_polygon_mode[0]));
     if (last_stencil)
         glEnable(GL_STENCIL_TEST);
     else
         glDisable(GL_STENCIL_TEST);
+    glColorMask(last_color_mask[0], last_color_mask[1], last_color_mask[2], last_color_mask[3]);
+    // GL_POLYGON_MODE reports front and back separately, but only the combined
+    // setter exists in core profiles; the game always sets them together.
+    glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(last_polygon_mode[0]));
     if (last_poly_offset_fill)
         glEnable(GL_POLYGON_OFFSET_FILL);
     else

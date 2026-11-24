@@ -327,6 +327,8 @@ GLenum translate_internal_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
         return GL_RGB10_A2;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16F16F16F16:
+    // not supported by modern GPUs, the texture cache converts it
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
         return GL_RGBA16F;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U16U16U16U16:
         return GL_RGBA16;
@@ -339,9 +341,6 @@ GLenum translate_internal_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_P4:
     case SCE_GXM_TEXTURE_BASE_FORMAT_P8:
         return GL_RGBA;
-
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
-        return GL_RGBA16F;
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC1:
         return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
@@ -407,8 +406,8 @@ GLenum translate_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_U16U16:
     case SCE_GXM_TEXTURE_BASE_FORMAT_S16S16:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16F16:
-        return GL_RG;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
+        return GL_RG;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
         return GL_RG_INTEGER;
 

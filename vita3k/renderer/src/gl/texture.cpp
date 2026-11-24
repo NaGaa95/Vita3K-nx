@@ -55,12 +55,11 @@ void texture::apply_sampler_state(const SceGxmTexture &gxm_texture, const GLenum
     glTexParameteri(texture_bind_type, GL_TEXTURE_MAG_FILTER, mag_filter);
 
     // anisotropic filtering
-    // when using nearest filter, disable anisotropy as the pixels can contain data other than color
-    if (anisotropic_filtering > 1)
-        // we don't need to check for the existence of this extension because it is considered an ubiquitous extension
-        // for now we apply anisotropic filtering to all textures
-        glTexParameterf(texture_bind_type, GL_TEXTURE_MAX_ANISOTROPY_EXT,
-            (texel_filter != GL_NEAREST || mag_filter != GL_NEAREST) ? static_cast<float>(anisotropic_filtering) : 1.0f);
+    // textures that are point-sampled or have no mipmaps (lookup tables...) can contain data other than color
+    // (the texel filter, as min_filter also holds the mip filter)
+    const bool use_anisotropy = anisotropic_filtering > 1 && (texel_filter != GL_NEAREST || mag_filter != GL_NEAREST) && has_mipmaps;
+    // we don't need to check for the existence of this extension because it is considered an ubiquitous extension
+    glTexParameterf(texture_bind_type, GL_TEXTURE_MAX_ANISOTROPY_EXT, use_anisotropy ? static_cast<float>(anisotropic_filtering) : 1.f);
 }
 
 bool GLTextureCache::init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id) {
@@ -83,11 +82,21 @@ bool GLTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
         }
     }
 
+    for (int i = 0; i < total_extensions; i++) {
+        const auto ext_name = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, i));
+        if (strcmp(ext_name, "GL_EXT_texture_sRGB_R8") == 0)
+            support_srgb_r8 = true;
+        else if (strcmp(ext_name, "GL_EXT_texture_sRGB_RG8") == 0)
+            support_srgb_rg8 = true;
+    }
+
     return textures.init(glGenTextures, glDeleteTextures);
 }
 
 void GLTextureCache::cleanup() {
     textures.cleanup();
+    targets.fill(0);
+    internal_formats.fill(0);
     texture_lookup.clear();
     texture_queue.items.clear();
     texture_queue.head = nullptr;
@@ -105,9 +114,41 @@ void GLTextureCache::cleanup() {
 }
 
 void GLTextureCache::select(size_t index, const SceGxmTexture &texture) {
-    texture_is_srgb = texture.gamma_mode != 0;
-    const GLuint gl_texture = textures[index];
-    glBindTexture(get_gl_texture_type(texture), gl_texture);
+    const GLenum target = get_gl_texture_type(texture);
+    if (targets[index] != target) {
+        // a texture name cannot be bound to another target than its first one
+        if (targets[index] != 0)
+            textures.recreate(index, glGenTextures);
+        targets[index] = target;
+    }
+    glBindTexture(target, textures[index]);
+    current_index = index;
+}
+
+// from EXT_texture_sRGB_R8 and EXT_texture_sRGB_RG8
+#ifndef GL_SR8_EXT
+#define GL_SR8_EXT 0x8FBD
+#define GL_SRG8_EXT 0x8FBE
+#endif
+
+GLenum GLTextureCache::linear_to_srgb(const GLenum format) const {
+    switch (format) {
+    case GL_R8:
+        if (support_srgb_r8)
+            return GL_SR8_EXT;
+        break;
+    case GL_RG8:
+        if (support_srgb_rg8)
+            return GL_SRG8_EXT;
+        break;
+    default:
+        // the formats with an sRGB version in core OpenGL or in the S3TC, BPTC and ASTC extensions
+        if (const GLenum srgb = texture::linear_to_srgb(format); srgb != format)
+            return srgb;
+        break;
+    }
+    LOG_WARN_ONCE("Trying to use gamma correction with non-compatible format {}", log_hex(format));
+    return format;
 }
 
 static GLenum bcn_to_rgba8(const SceGxmTextureBaseFormat format) {
@@ -171,9 +212,9 @@ void GLTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         int num_comp = gxm::get_num_components(base_format);
         format = (num_comp == 4) ? GL_RGBA : (num_comp == 2 ? GL_RG : GL_RED);
     }
-
     if (gxm_texture.gamma_mode)
         internal_format = linear_to_srgb(internal_format);
+    internal_formats[current_index] = internal_format;
 
     // GXM's cube map index is same as OpenGL: right, left, top, bottom, front, back
     GLenum upload_type = GL_TEXTURE_2D;
@@ -258,9 +299,8 @@ void GLTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
             glPixelStorei(GL_UNPACK_COMPRESSED_BLOCK_HEIGHT, block_height);
         }
 
-        GLenum format = translate_format(base_format);
-        if (importing_texture ? current_info->is_srgb : texture_is_srgb)
-            format = linear_to_srgb(format);
+        // the format of a compressed upload must be the internal format, which may be sRGB
+        const GLenum format = internal_formats[current_index] ? internal_formats[current_index] : translate_format(base_format);
         size_t compressed_size = renderer::texture::get_compressed_size(base_format, width, height);
         const bool bcn = gxm::is_bcn_format(base_format);
         const auto [astc_width, astc_height] = gxm::get_block_size(base_format);
@@ -317,6 +357,8 @@ void GLTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format, 
 
     bool compressed = gxm::is_bcn_format(base_format) || renderer::texture::is_astc_format(base_format);
     const GLenum internal_format = is_srgb ? linear_to_srgb(translate_internal_format(base_format)) : translate_internal_format(base_format);
+    // the compressed uploads of an sRGB replacement must use its sRGB internal format
+    internal_formats[current_index] = is_srgb ? internal_format : 0;
     const GLenum format = translate_format(base_format);
     const GLenum type = compressed ? 0 : translate_type(base_format);
 
@@ -354,7 +396,6 @@ GLenum get_gl_texture_type(const SceGxmTexture &gxm_texture) {
 
 void bind_texture_without_cache(GLTextureCache &cache, const SceGxmTexture &gxm_texture, MemState &mem) {
     R_PROFILE(__func__);
-    glBindTexture(get_gl_texture_type(gxm_texture), cache.textures[0]);
     cache.select(0, gxm_texture);
     cache.configure_texture(gxm_texture);
     cache.upload_texture(gxm_texture, mem);

@@ -82,6 +82,8 @@ struct GLColorSurfaceCacheInfo : public GLSurfaceCacheInfo {
     bool raw_blended = false;
     GLObjectArray<1> gl_srgb_texture;
     GLObjectArray<1> gl_ping_pong_texture;
+    // what the surface had at the start of the scene, read in its place while it is rendered to
+    GLObjectArray<1> scene_start_texture;
 
     std::vector<std::unique_ptr<GLCastedTexture>> casted_textures;
     // The texture this surface last gave up. A game that alternates two formats at one address
@@ -118,6 +120,7 @@ private:
     std::size_t typeless_copy_buffer_size = 0;
 
     const GLRenderTarget *target = nullptr;
+    std::uint64_t scene_color_address = 0;
 
 private:
     void attach_raw_texture(GLuint framebuffer, Address address);
@@ -125,10 +128,15 @@ private:
     void replace_color_texture(const State &state, GLuint old_texture, const GLColorSurfaceCacheInfo &info);
 
     void do_typeless_copy(const GLuint dest_texture, const GLuint source_texture, const GLenum dest_internal,
-        const GLenum dest_upload_format, const GLenum dest_type, const GLenum source_format, const GLenum source_type,
-        const int offset_x, const int offset_y, const int width, const int height, const int dest_width, const int dest_height, const std::size_t total_source_size);
+        const GLenum dest_upload_format, const GLenum dest_type, const int dest_bpp, const GLenum source_format, const GLenum source_type,
+        const int source_bpp, const int dest_x, const int y, const int source_texture_width, const int dest_width, const int height);
+    void save_scene_start(GLColorSurfaceCacheInfo &info);
 
 public:
+    // GL_EXT_texture_sRGB_decode, only used by the screen renderer: an RGBA8 surface written with gamma
+    // is rendered through an sRGB view of it, so the surface textures themselves are never sRGB
+    bool support_srgb_decode = false;
+
     explicit GLSurfaceCache();
 
     void cleanup();
@@ -148,6 +156,10 @@ public:
 
     void set_render_target(const GLRenderTarget *new_target) {
         target = new_target;
+    }
+    void begin_scene(Ptr<void> color_address);
+    void end_scene() {
+        scene_color_address = 0;
     }
 
     GLuint sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size);

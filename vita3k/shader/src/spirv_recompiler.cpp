@@ -183,6 +183,16 @@ using VertexProgramOutputPropertiesMap = std::map<SceGxmVertexProgramOutputs, Ve
 
 static void discard_masked_fragments(spv::Builder &b, const TranslationState &translate_state);
 
+// the shader reads and writes gamma corrected surfaces through images, which do no sRGB conversion
+static spv::Id get_is_srgb(spv::Builder &b, const SpirvShaderParameters &parameters, const TranslationState &translate_state) {
+    if (translate_state.is_vulkan)
+        return parameters.is_srgb_constant;
+
+    // OpenGL has no specialization constant, the flag is in the render info block
+    const spv::Id is_srgb = utils::create_access_chain(b, spv::StorageClassUniform, translate_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_is_srgb) });
+    return b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), b.createLoad(is_srgb, spv::NoPrecision), b.makeFloatConstant(0.5f));
+}
+
 static spv::Id create_array_if_needed(spv::Builder &b, const spv::Id param_id, const Input &input, const uint32_t explicit_array_size = 0) {
     // disabled
     return param_id;
@@ -431,15 +441,6 @@ static spv::Id create_builtin_sampler_for_raw(spv::Builder &b, const FeatureStat
     return sampler;
 }
 
-static spv::Id framebuffer_is_srgb(spv::Builder &b, const TranslationState &state, const SpirvShaderParameters &parameters) {
-    if (state.is_vulkan)
-        return parameters.is_srgb_constant;
-    const spv::Id value = utils::create_access_chain(b, spv::StorageClassUniform,
-        state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_is_srgb) });
-    return b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(),
-        b.createLoad(value, spv::NoPrecision), b.makeFloatConstant(0.5f));
-}
-
 static spv::Id srgb_encode_rgb(spv::Builder &b, utils::SpirvUtilFunctions &utils, spv::Id rgb) {
     const spv::Id f32 = b.makeFloatType(32);
     const spv::Id v3 = b.makeVectorType(f32, 3);
@@ -580,7 +581,7 @@ static void create_fragment_color_load(spv::Builder &b, SpirvShaderParameters &p
             source = b.createOp(spv::OpImageRead, v4, { b.createLoad(color_attachment, spv::NoPrecision), current_coord });
             {
                 const spv::Id old_source = source;
-                spv::Builder::If srgb_cond_builder(framebuffer_is_srgb(b, translation_state, parameters), spv::SelectionControlMaskNone, b);
+                spv::Builder::If srgb_cond_builder(get_is_srgb(b, parameters, translation_state), spv::SelectionControlMaskNone, b);
 
                 const spv::Id v3 = b.makeVectorType(f32, 3);
                 spv::Id rgb = b.createOp(spv::OpVectorShuffle, v3,
@@ -611,7 +612,7 @@ static void create_fragment_color_load(spv::Builder &b, SpirvShaderParameters &p
             {
                 const spv::Id old_source = source;
                 // if (is_srgb)
-                spv::Builder::If cond_builder(framebuffer_is_srgb(b, translation_state, parameters), spv::SelectionControlMaskNone, b);
+                spv::Builder::If cond_builder(get_is_srgb(b, parameters, translation_state), spv::SelectionControlMaskNone, b);
 
                 const spv::Id v3 = b.makeVectorType(f32, 3);
                 spv::Id rgb = b.createOp(spv::OpVectorShuffle, v3, { { true, source }, { true, source }, { false, 0 }, { false, 1 }, { false, 2 } });
@@ -1863,7 +1864,7 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         {
             spv::Id old_color = color;
             // if (is_srgb)
-            spv::Builder::If cond_builder(framebuffer_is_srgb(b, translate_state, parameters), spv::SelectionControlMaskNone, b);
+            spv::Builder::If cond_builder(get_is_srgb(b, parameters, translate_state), spv::SelectionControlMaskNone, b);
 
             const spv::Id f32 = b.makeFloatType(32);
             const spv::Id v4 = b.makeVectorType(f32, 4);

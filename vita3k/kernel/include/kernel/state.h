@@ -204,9 +204,10 @@ struct KernelState {
     // its last run ends.
     bool unregister_thread_event_handler(ThreadEventHandler &handler);
 
-    // The registered thread event handlers in registration order. A handler stays listed while it runs.
+    // The registered thread event handlers in registration order, borrowed. A handler stays listed
+    // while it runs, and each run holds a reference to it.
     std::mutex thread_event_handlers_mutex;
-    RefList<ThreadEventHandler> thread_event_handlers;
+    IntrusiveList<ThreadEventHandler, MemberLink<&ThreadEventHandler::kernel_link>> thread_event_handlers;
 
     // Kill all guest threads and block until they have exited. Must only be called from a host thread.
     void process_exit();
@@ -222,6 +223,10 @@ private:
 #ifdef __SWITCH__
     HostThreads host_threads;
 #endif
+    // Deletes every thread, with mutex not held: a delete of a waiting thread may wait for the lock
+    // of the object it waits on, whose holder may need mutex to go on
+    void remove_threads();
+
     std::atomic<uint32_t> next_uid{ 1 };
     std::atomic<bool> threads_paused{ false };
     bool threads_suspended = false;

@@ -20,7 +20,7 @@ This fork runs Vita3K on the Nintendo Switch and the Nintendo Switch 2 (kaiHEN).
 
 The emulator currently runs most homebrew programs and commercial games.
 
-- [Homebrew compatibility page](https://vita3k.org/compatibility-homebrew.html)
+- [Homebrew compatibility page](https://github.com/Vita3K/homebrew-compatibility)
 - [Commercial compatibility page](https://vita3k.org/compatibility.html)
 
 ## Gallery

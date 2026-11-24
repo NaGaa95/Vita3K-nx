@@ -97,6 +97,8 @@ GLenum translate_internal_format(SceGxmColorBaseFormat base_format) {
         return GL_RGB8;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8:
+    // GL_RGBA4 cannot be bound as an image for programmable blending
+    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
         return GL_RGBA8;
 
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8S8S8:
@@ -127,6 +129,7 @@ GLenum translate_internal_format(SceGxmColorBaseFormat base_format) {
         return GL_RG8;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
+        // Not supported on modern GPUs, give something bigger
         return GL_RGBA16F;
 
     default:
@@ -175,7 +178,6 @@ GLenum translate_type(SceGxmColorBaseFormat base_format) {
         return GL_BYTE;
 
     case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
-    case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         return GL_HALF_FLOAT;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
@@ -189,6 +191,7 @@ GLenum translate_type(SceGxmColorBaseFormat base_format) {
         return GL_FLOAT;
 
     case SCE_GXM_COLOR_BASE_FORMAT_F16:
+    case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         return GL_HALF_FLOAT;
 
     default:

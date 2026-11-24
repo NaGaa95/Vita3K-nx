@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <util/intrusive_list.h>
-
 #include <atomic>
 #include <cassert>
 #include <concepts>
@@ -138,9 +136,6 @@ private:
     template <class U>
     friend class Ref;
 
-    template <class U>
-    friend class RefList;
-
     // Adds this reference to the object's count
     void retain() noexcept {
         if (ptr)
@@ -175,59 +170,4 @@ private:
     }
 
     T *ptr = nullptr;
-};
-
-// An intrusive list that holds one reference to each object on it. The caller locks it.
-template <class T>
-class RefList {
-public:
-    // Drops the reference to every object still on the list
-    ~RefList() {
-        while (!list.empty())
-            remove(*list.begin());
-    }
-
-    // Whether no object is on the list
-    bool empty() const {
-        return list.empty();
-    }
-
-    // The objects in list order
-    auto begin() {
-        return list.begin();
-    }
-
-    // The end of the objects in list order
-    auto end() {
-        return list.end();
-    }
-
-    // A new reference to the first object, or nothing if the list is empty
-    Ref<T> front() {
-        if (list.empty())
-            return nullptr;
-        return Ref<T>::from(list.front());
-    }
-
-    // Links object before position and takes its reference over.
-    void insert(typename IntrusiveList<T>::iterator position, Ref<T> object) {
-        list.insert(position, *object.release_ownership());
-    }
-
-    // Links object at the end and takes its reference over
-    void push_back(Ref<T> object) {
-        list.push_back(*object.release_ownership());
-    }
-
-    // Takes object off the list and returns the list's reference to it, or nothing if it isn't on a
-    // list. object must not be on another list.
-    Ref<T> remove(T &object) {
-        if (!object.linked())
-            return nullptr;
-        list.remove(object);
-        return Ref<T>::adopt(&object);
-    }
-
-private:
-    IntrusiveList<T> list;
 };

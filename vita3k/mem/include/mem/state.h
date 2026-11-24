@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <vector>
 
 struct AllocMemPage {
@@ -84,6 +85,8 @@ struct MemState {
     AllocPageTable alloc_table;
     BitmapAllocator allocator;
     ProtectSegmentTrees protect_tree;
+    std::mutex protected_pages_mutex;
+    std::set<Address> protected_pages;
 
     PageNameMap page_name_map;
 

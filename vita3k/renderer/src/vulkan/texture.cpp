@@ -136,9 +136,11 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
 
     if (lookup_result.has_value()) {
         // get the sampler now
+        // this also covers depth surfaces on GPUs that can't filter them linearly
         const bool force_nearest = lookup_result->is_raw_bits
             || !context.state.texture_cache.format_supports_linear_filter(lookup_result->format);
-        context.state.texture_cache.cache_and_bind_sampler(texture, force_nearest);
+        // surfaces have a single level
+        context.state.texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
     } else {
         context.state.texture_cache.cache_and_bind_texture(texture, mem);
         auto &image = context.state.texture_cache.current_texture->texture;
@@ -629,7 +631,7 @@ bool VKTextureCache::texture_supports_linear_filter() {
     return format_supports_linear_filter(current_texture->texture.format);
 }
 
-void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) {
+void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear, bool has_mipmaps) {
     vk::Sampler &sampler = samplers[index];
     if (sampler) {
         // the previous one has not been used for a while, we can destroy it
@@ -666,8 +668,9 @@ void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &textur
         .unnormalizedCoordinates = VK_FALSE,
     };
 
-    // when using nearest filter, disable anisotropy as the pixels can contain data other than color
-    sampler_info.anisotropyEnable = !no_linear && (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest);
+    // textures that are point-sampled or have no mipmaps (lookup tables...) can contain data other than color
+    sampler_info.anisotropyEnable = !no_linear && (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest)
+        && has_mipmaps;
 
     sampler = state.device.createSampler(sampler_info);
 }

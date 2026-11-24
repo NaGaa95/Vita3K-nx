@@ -106,7 +106,8 @@ static uint8_t unorm8_to_unorm4(uint8_t value) {
 }
 
 // No render-pass dependency covers these transfer reads.
-// Shader writes also cover the interlock path.
+// Shader writes also cover the interlock path. Including the transfer stage also makes sure
+// an earlier scene is done reading a cast transition buffer before it gets overwritten.
 static void barrier_render_to_transfer_read(vk::CommandBuffer cmd_buffer, vk::Image image) {
     const vk::ImageMemoryBarrier barrier{
         .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderWrite,
@@ -118,7 +119,7 @@ static void barrier_render_to_transfer_read(vk::CommandBuffer cmd_buffer, vk::Im
         .image = image,
         .subresourceRange = vkutil::color_subresource_range
     };
-    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer,
         vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags(), {}, {}, barrier);
 }
 
@@ -1056,6 +1057,9 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
         VKContext *context = reinterpret_cast<VKContext *>(state.context);
         vk::CommandBuffer cmd_buffer = context->prerender_cmd;
 
+        // Each copy below first makes the surface writes of earlier render passes visible with
+        // barrier_render_to_transfer_read, on the image it actually reads (the surface or its raw alias).
+
         if (casted == nullptr) {
             // Try to crop + cast
             casted_vec.resize(casted_vec.size() + 1);
@@ -1292,7 +1296,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
             barrier_render_to_transfer_read(cmd_buffer, typeless_src);
             cmd_buffer.copyImageToBuffer(typeless_src, vk::ImageLayout::eGeneral, casted->transition_buffer.buffer, copy_image_buffer);
 
-            const vk::BufferMemoryBarrier transition_barrier{
+            // the second copy reads what the first one wrote
+            const vk::BufferMemoryBarrier transition_buffer_barrier{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
                 .dstAccessMask = vk::AccessFlagBits::eTransferRead,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1301,8 +1306,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                 .offset = 0,
                 .size = VK_WHOLE_SIZE
             };
-            cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
-                vk::DependencyFlags(), {}, transition_barrier, {});
+            cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, {}, transition_buffer_barrier, {});
 
             // then the buffer to the image
             const uint32_t dst_pixel_stride = (stride_bytes / bytes_per_pixel_requested) * state.res_multiplier;
@@ -1313,6 +1317,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                 .setImageExtent({ width, height, 1 });
             cmd_buffer.copyBufferToImage(casted->transition_buffer.buffer, casted->texture.image, vk::ImageLayout::eTransferDstOptimal, copy_image_buffer);
         }
+        // the casted texture is only ever sampled, the copy must be visible to the fragment shaders of this scene
         casted->texture.transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
 
         const bool use_alt_gamma = casted->alt_gamma_view && cast_sampled_format != casted->texture.format;

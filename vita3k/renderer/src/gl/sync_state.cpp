@@ -236,14 +236,25 @@ void sync_depth_data(const renderer::GxmRecordState &state) {
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
 
-    if (!state.depth_stencil_surface.force_load && state.depth_stencil_surface.depth_data) {
+    if (!state.depth_stencil_surface.force_load) {
         glClearDepthf(state.depth_stencil_surface.background_depth);
         glClear(GL_DEPTH_BUFFER_BIT);
     }
 }
 
-void sync_stencil_func(const GxmStencilStateOp &state_op, const GxmStencilStateValues &state_vals, const MemState &mem, const bool is_back_stencil) {
-    const GLenum face = is_back_stencil ? GL_BACK : GL_FRONT;
+void sync_stencil_func(const GxmRecordState &state, const bool is_back_stencil) {
+    GLenum face;
+    if (state.two_sided == SCE_GXM_TWO_SIDED_DISABLED) {
+        // the back state is not used when two sided is disabled
+        if (is_back_stencil)
+            return;
+        face = GL_FRONT_AND_BACK;
+    } else {
+        // the y flip makes the GXM front faces back faces for OpenGL, as for culling
+        face = is_back_stencil ? GL_FRONT : GL_BACK;
+    }
+    const GxmStencilStateOp &state_op = is_back_stencil ? state.back_stencil_state_op : state.front_stencil_state_op;
+    const GxmStencilStateValues &state_vals = is_back_stencil ? state.back_stencil_state_values : state.front_stencil_state_values;
 
     glStencilOpSeparate(face,
         translate_stencil_op(state_op.stencil_fail),
@@ -256,13 +267,27 @@ void sync_stencil_func(const GxmStencilStateOp &state_op, const GxmStencilStateV
 void sync_stencil_data(const GxmRecordState &state, const MemState &mem) {
     // Stencil test.
     glEnable(GL_STENCIL_TEST);
-    // GL_TRUE is the integer value 1, not an all-bits write mask.  Using it
-    // here left bits 1-7 of the packed D24S8 attachment uncleared.
-    glStencilMask(0xFFu);
+    glStencilMask(0xFF);
     if (!state.depth_stencil_surface.force_load) {
         glClearStencil(state.depth_stencil_surface.stencil);
         glClear(GL_STENCIL_BUFFER_BIT);
     }
+}
+
+void sync_depth_stencil_data(const GxmRecordState &state) {
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_STENCIL_TEST);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFF);
+
+    if (state.depth_stencil_surface.force_load)
+        return;
+
+    // clear both aspects with a single call, clearing them separately keeps the
+    // driver from fast clearing the packed depth stencil buffer
+    glClearDepthf(state.depth_stencil_surface.background_depth);
+    glClearStencil(state.depth_stencil_surface.stencil);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
 
 void sync_polygon_mode(const GxmRecordState &state, const bool front) {
@@ -298,6 +323,12 @@ void sync_point_line_width(const GLState &state, const std::uint32_t width, cons
 void sync_depth_bias(const int factor, const int unit, const bool is_front) {
     // Depth Bias
     if (is_front) {
+        // The offset only applies to the polygon modes it is enabled for
+        glEnable(GL_POLYGON_OFFSET_FILL);
+#ifndef __ANDROID__
+        glEnable(GL_POLYGON_OFFSET_LINE);
+        glEnable(GL_POLYGON_OFFSET_POINT);
+#endif
         glPolygonOffset(static_cast<GLfloat>(factor), static_cast<GLfloat>(unit));
     }
 }
@@ -440,6 +471,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             }
         }
     } else {
+        state.complete_readbacks_overlapping(mem, data_addr, data_addr + renderer::texture::texture_source_size(texture));
         if (config.texture_cache) {
             state.texture_cache.cache_and_bind_texture(texture, mem);
         } else {
@@ -450,11 +482,17 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
     glActiveTexture(GL_TEXTURE0);
 }
 
-void sync_blending(const GxmRecordState &state, const MemState &mem) {
+void sync_blending(const GxmRecordState &state, const FeatureState &features, const MemState &mem) {
     // Blending.
     const SceGxmFragmentProgram &gxm_fragment_program = *state.fragment_program.get(mem);
     const GLFragmentProgram &fragment_program = *reinterpret_cast<GLFragmentProgram *>(
         gxm_fragment_program.renderer_data.get());
+
+    if (features.should_use_shader_interlock() && gxm_fragment_program.program.get(mem)->is_frag_color_used()) {
+        // The shader stores the color through an image and has no output, what the color attachment would receive is undefined.
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        return;
+    }
 
     glColorMask(fragment_program.color_mask_red, fragment_program.color_mask_green, fragment_program.color_mask_blue, fragment_program.color_mask_alpha);
     if (fragment_program.blend_enabled) {

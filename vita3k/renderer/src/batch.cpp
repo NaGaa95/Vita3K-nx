@@ -100,6 +100,21 @@ static renderer::SyncWaitResult wait_cmd(MemState &mem, CommandList &command_lis
     return renderer::wishlist(sync, timestamp, 500);
 }
 
+// commands that neither signal the guest nor read guest memory written by a surface readback
+static bool can_run_before_readbacks(CommandOpcode opcode) {
+    switch (opcode) {
+    case CommandOpcode::Draw:
+    case CommandOpcode::SetState:
+    case CommandOpcode::SetContext:
+    case CommandOpcode::SyncSurfaceData:
+    case CommandOpcode::WaitSyncObject:
+    case CommandOpcode::NewFrame:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
     using CommandHandlerFunc = decltype(cmd_handle_set_context);
 
@@ -133,6 +148,9 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
         return result;
     }();
 
+    // the guest may have written textures since the previous command list
+    state.get_texture_cache()->invalidate_hashes();
+
     if (command_list.context)
         state.context = command_list.context;
 
@@ -143,6 +161,13 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
         if (cmd == nullptr) {
             break;
         }
+
+        if (state.has_pending_readbacks() && !can_run_before_readbacks(cmd->opcode))
+            state.complete_readbacks(mem, true);
+
+        // draws and state changes neither write guest memory nor let the guest write it in between
+        if (cmd->opcode != CommandOpcode::Draw && cmd->opcode != CommandOpcode::SetState)
+            state.get_texture_cache()->invalidate_hashes();
 
         const size_t opcode = static_cast<size_t>(cmd->opcode);
         const CommandHandler handler = opcode < handlers.size() ? handlers[opcode] : nullptr;
@@ -164,7 +189,7 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
     } while (true);
 }
 
-void process_batches(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms) {
+static void process_batches_until_display(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms) {
     auto max_time = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + max_wait_ms;
 
     while (!state.should_display) {
@@ -174,6 +199,14 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
         // overlay requested an async present
         if (state.async_flip_requested.load(std::memory_order_relaxed))
             return;
+
+        if (state.has_pending_readbacks()) {
+            state.complete_readbacks(mem, false);
+            // nothing else to do, so waiting for the GPU costs nothing
+            auto next = state.command_buffer_queue.top(1);
+            if (!next || !is_cmd_ready(mem, *next))
+                state.complete_readbacks(mem, true);
+        }
 
         // Queue waits are expressed in microseconds. Wait about 3 ms instead of
         // polling every 3 us, which would keep the renderer busy while idle.
@@ -211,6 +244,12 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
         state.command_buffer_queue.pop();
         process_batch(state, features, mem, config, *cmd_list);
     }
+}
+
+void process_batches(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms) {
+    process_batches_until_display(state, features, mem, config, max_wait_ms);
+    // the game may wait on these notifications while we present
+    state.complete_readbacks(mem, true);
 }
 
 void reset_command_list(CommandList &command_list) {

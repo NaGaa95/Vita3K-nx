@@ -80,6 +80,7 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     , init_affinity_mask(affinity_mask)
     , kernel(kernel)
     , mem(mem)
+    , base_priority(this->init_priority)
     , priority(this->init_priority)
     , affinity_mask(affinity_mask) {
     uid = id;
@@ -144,6 +145,8 @@ void ThreadState::begin_run(CPUContext ctx, std::initializer_list<uint32_t> args
     signal_pending = false;
     // Each run starts at the priority and on the cores the thread was created with, and its TLS
     // shows them
+    base_priority = init_priority;
+    ceiling_bound = SCE_KERNEL_LOWEST_PRIORITY_KERNEL;
     priority = init_priority;
     affinity_mask = init_affinity_mask;
     tls_slot(TLS_CURRENT_PRIORITY) = priority;
@@ -174,15 +177,25 @@ void ThreadState::request_exit(Ending how, SceInt32 status) {
 }
 
 void ThreadState::remove() {
-    const std::lock_guard<std::mutex> lock(thread_mutex);
+    std::unique_lock<std::mutex> lock(thread_mutex);
     request_ending(Ending::remove);
     // A dormant thread is gone at once
     if (status == ThreadStatus::dormant)
         update_status(ThreadStatus::deleted);
     else if (status == ThreadStatus::running)
         cpu->request_stop();
+    // A kernel wait ends here with THREAD_STOPPED, a host wait with its host call
+    else if (status == ThreadStatus::waiting && !host_waiting) {
+        change_wait(lock, [&](Waitable *queue) {
+            // The wait may end while the lock is let go, and a host wait begun then ends with its
+            // host call
+            if (status == ThreadStatus::waiting && !host_waiting)
+                Waitable::wake_one(*this, queue, SCE_KERNEL_ERROR_THREAD_STOPPED);
+        });
+        return;
+    }
 
-    // Wake the thread if it is parked dormant, held before its guest code or blocked in a wait
+    // Wake the thread if it is parked dormant, held before its guest code or in a host wait
     cv.notify_all();
 }
 
@@ -504,31 +517,38 @@ bool ThreadState::finish_run(std::unique_lock<std::mutex> &lock) {
 
         // The event flags the thread holds are free again, and its mutexes and write locks go to
         // their next waiters. Each release unlists the object, unless a cancel or a delete already did.
-        while (const Ref<EventFlag> flag = held_flags.front()) {
+        while (!held_flags.empty()) {
+            const Ref<EventFlag> flag = Ref<EventFlag>::from(held_flags.front());
             lock.unlock();
             flag->release_if_held_by(*this);
             lock.lock();
         }
-        while (const Ref<Mutex> mutex = held_mutexes.front()) {
+        while (!held_mutexes.empty()) {
+            const Ref<Mutex> mutex = Ref<Mutex>::from(held_mutexes.front());
             lock.unlock();
             mutex->release_if_owned_by(*this);
             lock.lock();
         }
-        while (const Ref<RWLock> rwlock = held_rwlocks.front()) {
+        // With no mutex left, the thread is back at its base priority
+        ceiling_bound = SCE_KERNEL_LOWEST_PRIORITY_KERNEL;
+        if (priority != base_priority)
+            set_priority(base_priority);
+        while (!held_rwlocks.empty()) {
+            const Ref<RWLock> rwlock = Ref<RWLock>::from(held_rwlocks.front());
             lock.unlock();
             rwlock->release_if_write_locked_by(*this);
             lock.lock();
         }
         // The callbacks the thread created end with it, with their pending notifications
         while (!callbacks.empty())
-            close_callback(*callbacks.begin());
+            close_callback(callbacks.front());
         lock.unlock();
         // The end waiters see the status and the exit status together. Both locks stay held until
         // they are woken, so a start can't come in between.
         const auto end_guard = this->lock();
         lock.lock();
         update_status(ending == Ending::exit ? ThreadStatus::dormant : ThreadStatus::deleted);
-        wake_waiters_if([&](auto &waiter) {
+        wake_all_if([&](auto &waiter) {
             if (waiter.wait_request().out_status)
                 *waiter.wait_request().out_status = static_cast<SceInt32>(returned_value);
             return true;
@@ -597,8 +617,8 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
             cpu->clear_exclusive();
             after_kernel_call = true;
 
-            // Wakers still hold the object's lock when wake() runs. Yield after the import
-            // releases it so the woken thread can finish its wait.
+            // Wakers still hold the object's lock when they end a wait. Yield after the import
+            // releases it so the woken thread can go on.
             const int woken_priority = std::exchange(tls_best_woken_priority, 256);
             if (kernel.preempt_on_wake && woken_priority < run_priority && kernel.preempt_on_wake_us > 0) {
                 guest_sched_release_for_block();
@@ -734,6 +754,14 @@ uint32_t ThreadState::call_and_wait(Address arg) {
 void ThreadState::update_status(ThreadStatus status) {
     if (status == ThreadStatus::waiting && cpu.get() == guest_sched_token_cpu())
         guest_sched_release_for_block();
+    // A wait another guest thread ends goes to ready here, so that thread may yield to this one after
+    // its import. A wait the thread ends itself, at its timeout, or one ended by its own end counts
+    // for nothing.
+    if (status == ThreadStatus::ready && this->status == ThreadStatus::waiting && !exiting()) {
+        const CPUState *const current = get_current_cpu_state();
+        if (current && current != cpu.get())
+            tls_best_woken_priority = std::min(tls_best_woken_priority, priority);
+    }
     this->status = status;
     cv.notify_all();
 }
@@ -744,12 +772,13 @@ SceInt32 ThreadState::delay_until(Deadline deadline, bool callbacks) {
     if (callbacks && has_pending_callbacks())
         return r;
     while (r == SCE_KERNEL_OK) {
+        // The deadline ends the delay with 0, and a notify runs the callbacks and waits again
         r = wait({ .type = wait_type(SCE_KERNEL_WAITTYPE_DELAY, callbacks) }, deadline);
-        if (r == SCE_KERNEL_ERROR_NOTIFY_CALLBACK)
-            r = run_callbacks();
+        if (r != SCE_KERNEL_ERROR_NOTIFY_CALLBACK)
+            return r;
+        r = run_callbacks();
     }
-    // Reaching the deadline is the expected outcome of a delay
-    return r == SCE_KERNEL_ERROR_WAIT_TIMEOUT ? SCE_KERNEL_OK : r;
+    return r;
 }
 
 SceInt32 ThreadState::wait_for_signal(SceUInt32 *timeout, bool callbacks) {
@@ -761,12 +790,15 @@ SceInt32 ThreadState::wait_for_signal(SceUInt32 *timeout, bool callbacks) {
             // A signal sent before ends the wait at once, with the timeout as it was
             if (std::exchange(signal_pending, false))
                 return SCE_KERNEL_OK;
+            if (exiting())
+                return SCE_KERNEL_ERROR_THREAD_STOPPED;
             // A signal wait sleeps with a callback pending, only a notify during the sleep ends it
             wait_target = { wait_type(SCE_KERNEL_WAITTYPE_SIGNAL, callbacks), SCE_KERNEL_SIGNAL_WAIT_ID };
-            wait_result.reset();
+            time_left = deadline == Deadline::max() ? nullptr : timeout;
+            wait_deadline = deadline;
+            update_status(ThreadStatus::waiting);
             r = sleep(lock, deadline);
         }
-        writeback_timeout(timeout, deadline);
         // A signal sent during the sleep ends it with 0, a notify runs the callbacks and waits again
         if (r != SCE_KERNEL_ERROR_NOTIFY_CALLBACK)
             return r;
@@ -778,8 +810,8 @@ SceInt32 ThreadState::wait_for_signal(SceUInt32 *timeout, bool callbacks) {
 SceInt32 ThreadState::send_signal() {
     const std::lock_guard<std::mutex> lock(thread_mutex);
     // Only a signal wait ends, and the signal it takes isn't kept. Any other wait goes on.
-    if (wait_target.id == SCE_KERNEL_SIGNAL_WAIT_ID) {
-        end_wait();
+    if (status == ThreadStatus::waiting && wait_target.id == SCE_KERNEL_SIGNAL_WAIT_ID) {
+        Waitable::wake_one(*this, nullptr, SCE_KERNEL_OK);
         return SCE_KERNEL_OK;
     }
     if (signal_pending)
@@ -802,10 +834,8 @@ ThreadStatus ThreadState::shown_status() const {
 
 void ThreadState::set_ending(Ending how) {
     ending = how;
-    if (how != Ending::none) {
+    if (how != Ending::none)
         step_requested = false;
-        wait_target = {};
-    }
 }
 
 bool ThreadState::held() const {
@@ -878,44 +908,36 @@ SceInt32 ThreadState::wait_for_thread_end(ThreadState &waiter, SceInt32 *exit_st
 
 SceInt32 ThreadState::wait(WaitTarget target, Deadline deadline) {
     std::unique_lock<std::mutex> lock(thread_mutex);
+    if (exiting())
+        return SCE_KERNEL_ERROR_THREAD_STOPPED;
+    // A deadline already gone comes before a pending callback, so the wait still sleeps and its
+    // timeout ends it at once
+    if ((target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending && std::chrono::steady_clock::now() < deadline)
+        return SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
     wait_target = target;
-    wait_result.reset();
-    const SceInt32 result = wait(lock, deadline);
-    wait_target = {};
-    return result;
-}
-
-SceInt32 ThreadState::wait(Deadline deadline) {
-    std::unique_lock<std::mutex> lock(thread_mutex);
-    return wait(lock, deadline);
-}
-
-SceInt32 ThreadState::wait(std::unique_lock<std::mutex> &lock, Deadline deadline) {
-    // A callback already pending ends a wait with callbacks at once, unless the deadline passed
-    if (!wait_result && (wait_target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending && std::chrono::steady_clock::now() < deadline) {
-        wait_target = {};
-        wait_result = SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
-    }
+    update_status(ThreadStatus::waiting);
     return sleep(lock, deadline);
 }
 
 SceInt32 ThreadState::sleep(std::unique_lock<std::mutex> &lock, Deadline deadline) {
-    const auto woken = [&] { return wait_over(); };
-    update_status(ThreadStatus::waiting);
-    if (deadline == Deadline::max())
-        cv.wait(lock, woken);
-    else
-        cv.wait_until(lock, deadline, woken);
+    const auto ended = [&] { return status != ThreadStatus::waiting; };
+    if (deadline == Deadline::max()) {
+        cv.wait(lock, ended);
+    } else if (!cv.wait_until(lock, deadline, ended)) {
+        // A delay ends with 0, any other wait with WAIT_TIMEOUT, unless another ender came first
+        // while the lock was dropped
+        const bool delay = (wait_target.type & ~SCE_KERNEL_WAITTYPE_CB_BIT) == SCE_KERNEL_WAITTYPE_DELAY;
+        const SceInt32 result = delay ? SCE_KERNEL_OK : SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+        change_wait(lock, [&](Waitable *queue) {
+            if (status == ThreadStatus::waiting)
+                Waitable::wake_one(*this, queue, result);
+        });
+        lock.lock();
+    }
     // Before the call writes its result to the registers. A thread something holds goes on to its
     // holds, which keep it from its callbacks and its code.
     update_status(ThreadStatus::running);
-    const std::optional<SceInt32> result = std::exchange(wait_result, std::nullopt);
-    // A timeout has no waker to clear the target
-    if (!result)
-        wait_target = {};
-    if (exiting())
-        return SCE_KERNEL_ERROR_THREAD_STOPPED;
-    return result.value_or(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+    return wait_result;
 }
 
 SceInt32 ThreadState::run_callbacks() {
@@ -928,37 +950,22 @@ SceInt32 ThreadState::run_callbacks() {
     return SCE_KERNEL_OK;
 }
 
-void ThreadState::wake() {
-    const std::lock_guard<std::mutex> lock(thread_mutex);
-    if (status == ThreadStatus::waiting && get_current_cpu_state() && get_current_cpu_state() != cpu.get())
-        tls_best_woken_priority = std::min(tls_best_woken_priority, priority);
-    end_wait();
-}
-
-void ThreadState::end_wait() {
-    wait_target = {};
-    // The first result ends the wait, a later one is dropped
-    if (!wait_result)
-        wait_result = SCE_KERNEL_OK;
-    cv.notify_all();
-}
-
-bool ThreadState::notify_callback(Callback &cb, SceInt32 arg, SceUID notifier_id) {
-    const std::lock_guard<std::mutex> lock(thread_mutex);
-    if (!cb.linked())
-        return false;
-    cb.pending.notifier_id = notifier_id;
-    cb.pending.arg = arg;
-    ++cb.pending.count;
-    // Every notify reaches the owner, also one of a deleted callback that still runs, and ends a wait
-    // with callbacks
+void ThreadState::notify_callback(Callback &cb, SceInt32 arg, SceUID notifier_id) {
+    std::unique_lock<std::mutex> lock(thread_mutex);
+    if (!cb.owner_link.linked())
+        return;
+    cb.note(arg, notifier_id);
+    // Every notify reaches the owner, also one of a deleted callback that still runs
     callback_pending = true;
-    if ((wait_target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && !wait_result) {
-        wait_target = {};
-        wait_result = SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
-    }
-    cv.notify_all();
-    return true;
+    // Read again in the step, since the wait may end while the lock is let go, and a new wait with
+    // callbacks begins only once the callbacks ran
+    const auto waits_for_callback = [&] { return status == ThreadStatus::waiting && (wait_target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending; };
+    // A thread that doesn't wait with callbacks only keeps the notification
+    if (waits_for_callback())
+        change_wait(lock, [&](Waitable *queue) {
+            if (waits_for_callback())
+                Waitable::wake_one(*this, queue, SCE_KERNEL_ERROR_NOTIFY_CALLBACK);
+        });
 }
 
 void ThreadState::cancel_callback(Callback &cb) {
@@ -973,7 +980,7 @@ Callback::Notification ThreadState::callback_notifications(const Callback &cb) {
 
 SceUID ThreadState::add_callback(CallbackRef cb) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    callbacks.push_back(cb);
+    callbacks.push_back(*cb);
     return kernel.objects.add(std::move(cb), kernel.get_next_uid());
 }
 
@@ -988,42 +995,67 @@ bool ThreadState::delete_callback(Callback &cb) {
 }
 
 void ThreadState::close_callback(Callback &cb) {
-    // The list's reference keeps cb alive until its UID is gone
-    const CallbackRef listed = callbacks.remove(cb);
+    // Unlisted first, since removing the UID can free cb
+    callbacks.remove(cb);
     kernel.objects.remove<Callback>(cb.uid, id);
 }
 
-void ThreadState::add_held(Ref<EventFlag> flag) {
+void ThreadState::add_held(EventFlag &flag) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    held_flags.push_back(std::move(flag));
+    held_flags.push_back(flag);
 }
 
 void ThreadState::remove_held(EventFlag &flag) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    [[maybe_unused]] const Ref<EventFlag> listed = held_flags.remove(flag);
-    assert(listed);
+    unlist_held(flag);
 }
 
-void ThreadState::add_held(Ref<Mutex> mutex) {
-    const std::lock_guard<std::mutex> lock(thread_mutex);
-    held_mutexes.push_back(std::move(mutex));
+void ThreadState::unlist_held(EventFlag &flag) {
+    assert(flag.held_link.linked());
+    held_flags.remove(flag);
 }
 
-void ThreadState::remove_held(Mutex &mutex) {
+void ThreadState::hold_mutex(Mutex &mutex) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    [[maybe_unused]] const Ref<Mutex> listed = held_mutexes.remove(mutex);
-    assert(listed);
+    // A plain mutex goes at the tail and changes nothing else
+    if (!(mutex.attr & SCE_KERNEL_MUTEX_ATTR_CEILING)) {
+        held_mutexes.push_back(mutex);
+        return;
+    }
+    // Behind the held ceilings at or above this one, and ahead of every plain mutex, whose ceiling is
+    // the lowest priority
+    auto pos = held_mutexes.begin();
+    while (pos != held_mutexes.end() && pos->ceiling <= mutex.ceiling)
+        ++pos;
+    held_mutexes.insert(pos, mutex);
+    ceiling_bound = std::min(ceiling_bound, mutex.ceiling);
+    // A thread that runs at or above the ceiling keeps its priority
+    if (priority > ceiling_bound)
+        set_priority(ceiling_bound);
 }
 
-void ThreadState::add_held(Ref<RWLock> rwlock) {
+bool ThreadState::free_mutex(Mutex &mutex) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    held_rwlocks.push_back(std::move(rwlock));
+    assert(mutex.held_link.linked());
+    held_mutexes.remove(mutex);
+    // The first held mutex has the highest ceiling, if it has one at all
+    const bool ceiling = !held_mutexes.empty() && (held_mutexes.front().attr & SCE_KERNEL_MUTEX_ATTR_CEILING);
+    ceiling_bound = ceiling ? held_mutexes.front().ceiling : SCE_KERNEL_LOWEST_PRIORITY_KERNEL;
+    const int bounded = std::min(base_priority, ceiling_bound);
+    if (bounded == priority)
+        return false;
+    set_priority(bounded);
+    return true;
+}
+void ThreadState::add_held(RWLock &rwlock) {
+    const std::lock_guard<std::mutex> lock(thread_mutex);
+    held_rwlocks.push_back(rwlock);
 }
 
 void ThreadState::remove_held(RWLock &rwlock) {
     const std::lock_guard<std::mutex> lock(thread_mutex);
-    [[maybe_unused]] const Ref<RWLock> listed = held_rwlocks.remove(rwlock);
-    assert(listed);
+    assert(rwlock.held_link.linked());
+    held_rwlocks.remove(rwlock);
 }
 
 bool ThreadState::has_pending_callbacks() {
@@ -1086,8 +1118,10 @@ void ThreadState::run_event_handlers(std::unique_lock<std::mutex> &lock, SceUInt
             ++it;
             continue;
         }
-        // The run keeps the handler listed, and the list keeps it alive
+        // The run keeps the handler listed, and its reference keeps it alive once an unregister
+        // removes the UID
         ++handler.runs;
+        const ThreadEventHandlerRef held = ThreadEventHandlerRef::from(handler);
         list_lock.unlock();
         // Set before the handler calls, so with no handler a start racing this one gets NOT_DORMANT
         lock.lock();
@@ -1121,12 +1155,9 @@ SceKernelThreadInfo ThreadState::info() {
     info.initCpuAffinityMask = init_affinity_mask;
     info.currentCpuAffinityMask = affinity_mask;
     info.entry = SceKernelThreadEntry(entry_point);
-    // A thread whose kernel wait is over is READY until it goes on, and waits on nothing, like on a
-    // Vita, where the waker ends the wait. A host wait ends with its host call and stays WAITING.
-    const bool ready = status == ThreadStatus::waiting && !host_waiting && wait_over();
-    // The target shows only while the thread sleeps WAITING, since on a Vita a wait stores both at once
-    const WaitTarget reported = status == ThreadStatus::waiting && !ready ? wait_target : WaitTarget{};
-    info.status = ready ? SCE_KERNEL_THREAD_STATUS_READY : std::to_underlying(shown_status());
+    // The target shows only while the thread is WAITING, since on a Vita a wait stores both at once
+    const WaitTarget reported = status == ThreadStatus::waiting ? wait_target : WaitTarget{};
+    info.status = std::to_underlying(shown_status());
     info.waitType = reported.type;
     info.waitId = reported.id;
     info.exitStatus = returned_value;
@@ -1142,34 +1173,44 @@ int ThreadState::get_priority() const {
     return priority;
 }
 
-int ThreadState::change_priority(int new_priority) {
+int ThreadState::get_base_priority() const {
+    const std::lock_guard<std::mutex> lock(thread_mutex);
+    return base_priority;
+}
+
+int ThreadState::change_base_priority(int new_priority) {
     std::unique_lock<std::mutex> lock(thread_mutex);
+    // What the call returns
     const int old_priority = priority;
-    // A locked object makes the change let go of the thread and start over, which lets the
-    // object's holder go on
-    while (true) {
-        // The kernel's own objects, like the vblank event, have waiters too
-        const SceUID waited = wait_target.id;
-        Ref<Waitable> object = kernel.objects.find<Waitable>(waited);
-        if (!object)
-            object = kernel.kernel_objects.find<Waitable>(waited);
-        // A delay or no wait finds no object
-        if (!object) {
-            set_priority(new_priority);
-            break;
-        }
-        if (object->try_requeue(*this, new_priority, lock))
-            break;
-        lock.unlock();
-        std::this_thread::yield();
-        lock.lock();
-    }
+    base_priority = new_priority;
+    // A base below the ceiling of a held mutex waits for that mutex's free
+    if (new_priority > ceiling_bound)
+        return old_priority;
+    set_priority(new_priority);
+    take_priority_place(lock);
     return old_priority;
 }
 
 void ThreadState::set_priority(int new_priority) {
     priority = new_priority;
     tls_slot(TLS_CURRENT_PRIORITY) = new_priority;
+}
+
+void ThreadState::take_priority_place() {
+    std::unique_lock<std::mutex> lock(thread_mutex);
+    take_priority_place(lock);
+}
+
+void ThreadState::take_priority_place(std::unique_lock<std::mutex> &lock) {
+    // A wait that moved to another object meanwhile moves there. The priority is read in the step,
+    // since a newer change may come in while no lock is held, and the last one wins.
+    while (!change_wait(lock, [&](Waitable *queue) {
+        if (queue) {
+            queued_priority = priority;
+            queue->requeue(*this);
+        }
+    }))
+        lock.lock();
 }
 
 SceInt32 ThreadState::change_affinity_mask(SceInt32 new_affinity_mask) {
@@ -1196,7 +1237,7 @@ bool ThreadState::step() {
         return false;
     // A thread with no run, or one that is ending, has no instruction to step, and the wait ends
     // once it is dormant or deleted
-    step_requested = (status == ThreadStatus::running || status == ThreadStatus::waiting) && !exiting();
+    step_requested = (status == ThreadStatus::running || status == ThreadStatus::ready || status == ThreadStatus::waiting) && !exiting();
     debugger_hold = false;
     cv.notify_all();
     // The thread holds for the debugger again after the instruction

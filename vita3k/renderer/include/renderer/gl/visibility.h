@@ -48,6 +48,10 @@ public:
 
     void set_buffer(Ptr<uint32_t> address, uint32_t stride_per_core);
     void set_index(bool enable, uint32_t query_index, bool is_increment);
+    // a draw counts its samples for a visibility query
+    bool counting() const {
+        return enabled && buffer;
+    }
     void begin_draw(float resolution);
     void end_draw();
     void resolve(const MemState &mem);
