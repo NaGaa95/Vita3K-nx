@@ -246,7 +246,8 @@ COMMAND_SET_STATE(depth_bias) {
     switch (renderer.current_backend) {
     case Backend::OpenGL:
         if (is_front)
-            gl::sync_depth_bias(factor, unit, is_front);
+            // The slope factor applies per raster pixel, so it scales with the resolution.
+            gl::sync_depth_bias(static_cast<float>(factor) * renderer.res_multiplier, unit, is_front);
         break;
 
     case Backend::Vulkan:

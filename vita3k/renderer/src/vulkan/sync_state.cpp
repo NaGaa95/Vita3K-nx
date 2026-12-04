@@ -105,7 +105,11 @@ void sync_depth_bias(VKContext &context) {
     if (!context.is_recording)
         return;
 
-    context.render_cmd.setDepthBias(static_cast<float>(context.record.depth_bias_unit), 0.0, static_cast<float>(context.record.depth_bias_slope));
+    // The slope factor applies per raster pixel: at a higher resolution each
+    // pixel spans less depth, so it scales with the resolution the surface is
+    // drawn at (as the scissor does).
+    const float raster_scale = context.state.res_multiplier * context.surface_downscale;
+    context.render_cmd.setDepthBias(static_cast<float>(context.record.depth_bias_unit), 0.0, static_cast<float>(context.record.depth_bias_slope) * raster_scale);
 }
 
 void sync_depth_data(VKContext &context) {
