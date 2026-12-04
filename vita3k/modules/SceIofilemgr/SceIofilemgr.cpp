@@ -116,7 +116,12 @@ EXPORT(int, _sceIoOpen, const char *file, const int flags, const SceMode mode) {
     if (file == nullptr) {
         return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     }
+#ifdef __SWITCH__
+    if (const uint32_t count = count_path_log(PathLogChannel::Open, file); path_log_due(count))
+        LOG_INFO("Opening file: {} (open #{})", file, count);
+#else
     LOG_INFO("Opening file: {}", file);
+#endif
     return open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
 }
 

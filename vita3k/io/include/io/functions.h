@@ -57,6 +57,17 @@ std::string translate_path(const char *path, VitaIoDevice &device, const IOState
  */
 bool copy_path(const fs::path &src_path, const fs::path &vita_fs_path, const std::string &app_title_id, const std::string &app_category);
 
+#ifdef __SWITCH__
+// Per-path log sampling: the first uses of a path and then every 1000th are logged, so a game that
+// probes one missing file thousands of times does not spend its loading time writing the log.
+enum class PathLogChannel {
+    Open,
+    MissingDevice,
+};
+uint32_t count_path_log(PathLogChannel channel, const char *path);
+inline bool path_log_due(uint32_t count) { return count <= 3 || count % 1000 == 0; }
+#endif
+
 SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name);
 int read_file(void *data, IOState &io, SceUID fd, SceSize size, const char *export_name);
 int read_file_at(void *data, IOState &io, SceUID fd, SceSize size, SceOff offset, const char *export_name);
