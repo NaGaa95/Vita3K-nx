@@ -1617,7 +1617,7 @@ void VKState::swap_window() {
     const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     auto deadline = pipeline_cache.next_pipeline_cache_save.load(std::memory_order_relaxed);
     if (time_s >= deadline && pipeline_cache.next_pipeline_cache_save.compare_exchange_strong(deadline, std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed)) {
-        pipeline_cache.save_pipeline_cache();
+        pipeline_cache.save_pipeline_cache_async();
     }
 }
 

@@ -456,7 +456,67 @@ void PipelineCache::read_pipeline_cache() {
     LOG_INFO("Pipeline cache read and loaded");
 }
 
+std::vector<uint64_t> PipelineCache::pipeline_keys() const {
+    std::vector<uint64_t> keys;
+    keys.reserve(pipelines.size());
+    for (const auto &[hash, _] : pipelines)
+        keys.push_back(hash);
+    return keys;
+}
+
 void PipelineCache::save_pipeline_cache() {
+    stop_background_save();
+    write_pipeline_cache(pipeline_keys());
+}
+
+void PipelineCache::save_pipeline_cache_async() {
+    std::vector<uint64_t> keys = pipeline_keys();
+    {
+        const std::lock_guard<std::mutex> lock(save_mutex);
+        save_request = std::move(keys);
+        save_stop = false;
+    }
+    if (!save_thread.joinable())
+        save_thread = std::thread([this] { saver_thread(); });
+    save_cv.notify_one();
+}
+
+void PipelineCache::saver_thread() {
+#ifdef __SWITCH__
+    switch_allow_helper_core("pipeline cache saver");
+#endif
+    std::unique_lock<std::mutex> lock(save_mutex);
+    while (true) {
+        save_cv.wait(lock, [this] { return save_stop || save_request.has_value(); });
+        if (!save_request) {
+            if (save_stop)
+                return;
+            continue;
+        }
+        const std::vector<uint64_t> keys = std::move(*save_request);
+        save_request.reset();
+        lock.unlock();
+        write_pipeline_cache(keys);
+        lock.lock();
+    }
+}
+
+void PipelineCache::stop_background_save() {
+    if (!save_thread.joinable())
+        return;
+    {
+        const std::lock_guard<std::mutex> lock(save_mutex);
+        save_stop = true;
+    }
+    save_cv.notify_one();
+    save_thread.join();
+    save_thread = std::thread();
+    const std::lock_guard<std::mutex> lock(save_mutex);
+    save_request.reset();
+    save_stop = false;
+}
+
+void PipelineCache::write_pipeline_cache(const std::vector<uint64_t> &keys) {
     try {
         std::vector<ShadersHash> hashes;
         {
@@ -468,15 +528,15 @@ void PipelineCache::save_pipeline_cache() {
         const auto data = state.device.getPipelineCacheData(pipeline_cache);
         if (!data.empty()) {
             const auto path = state.shaders_path / fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
-            std::vector<uint8_t> header(sizeof(pipeline_cache_magic) + sizeof(size_t) + pipelines.size() * sizeof(uint64_t));
+            std::vector<uint8_t> header(sizeof(pipeline_cache_magic) + sizeof(size_t) + keys.size() * sizeof(uint64_t));
             auto cursor = header.data();
             const auto append = [&]<typename T>(T value) {
                 std::memcpy(cursor, &value, sizeof(value));
                 cursor += sizeof(value);
             };
             append(pipeline_cache_magic);
-            append(pipelines.size());
-            for (const auto &[hash, _] : pipelines)
+            append(keys.size());
+            for (const uint64_t hash : keys)
                 append(hash);
 
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -498,6 +558,7 @@ void PipelineCache::cleanup() {
     // stop threads
     if (use_async_compilation)
         set_async_compilation(false);
+    stop_background_save();
 #ifdef __SWITCH__
     if (pipeline_cache && !state.shaders_path.empty())
         save_pipeline_cache();

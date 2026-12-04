@@ -16,6 +16,8 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #pragma once
+#include <mutex>
+#include <optional>
 
 #include <blockingconcurrentqueue.h>
 #include <util/containers.h>
@@ -124,6 +126,18 @@ private:
     // each pipeline compiler thread uses this function as its entrypoint
     void compiler_thread(MemState &mem);
 
+    // Writes the cache files for these pipeline keys (taken on the render thread,
+    // which owns the pipeline map).
+    void write_pipeline_cache(const std::vector<uint64_t> &keys);
+    std::vector<uint64_t> pipeline_keys() const;
+    void saver_thread();
+    void stop_background_save();
+    std::thread save_thread;
+    std::mutex save_mutex;
+    std::condition_variable save_cv;
+    std::optional<std::vector<uint64_t>> save_request;
+    bool save_stop = false;
+
     vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, bool has_casts, bool with_raw_attachment, MemState &mem, bool cache_only = false);
 
 public:
@@ -145,11 +159,15 @@ public:
     vk::PipelineLayout pipeline_layouts[17][17] = {};
 
     PipelineCache(VKState &state);
+    ~PipelineCache() { stop_background_save(); }
     void init(bool support_rasterized_order_access);
     void cleanup();
 
     void read_pipeline_cache();
     void save_pipeline_cache();
+    // The same, written by a background thread: an SD card write on the render
+    // thread showed up as a stutter.
+    void save_pipeline_cache_async();
 
     vk::RenderPass retrieve_render_pass(vk::Format format, bool depth_load, bool stencil_load, bool force_store, bool is_color_transient, bool no_color = false, bool has_raw_attachment = false);
     bool render_pass_has_raw_attachment(vk::RenderPass pass) const {
