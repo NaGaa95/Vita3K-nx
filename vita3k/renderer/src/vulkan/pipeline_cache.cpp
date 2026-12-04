@@ -28,6 +28,7 @@
 #include <shader/spirv_recompiler.h>
 
 #include <util/fs.h>
+#include <util/hash.h>
 #include <util/log.h>
 #include <util/switch_storage.h>
 #include <util/switch_thread.h>
@@ -35,6 +36,7 @@
 #include <SDL3/SDL_cpuinfo.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -57,6 +59,41 @@ struct PipelineVertexProgram {
     const std::vector<SceGxmVertexAttribute> &attributes;
     const VertexProgram &renderer_data;
 };
+
+// A shader's translation depends on its GXP and, for some draws, on more: a fragment
+// program's colour target when it has one channel or two F32 channels (where the colour
+// is read from, and F16 results kept at F32), and a vertex program's attributes when its
+// GXP declares none (stripped symbols) or the GPU lacks scaled or RGB attribute formats.
+// Those draws get their own key, so a module translated for one target or attribute
+// layout is not reused for another. Every other draw keeps the GXP's own hash.
+static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hints &hints) {
+    const int one_channel = gxm::one_channel_source_component(hints.color_format);
+    const bool f32f32 = gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
+    if (one_channel <= 0 && !f32f32)
+        return hash;
+    std::array<uint8_t, sizeof(Sha256Hash) + 3> keyed{};
+    std::copy(hash.begin(), hash.end(), keyed.begin());
+    keyed[sizeof(Sha256Hash)] = 'C';
+    keyed[sizeof(Sha256Hash) + 1] = static_cast<uint8_t>(std::max(one_channel, 0));
+    keyed[sizeof(Sha256Hash) + 2] = f32f32 ? 1 : 0;
+    return sha256(keyed.data(), keyed.size());
+}
+
+static Sha256Hash vertex_shader_key(const PipelineVertexProgram &vertex_program, const FeatureState &features) {
+    const VertexProgram &data = vertex_program.renderer_data;
+    const bool stripped = data.attribute_infos.empty() && vertex_program.program && vertex_program.program->primary_reg_count != 0;
+    if (!stripped && features.support_scaled_attribute_formats && features.support_rgb_attributes)
+        return data.hash;
+    std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
+    keyed.push_back('A');
+    for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
+        keyed.push_back(static_cast<uint8_t>(attribute.regIndex & 0xff));
+        keyed.push_back(static_cast<uint8_t>(attribute.regIndex >> 8));
+        keyed.push_back(attribute.componentCount);
+        keyed.push_back(static_cast<uint8_t>(attribute.format));
+    }
+    return sha256(keyed.data(), keyed.size());
+}
 
 struct PipelineFragmentProgram {
     const SceGxmProgram &program;
@@ -1074,7 +1111,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool maskupdate = fragment_program_gxm.is_maskupdate;
     const bool is_fragment_disabled = !maskupdate && (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || gxm_fragment_shader->has_no_effect());
-    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_program.hash, true, false, mem, hints);
+    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_shader_key(vertex_program_gxm, state.features), true, false, mem, hints);
     vk::PipelineShaderStageCreateInfo fragment_shader;
     if (is_fragment_disabled && state.features.use_mask_bit) {
         const std::lock_guard<std::mutex> lock(shaders_mutex);
@@ -1092,7 +1129,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
             .pName = "main_fs"
         };
     } else if (!is_fragment_disabled) {
-        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_program.hash, false, maskupdate, mem, hints, record.is_gamma_corrected, has_casts);
+        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_shader_key(fragment_program.hash, hints), false, maskupdate, mem, hints, record.is_gamma_corrected, has_casts);
     }
     const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
     // Depth-only draws still need the mask test before depth/stencil updates.
@@ -1281,8 +1318,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         bool modules_ready;
         {
             std::lock_guard lock(shaders_mutex);
-            const auto vertex = shaders.find(vertex_program.renderer_data.hash);
-            const auto fragment = shaders.find(fragment_program.hash);
+            const auto vertex = shaders.find(vertex_shader_key(vertex_program, state.features));
+            const auto fragment = shaders.find(fragment_shader_key(fragment_program.hash, context.shader_hints));
             modules_ready = vertex != shaders.end() && vertex->second.module
                 && fragment != shaders.end() && fragment->second.module;
         }
