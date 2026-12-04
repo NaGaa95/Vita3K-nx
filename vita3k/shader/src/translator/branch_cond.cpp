@@ -260,7 +260,9 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
     if (is_signed_integer_data_type(load_data_type)) {
         index_tb_comp = 1;
     } else if (is_unsigned_integer_data_type(load_data_type)) {
-        index_tb_comp = 2;
+        // The sign test of a 32-bit result reads bit 31 (Super Hero Nation's
+        // clouds).
+        index_tb_comp = (load_data_type == DataType::UINT32 && !is_sub_opcode(inst.opcode)) ? 1 : 2;
     }
 
     const spv::Op used_comp_op = tb_comp_ops[index_tb_comp][compare_include_equal][sign_test];
