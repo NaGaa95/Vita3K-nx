@@ -64,6 +64,13 @@ void VoiceScheduler::deque_insert(const MemState &mem, Voice *voice) {
 
 bool VoiceScheduler::play(const MemState &mem, Voice *voice) {
     const std::lock_guard<std::recursive_mutex> guard(mutex);
+    // A voice that already plays keeps playing, back in the queue if it fell out.
+    if (voice->state == VOICE_STATE_ACTIVE) {
+        if (!voice->is_paused && get_position(voice) == -1)
+            deque_insert(mem, voice);
+        return true;
+    }
+
     if (voice->state != VOICE_STATE_AVAILABLE)
         return false;
 
