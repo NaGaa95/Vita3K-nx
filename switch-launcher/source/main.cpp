@@ -6466,6 +6466,99 @@ static bool confirmBoxStatic(const char *title,std::initializer_list<const char*
   return confirmBox(title,translated);
 }
 
+#ifndef __SWITCH2__
+static void vistaOffer(){
+  SDL_Texture *logo=IMG_LoadTexture(g_ren,"romfs:/vista.png");
+  const int pw=std::min(SW-32,g_launcherPortrait?SW-40:780);
+  const int logoSize=120,textX=28+logoSize+24,textWidth=pw-textX-28;
+  const std::vector<std::string> paragraphs[]={
+    wrapTextLines(g_font_sm,uiText("Vista runs Vita games natively instead of translating their code, so they run faster."),textWidth),
+    wrapTextLines(g_font_sm,uiText("It needs Xenosphere for your Atmosphère version, and can move your games over on its first start."),textWidth)};
+  const int lineStep=fontHeight(g_font_sm)+8,headerH=fontHeight(g_font_big)+12;
+  const int bodyH=std::max(logoSize,headerH+(int)(paragraphs[0].size()+paragraphs[1].size())*lineStep+8);
+  const int bw=std::min(230,(pw-54)/2),bh=56,ph=std::min(SH-32,28+bodyH+24+bh+24);
+  const int px=(SW-pw)/2,py=(SH-ph)/2,bby=py+ph-bh-24,getx=SW/2-bw-12,laterx=SW/2+12;
+  LauncherTransfer transfer;
+  std::atomic_bool done{false};
+  std::thread worker;
+  std::string error;
+  bool downloading=false,ok=false;
+  const auto drawChoice=[&](int x,SDL_Texture *glyph,const char *label,SDL_Color face){
+    roundedRect(x,bby,bw,bh,5,face);
+    const std::string shown=uiText(label);
+    int gw=0,gh=0;if(glyph)SDL_QueryTexture(glyph,nullptr,nullptr,&gw,&gh);gw/=GLYPH_SS;gh/=GLYPH_SS;
+    const int left=x+(bw-gw-8-textW(g_font,shown.c_str()))/2;
+    if(glyph){SDL_Rect icon={left,bby+(bh-gh)/2,gw,gh};SDL_RenderCopy(g_ren,glyph,nullptr,&icon);}
+    drawText(g_font,left+gw+8,bby+(bh-fontHeight(g_font))/2,shown.c_str(),COL_TXT);
+  };
+  for(;;){
+    if(!beginUiFrame()){transfer.cancel=true;break;}
+    SDL_Event e;
+    navRepeat();
+    bool start=false,close=false;
+    while(pollUiEvent(e)){
+      pumpStick(e);
+      { int tx=0,ty=0; if(touchFeed(e,&tx,&ty)==TOUCH_TAP&&ty>=bby&&ty<bby+bh){
+          if(!downloading&&tx>=getx&&tx<getx+bw) start=true;
+          else if(tx>=(downloading?SW/2-bw/2:laterx)&&tx<(downloading?SW/2-bw/2:laterx)+bw) close=true;
+      } }
+      if(e.type==SDL_QUIT) close=true;
+      if(e.type==SDL_CONTROLLERBUTTONDOWN){
+        if(e.cbutton.button==BTN_CONFIRM&&!downloading) start=true;
+        if(e.cbutton.button==BTN_CANCEL) close=true;
+      }
+    }
+    if(start&&!g_networkReady){
+      modalMessageStatic("No connection",{"Connect the Switch to the internet to download Vista."});
+      continue;
+    }
+    if(start){
+      downloading=true;
+      worker=std::thread([&]{ok=LauncherUpdate_DownloadVista(transfer,error);done=true;});
+    }
+    if(close){
+      if(!downloading) break;
+      transfer.cancel=true;
+    }
+    if(downloading&&done) break;
+
+    clearUiBackground();
+    glassPanel(px,py,pw,ph);
+    if(logo){SDL_Rect icon={px+28,py+28,logoSize,logoSize};SDL_RenderCopy(g_ren,logo,nullptr,&icon);}
+    const int left=px+textX;
+    int y=py+26;
+    drawText(g_font_big,left,y,"Vista",COL_TXT);
+    y+=fontHeight(g_font_big)+12;
+    if(!downloading){
+      for(const auto &paragraph:paragraphs){
+        for(const std::string &line:paragraph){drawText(g_font_sm,left,y,line.c_str(),COL_TXT);y+=lineStep;}
+        y+=8;
+      }
+      drawChoice(getx,g_gA,"Download",(SDL_Color){24,96,140,255});
+      drawChoice(laterx,g_gB,"Not now",COL_FOCUS);
+    } else {
+      const std::uint64_t got=transfer.downloaded,total=transfer.total;
+      char status[96];
+      if(transfer.cancel) snprintf(status,sizeof(status),"%s",uiText("Cancelling...").c_str());
+      else if(total) snprintf(status,sizeof(status),"%s %.1f / %.1f MB",uiText("Downloading Vista").c_str(),got/1048576.0,total/1048576.0);
+      else snprintf(status,sizeof(status),"%s",uiText("Connecting...").c_str());
+      drawText(g_font_sm,left,y,status,COL_TXT);
+      drawProgressBar(left,y+lineStep+6,textWidth,12,total?(double)got/total:0.0);
+      drawChoice(SW/2-bw/2,g_gB,"Cancel",COL_FOCUS);
+    }
+    presentUi();waitForNextFrame();
+  }
+  if(worker.joinable()) worker.join();
+  if(logo) SDL_DestroyTexture(logo);
+  if(!downloading) return;
+  if(ok)
+    modalMessageStatic("Vista downloaded",{"Saved to sdmc:/switch/vista/vista.nro.",
+      "Install Xenosphere (aks796.github.io/xenosphere), then start Vista from a HOME menu icon."});
+  else if(!transfer.cancel)
+    modalMessage("Download failed",{error});
+}
+#endif
+
 static std::string installedReleaseTag(){
   const std::string built=LauncherUpdate_BuiltReleaseTag();
   const std::string stored=trim(storeGet(g_global,INSTALLED_RELEASE_TAG_KEY,""));
@@ -8432,6 +8525,14 @@ int main(int argc, char **argv){
   if(!launch&&g_griddbReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
     LauncherUpdate_StartCheck(installedReleaseTag());
 
+
+#ifndef __SWITCH2__
+  // Shown once, after an update or a new install.
+  if(!launch && strcmp(storeGet(g_global,"Wrapper/VistaOfferShown","0"),"1")!=0){
+    storeSet(g_global,"Wrapper/VistaOfferShown","1"); storeSave(g_global,LAUNCHER_INI);
+    vistaOffer();
+  }
+#endif
 
   // First-start firmware nudge (once): games need the PS Vita firmware for fonts,
   // video and dialogs. Skipped on a forwarder headless boot (launch already set).
