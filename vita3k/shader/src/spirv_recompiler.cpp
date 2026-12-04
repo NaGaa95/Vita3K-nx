@@ -1530,6 +1530,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         spv::Id thread_buffer = b.makeArrayType(f32, b.makeUintConstant(size_in_f32), sizeof(float));
 
         spv_params.thread_buffer = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, thread_buffer, "thread_buffer");
+        spv_params.thread_buffer_f32_count = size_in_f32;
     }
 
     int32_t in_fcount_allocated = 0;
