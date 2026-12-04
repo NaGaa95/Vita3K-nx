@@ -163,7 +163,7 @@ EXPORT(int, _sceFiosKernelOverlayResolveSync, SceUID pid, int resolveFlag, const
     if (!pInPath)
         return RET_ERROR(SCE_FIOS_ERROR_BAD_PTR);
 
-    return copy_resolved_path(emuenv, pOutPath, maxPath, resolve_path(emuenv.io, pInPath));
+    return copy_resolved_path(emuenv, pOutPath, maxPath, resolve_path(emuenv.io, pInPath, emuenv.vita_fs_path));
 }
 
 EXPORT(int, _sceFiosKernelOverlayResolveWithRangeSync, SceUID pid, int resolveFlag, const char *pInPath, sceFiosKernelOverlayResolveWithRangeSync_opt *opt) {
@@ -175,7 +175,7 @@ EXPORT(int, _sceFiosKernelOverlayResolveWithRangeSync, SceUID pid, int resolveFl
     const SceUInt32 max_order = (opt->loOrderFilter == 0 && opt->hiOrderFilter == 0)
         ? 0x7F
         : static_cast<uint8_t>(opt->hiOrderFilter);
-    return copy_resolved_path(emuenv, opt->pOutPath, opt->maxPath, resolve_path(emuenv.io, pInPath, min_order, max_order));
+    return copy_resolved_path(emuenv, opt->pOutPath, opt->maxPath, resolve_path(emuenv.io, pInPath, emuenv.vita_fs_path, min_order, max_order));
 }
 
 EXPORT(int, _sceFiosKernelOverlayThreadIsDisabled) {
