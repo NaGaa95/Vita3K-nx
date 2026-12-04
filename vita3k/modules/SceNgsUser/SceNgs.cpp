@@ -905,6 +905,11 @@ EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
     auto &scheduler = voice->rack->system->voice_scheduler;
     const std::lock_guard<std::recursive_mutex> lock(scheduler.mutex);
     const std::lock_guard<std::mutex> voice_lock(*voice->voice_mutex);
+    // Only a playing voice can be keyed off: one that is not playing yet (or any
+    // more) keeps its state, so a sound started right after is not cut
+    // (Killzone's gunfire).
+    if (voice->state != ngs::VoiceState::VOICE_STATE_ACTIVE)
+        return SCE_NGS_OK;
     for (size_t i = 0; i < voice->rack->modules.size(); ++i) {
         if (voice->rack->modules[i] && voice->rack->modules[i]->module_id() == 0x5CE3
             && ngs::EnvelopeModule::can_release(emuenv.mem, voice->datas[i])) {
