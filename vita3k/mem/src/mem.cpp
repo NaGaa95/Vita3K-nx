@@ -1284,6 +1284,13 @@ void free(MemState &state, Address address) {
     const uint32_t page_num = address / STANDARD_PAGE_SIZE;
     assert(page_num >= 0);
 
+    // A free that arrives after deinit_mem (a game closing) has no table to
+    // look in.
+    if (!state.alloc_table) {
+        LOG_ERROR("Freeing 0x{:X} after guest memory was released", address);
+        return;
+    }
+
     AllocMemPage &page = state.alloc_table[page_num];
     if (!page.allocated) {
         // The stale size may span pages now owned by other allocations.
