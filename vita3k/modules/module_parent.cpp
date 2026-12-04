@@ -18,6 +18,7 @@
 #include "io/functions.h"
 #include "io/io.h"
 
+#include <modules/guest_code_fixes.h>
 #include <modules/module_parent.h>
 
 #include <cpu/arm.h>
@@ -233,6 +234,7 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path) {
         if (module_id >= 0) {
             const auto module = lock_and_find(module_id, emuenv.kernel.loaded_modules, emuenv.kernel.mutex);
             LOG_INFO("Module {} (at \"{}\") loaded", module->info.module_name, module_path);
+            apply_guest_code_fixes(emuenv, module->info);
         } else {
             LOG_ERROR("Failed to load module {}", module_path);
         }
