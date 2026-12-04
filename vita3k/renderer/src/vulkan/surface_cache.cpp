@@ -618,6 +618,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             color_surface_queue.set_as_lru(&info);
         } else {
             color_surface_queue.set_as_mru(&info);
+            info.bound_width = static_cast<uint16_t>(std::min<uint32_t>(original_width, info.original_width));
+            info.bound_height = static_cast<uint16_t>(std::min<uint32_t>(original_height, info.original_height));
             update_rendered_extent(info);
 
             if (info.data && *info.dirty)
@@ -675,6 +677,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     info_added.original_height = original_height;
     info_added.rendered_w = 0;
     info_added.rendered_h = 0;
+    info_added.bound_width = static_cast<uint16_t>(original_width);
+    info_added.bound_height = static_cast<uint16_t>(original_height);
     info_added.written_x0 = INT32_MAX;
     info_added.written_y0 = INT32_MAX;
     info_added.written_x1 = 0;
@@ -2326,6 +2330,14 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
         sync_y0 = std::max(sync_y0, last_written_surface->written_y0);
         sync_x1 = std::min(sync_x1, last_written_surface->written_x1);
         sync_y1 = std::min(sync_y1, last_written_surface->written_y1);
+        if (sync_x1 <= sync_x0 || sync_y1 <= sync_y0)
+            return nullptr;
+    }
+    // Never past the size the game last bound (Madden NFL 13 crashed when a
+    // smaller re-bind was written back at the old size).
+    if (last_written_surface->bound_width > 0 && last_written_surface->bound_height > 0) {
+        sync_x1 = std::min(sync_x1, static_cast<int32_t>(last_written_surface->bound_width));
+        sync_y1 = std::min(sync_y1, static_cast<int32_t>(last_written_surface->bound_height));
         if (sync_x1 <= sync_x0 || sync_y1 <= sync_y0)
             return nullptr;
     }
