@@ -982,7 +982,7 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolume, ngs::Patch *patch, const SceInt32 ou
         return SCE_NGS_OK;
 
     // Games set the volumes of a patch whose routing they removed.
-    if (!patch)
+    if (!patch || output_channel < 0 || output_channel > 1 || input_channel < 0 || input_channel > 1)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     patch->volume_matrix[output_channel][input_channel] = vol;
@@ -995,7 +995,7 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolumes, ngs::Patch *patch, const SceInt32 o
     if (!emuenv.cfg.current_config.ngs_enable)
         return SCE_NGS_OK;
 
-    if (!patch)
+    if (!patch || !volumes || output_channel < 0 || output_channel > 1)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     for (int i = 0; i < std::min(vols, 2); i++)
@@ -1009,7 +1009,7 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolumesMatrix, ngs::Patch *patch, const SceN
     if (!emuenv.cfg.current_config.ngs_enable)
         return 0;
 
-    if (!patch)
+    if (!patch || !matrix)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     memcpy(patch->volume_matrix, matrix->matrix, sizeof(matrix->matrix));
