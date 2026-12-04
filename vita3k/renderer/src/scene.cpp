@@ -127,6 +127,17 @@ COMMAND(handle_set_context) {
 
     if (color_surface && !color_surface->disabled) {
         render_context->record.color_surface = *color_surface;
+        // A colour surface of zero size has nothing to draw into: the scene is
+        // drawn without it (Zero Time Dilemma).
+        if (color_surface->data && (color_surface->width == 0 || color_surface->height == 0)) {
+            static uint32_t zero_size_surfaces = 0;
+            if (++zero_size_surfaces <= 8 || zero_size_surfaces % 1000 == 0)
+                LOG_WARN("Colour surface at 0x{:X} is {}x{} (format 0x{:X}); scene drawn without it ({} so far)",
+                    color_surface->data.address(), color_surface->width, color_surface->height,
+                    static_cast<uint32_t>(color_surface->colorFormat), zero_size_surfaces);
+            render_context->record.color_surface.data = nullptr;
+            render_context->record.color_surface.downscale = false;
+        }
     } else {
         render_context->record.color_surface.data = nullptr;
         render_context->record.color_surface.downscale = false;
