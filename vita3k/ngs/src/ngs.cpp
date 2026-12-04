@@ -26,7 +26,74 @@
 
 #include <util/vector_utils.h>
 
+#include <unordered_map>
+
 namespace ngs {
+namespace {
+struct VoiceHostState {
+    std::vector<ModuleData> datas;
+    Voice::PatchTable patches;
+    std::mutex mutex;
+};
+
+struct SystemHostState {
+    std::vector<Rack *> racks;
+    VoiceScheduler voice_scheduler;
+};
+
+std::mutex host_states_mutex;
+std::unordered_map<const Voice *, std::unique_ptr<VoiceHostState>> voice_host_states;
+std::unordered_map<const System *, std::unique_ptr<SystemHostState>> system_host_states;
+
+template <typename Owner, typename HostState>
+HostState &find_host_state(std::unordered_map<const Owner *, std::unique_ptr<HostState>> &states, const Owner *owner) {
+    const std::lock_guard<std::mutex> guard(host_states_mutex);
+    std::unique_ptr<HostState> &state = states[owner];
+    if (!state)
+        state = std::make_unique<HostState>();
+    return *state;
+}
+
+template <typename Owner, typename HostState>
+void erase_host_state(std::unordered_map<const Owner *, std::unique_ptr<HostState>> &states, const Owner *owner) {
+    std::unique_ptr<HostState> state;
+    const std::lock_guard<std::mutex> guard(host_states_mutex);
+    const auto it = states.find(owner);
+    if (it != states.end()) {
+        state = std::move(it->second);
+        states.erase(it);
+    }
+}
+} // namespace
+
+std::vector<ModuleData> &Voice::datas() {
+    return find_host_state(voice_host_states, this).datas;
+}
+
+Voice::PatchTable &Voice::patches() {
+    return find_host_state(voice_host_states, this).patches;
+}
+
+std::mutex &Voice::mutex() {
+    return find_host_state(voice_host_states, this).mutex;
+}
+
+void Voice::release_host_state() {
+    erase_host_state(voice_host_states, this);
+}
+
+std::vector<Rack *> &System::racks() {
+    return find_host_state(system_host_states, this).racks;
+}
+
+VoiceScheduler &System::voice_scheduler() {
+    return find_host_state(system_host_states, this).voice_scheduler;
+}
+
+void System::release_host_state() {
+    erase_host_state(system_host_states, this);
+}
+
 Rack::Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size)
     : MempoolObject(memspace, memspace_size)
     , system(mama) {}
@@ -116,7 +183,7 @@ ModuleData::ModuleData()
 }
 
 SceNgsBufferInfo *ModuleData::lock_params(const MemState &mem) {
-    const std::lock_guard<std::mutex> guard(*parent->voice_mutex);
+    const std::lock_guard<std::mutex> guard(parent->mutex());
 
     // Save a copy of previous set of data
     if (flags & PARAMS_LOCK) {
@@ -133,7 +200,7 @@ SceNgsBufferInfo *ModuleData::lock_params(const MemState &mem) {
 }
 
 bool ModuleData::unlock_params(const MemState &mem) {
-    const std::lock_guard<std::mutex> guard(*parent->voice_mutex);
+    const std::lock_guard<std::mutex> guard(parent->mutex());
 
     parent->rack->modules[index]->on_param_change(mem, *this);
 
@@ -172,20 +239,22 @@ void Voice::init(Rack *mama) {
     is_paused = false;
     is_keyed_off = false;
 
-    datas.resize(mama->modules.size());
+    // Drop what a voice left at this address without being released.
+    release_host_state();
+    datas().resize(mama->modules.size());
 
-    for (uint32_t i = 0; i < MAX_OUTPUT_PORT; i++)
-        patches[i].resize(mama->patches_per_output);
+    for (Patches &port : patches())
+        port.resize(mama->patches_per_output);
 
     const auto input_count = std::count_if(mama->modules.begin(), mama->modules.end(), [](const auto &module) {
         return module && module->module_id() == InputMixerModule::input_mixer_module_id;
     });
     inputs.init(rack->system->granularity, std::max<uint16_t>(1, static_cast<uint16_t>(input_count)));
-    voice_mutex = std::make_unique<std::mutex>();
 }
 
 Ptr<Patch> Voice::patch(const MemState &mem, const int32_t index, int32_t subindex, int32_t dest_index, Ptr<Voice> source, Ptr<Voice> dest) {
-    const std::lock_guard<std::mutex> guard(*voice_mutex);
+    const std::lock_guard<std::mutex> guard(mutex());
+    PatchTable &patches = this->patches();
 
     Voice *destination = dest.get(mem);
     if (!destination || !destination->inputs.get_input_buffer_queue(dest_index))
@@ -235,12 +304,12 @@ Ptr<Patch> Voice::patch(const MemState &mem, const int32_t index, int32_t subind
 }
 
 bool Voice::remove_patch(const MemState &mem, const Ptr<Patch> patch) {
-    if (!patch || !voice_mutex) {
+    if (!patch) {
         return false;
     }
-    const std::lock_guard<std::mutex> guard(*voice_mutex);
+    const std::lock_guard<std::mutex> guard(mutex());
     bool found = false;
-    for (auto &patches_1 : patches) {
+    for (auto &patches_1 : patches()) {
         if (std::ranges::contains(patches_1, patch)) {
             found = true;
             break;
@@ -256,6 +325,7 @@ bool Voice::remove_patch(const MemState &mem, const Ptr<Patch> patch) {
 }
 
 ModuleData *Voice::module_storage(const uint32_t index) {
+    std::vector<ModuleData> &datas = this->datas();
     if (index >= datas.size()) {
         return nullptr;
     }
@@ -268,6 +338,7 @@ void Voice::transition(const MemState &mem, const VoiceState new_state) {
     state = new_state;
     state_generation++;
 
+    std::vector<ModuleData> &datas = this->datas();
     for (size_t i = 0; i < datas.size(); i++) {
         rack->modules[i]->on_state_change(mem, datas[i], old);
     }
@@ -403,7 +474,9 @@ bool init_system(State &ngs, const MemState &mem, SceNgsSystemInitParams *parame
     System *sys = memspace.cast<System>().get(mem);
     sys = new (sys) System(memspace, memspace_size);
 
-    sys->racks.resize(parameters->max_racks);
+    // Drop what a system left at this address without being released.
+    sys->release_host_state();
+    sys->racks().resize(parameters->max_racks);
 
     sys->max_voices = parameters->max_voices;
     sys->granularity = parameters->granularity;
@@ -420,19 +493,22 @@ bool init_system(State &ngs, const MemState &mem, SceNgsSystemInitParams *parame
 
 void release_system(State &ngs, const MemState &mem, System *system) {
     // this function assumes no ngs mutex is being held
-    for (Rack *rack : system->racks) {
+    for (Rack *rack : system->racks()) {
         if (!rack)
             continue;
         for (const auto &voice : rack->voices) {
-            system->voice_scheduler.deque_voice(voice.get(mem));
-            voice.get(mem)->~Voice();
+            Voice *v = voice.get(mem);
+            system->voice_scheduler().deque_voice(v);
+            v->release_host_state();
+            v->~Voice();
         }
         rack->~Rack();
     }
 
-    system->racks.clear();
+    system->racks().clear();
 
     vector_utils::erase_first(ngs.systems, system);
+    system->release_host_state();
     system->~System();
 }
 
@@ -472,20 +548,21 @@ bool init_rack(State &ngs, const MemState &mem, System *system, SceNgsBufferInfo
         v->init(rack);
 
         // Allocate parameter buffer info for each voice
+        std::vector<ModuleData> &datas = v->datas();
         for (size_t i = 0; i < rack->modules.size(); i++) {
-            v->datas[i].info.size = rack->modules[i]->get_buffer_parameter_size();
-            v->datas[i].info.data = rack->alloc_raw(v->datas[i].info.size);
+            datas[i].info.size = rack->modules[i]->get_buffer_parameter_size();
+            datas[i].info.data = rack->alloc_raw(datas[i].info.size);
             // from the behavior of games, it looks like the other info buffer (there are two copies because of VoiceLock) is located right after the first
             // one, so copy this behavior, to avoid a game overwriting some important ngs struct
-            rack->alloc_raw(v->datas[i].info.size);
+            rack->alloc_raw(datas[i].info.size);
 
-            v->datas[i].parent = v;
-            v->datas[i].index = static_cast<uint32_t>(i);
-            rack->modules[i]->initialize_voice_data(v->datas[i]);
+            datas[i].parent = v;
+            datas[i].index = static_cast<uint32_t>(i);
+            rack->modules[i]->initialize_voice_data(datas[i]);
         }
     }
 
-    system->racks.push_back(rack);
+    system->racks().push_back(rack);
 
     return true;
 }
@@ -495,13 +572,13 @@ void release_rack(State &ngs, const MemState &mem, System *system, Rack *rack) {
     if (!rack)
         return;
 
-    for (Rack *source_rack : system->racks) {
+    for (Rack *source_rack : system->racks()) {
         if (!source_rack || source_rack == rack)
             continue;
         for (const auto &voice : source_rack->voices) {
             Voice *source = voice.get(mem);
-            const std::lock_guard<std::mutex> guard(*source->voice_mutex);
-            for (const auto &output : source->patches) {
+            const std::lock_guard<std::mutex> guard(source->mutex());
+            for (const auto &output : source->patches()) {
                 for (const auto &handle : output) {
                     Patch *patch = handle.get(mem);
                     if (patch && std::ranges::contains(rack->voices, patch->dest)) {
@@ -514,7 +591,7 @@ void release_rack(State &ngs, const MemState &mem, System *system, Rack *rack) {
         }
     }
 
-    auto &pending = system->voice_scheduler.operations_pending;
+    auto &pending = system->voice_scheduler().operations_pending;
     const size_t pending_count = pending.size();
     for (size_t i = 0; i < pending_count; ++i) {
         const auto op = pending.front();
@@ -526,18 +603,20 @@ void release_rack(State &ngs, const MemState &mem, System *system, Rack *rack) {
     // remove all queued voices
     for (const auto &voice : rack->voices) {
         Voice *v = voice.get(mem);
-        system->voice_scheduler.deque_voice(voice.get(mem));
+        system->voice_scheduler().deque_voice(v);
         // clean up host resources per voice before destroying
-        for (size_t i = 0; i < rack->modules.size() && i < v->datas.size(); i++) {
+        std::vector<ModuleData> &datas = v->datas();
+        for (size_t i = 0; i < rack->modules.size() && i < datas.size(); i++) {
             if (rack->modules[i])
-                rack->modules[i]->cleanup_voice_state(v->datas[i]);
+                rack->modules[i]->cleanup_voice_state(datas[i]);
         }
+        v->release_host_state();
         // no need to free the voice from the rack
         v->~Voice();
     }
 
     // remove from system
-    vector_utils::erase_first(system->racks, rack);
+    vector_utils::erase_first(system->racks(), rack);
 
     // free pointer memory
     rack->~Rack();

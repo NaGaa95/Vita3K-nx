@@ -158,7 +158,7 @@ bool EnvelopeModule::process(KernelState &kern, const MemState &mem, const SceUI
                     logical->release_height = end_gain;
                     logical->release_start_height = end_gain;
                     logical->release_position_ms = 0.0;
-                    voice->rack->system->voice_scheduler.off(mem, voice);
+                    voice->rack->system->voice_scheduler().off(mem, voice);
                 }
             }
         }

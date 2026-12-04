@@ -39,7 +39,7 @@ void VoiceScheduler::deque_insert(const MemState &mem, Voice *voice) {
     int32_t lowest_dest_pos = queue.size();
 
     // Check its dependencies position
-    for (auto &patches : voice->patches) {
+    for (auto &patches : voice->patches()) {
         for (const auto patch : patches) {
             if (!patch) {
                 continue;
@@ -162,7 +162,7 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
         for (ngs::Voice *voice : queue_copy) {
             if (voice == master)
                 continue;
-            for (const auto &patches : voice->patches) {
+            for (const auto &patches : voice->patches()) {
                 for (const auto &patch_ptr : patches) {
                     if (!patch_ptr)
                         continue;
@@ -184,7 +184,7 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
         std::unordered_set<ngs::Voice *> has_outgoing;
 
         for (ngs::Voice *voice : queue_copy) {
-            for (const auto &patches : voice->patches) {
+            for (const auto &patches : voice->patches()) {
                 for (const auto &patch_ptr : patches) {
                     if (!patch_ptr)
                         continue;
@@ -228,7 +228,7 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
 
     for (ngs::Voice *voice : queue_copy) {
         // Modify the state, in peace....
-        std::unique_lock<std::mutex> voice_lock(*voice->voice_mutex);
+        std::unique_lock<std::mutex> voice_lock(voice->mutex());
         if (voice->is_paused || (voice->state != VOICE_STATE_ACTIVE && voice->state != VOICE_STATE_FINALIZING))
             continue;
 
@@ -238,9 +238,10 @@ void VoiceScheduler::update(KernelState &kern, const MemState &mem, const SceUID
         bool finished = false;
         uint32_t finished_module = 0;
 
+        std::vector<ModuleData> &datas = voice->datas();
         for (size_t i = 0; i < voice->rack->modules.size(); i++) {
             if (voice->rack->modules[i]) {
-                const bool module_finished = voice->rack->modules[i]->process(kern, mem, thread_id, voice->datas[i], scheduler_lock, voice_lock);
+                const bool module_finished = voice->rack->modules[i]->process(kern, mem, thread_id, datas[i], scheduler_lock, voice_lock);
                 if (voice->state_generation != generation || voice->is_paused) {
                     finished = false;
                     memset(voice->products, 0, sizeof(voice->products));
@@ -332,8 +333,9 @@ bool VoiceScheduler::resort_to_respect_dependencies(const MemState &mem, Voice *
     }
 
     // Check all dependencies, could be optimized- @sunho suggested dfs topological sort
-    for (size_t i = 0; i < source->patches.size(); i++) {
-        for (const auto &patch : source->patches[i]) {
+    Voice::PatchTable &patches = source->patches();
+    for (size_t i = 0; i < patches.size(); i++) {
+        for (const auto &patch : patches[i]) {
             if (!patch || !patch.get(mem)->is_active()) {
                 continue;
             }
