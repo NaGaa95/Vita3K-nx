@@ -227,7 +227,7 @@ EXPORT(int, sceAvcdecDecode, SceAvcdecCtrl *decoder, const SceAvcdecAu *au, SceA
 
     decoder_info->configure(&options);
     const auto send = decoder_info->send(au->es.pBuf.cast<uint8_t>().get(emuenv.mem), au->es.size);
-    decoder_info->set_res(pPicture->frame.frameWidth, pPicture->frame.frameHeight);
+    decoder_info->set_res(pPicture->frame.frameWidth, pPicture->frame.frameHeight, pPicture->frame.framePitch);
     if (send && decoder_info->receive(output)) {
         decoder_info->get_res(pPicture->frame.horizontalSize, pPicture->frame.verticalSize);
         decoder_info->get_pts(pPicture->info.pts.upper, pPicture->info.pts.lower);
