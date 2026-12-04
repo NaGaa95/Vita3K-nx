@@ -499,6 +499,11 @@ void release_system(State &ngs, const MemState &mem, System *system) {
         for (const auto &voice : rack->voices) {
             Voice *v = voice.get(mem);
             system->voice_scheduler().deque_voice(v);
+            std::vector<ModuleData> &datas = v->datas();
+            for (size_t i = 0; i < rack->modules.size() && i < datas.size(); i++) {
+                if (rack->modules[i])
+                    rack->modules[i]->cleanup_voice_state(datas[i]);
+            }
             v->release_host_state();
             v->~Voice();
         }
