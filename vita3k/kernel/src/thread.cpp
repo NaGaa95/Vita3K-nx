@@ -84,7 +84,8 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     , priority(this->init_priority)
     , affinity_mask(affinity_mask) {
     uid = id;
-    memset(stack.get_ptr<void>().get(mem), 0xcc, this->stack_size);
+    // The Vita fills a new thread's stack with 0xFF.
+    memset(stack.get_ptr<void>().get(mem), 0xff, this->stack_size);
     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);
 
     tls_slot(TLS_THREAD_ID) = id;
