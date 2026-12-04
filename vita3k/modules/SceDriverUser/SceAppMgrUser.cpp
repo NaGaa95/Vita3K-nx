@@ -36,8 +36,9 @@ struct SceAppMgrSaveDataDataDelete {
     uint8_t reserved[32];
     Ptr<SceAppUtilSaveDataDataSaveItem> files;
     int fileNum;
-    SceAppUtilMountPoint *mountPoint;
+    SceAppUtilMountPoint mountPoint;
 };
+static_assert(sizeof(SceAppMgrSaveDataDataDelete) == 0x44);
 
 struct SceAppMgrSaveDataData {
     int size;
@@ -46,9 +47,11 @@ struct SceAppMgrSaveDataData {
     uint8_t reserved[32];
     Ptr<SceAppUtilSaveDataDataSaveItem> files;
     int fileNum;
-    SceAppUtilMountPoint *mountPoint;
-    unsigned int *requiredSizeKiB;
+    SceAppUtilMountPoint mountPoint;
+    Ptr<unsigned int> requiredSizeKiB;
+    int unk_0x48;
 };
+static_assert(sizeof(SceAppMgrSaveDataData) == 0x4C);
 
 EXPORT(SceInt32, _sceAppMgrGetAppState, SceAppMgrAppState *appState, SceUInt32 sizeofSceAppMgrAppState, SceUInt32 buildVersion) {
     TRACY_FUNC(_sceAppMgrGetAppState, appState, sizeofSceAppMgrAppState, buildVersion);
@@ -584,22 +587,23 @@ EXPORT(int, sceAppMgrSaveDataDataSave, Ptr<SceAppMgrSaveDataData> data) {
         const auto file_path = construct_savedata0_path(files[i].dataPath.get(emuenv.mem));
         switch (files[i].mode) {
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_DIRECTORY:
-            create_dir(emuenv.io, file_path.c_str(), 0777, emuenv.vita_fs_path, export_name);
+            create_dir(emuenv.io, file_path.c_str(), 0, emuenv.vita_fs_path, export_name, true);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE:
             if (files[i].buf) {
-                fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+                fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
                 seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
                 close_file(emuenv.io, fd, export_name);
             }
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_APPEND | SCE_O_TRUNC, emuenv.vita_fs_path, export_name);
+            // The file keeps what was just written and ends after it
+            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY, 0, emuenv.vita_fs_path, export_name);
             truncate_file(fd, files[i].bufSize + files[i].offset, emuenv.io, export_name);
             close_file(emuenv.io, fd, export_name);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE:
         default:
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+            fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
             seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
             if (files[i].buf.get(emuenv.mem)) {
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);

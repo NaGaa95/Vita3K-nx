@@ -257,6 +257,13 @@ std::string construct_savedata0_path(const std::string &data, const char *ext) {
     return device::construct_normalized_path(VitaIoDevice::savedata0, data, ext);
 }
 
+// Opens a savedata0 file to write, making the file and its missing parent directories
+SceUID create_savedata0_file(IOState &io, const std::string &path, const fs::path &vita_fs_path, const char *export_name) {
+    if (const auto slash = path.find_last_of("/\\"); slash != std::string::npos)
+        create_dir(io, path.substr(0, slash).c_str(), 0, vita_fs_path, export_name, true);
+    return open_file(io, path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, IO_MODE_WRITABLE, vita_fs_path, export_name);
+}
+
 std::string construct_slotparam_path(const unsigned int data) {
     return construct_savedata0_path("SlotParam_" + std::to_string(data), "bin");
 }
@@ -282,7 +289,7 @@ static SceOff sdslot_data_offset(uint32_t slot_id) {
 }
 
 static void sdslot_load_existing(EmuEnvState &emuenv, std::vector<uint8_t> &buf, const char *export_name) {
-    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
     if (fd < 0)
         return;
     const SceOff size = seek_file(fd, 0, SCE_SEEK_END, emuenv.io, export_name);
@@ -306,7 +313,7 @@ static void sdslot_load_existing(EmuEnvState &emuenv, std::vector<uint8_t> &buf,
 
 static void sdslot_import_legacy(EmuEnvState &emuenv, std::vector<uint8_t> &buf, const char *export_name) {
     for (uint32_t i = 0; i < SDSLOT_MAX_SLOTS; i++) {
-        const auto fd = open_file(emuenv.io, construct_slotparam_path(i).c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+        const auto fd = open_file(emuenv.io, construct_slotparam_path(i).c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
         if (fd < 0)
             continue;
         if (read_file(buf.data() + sdslot_data_offset(i), emuenv.io, fd, SDSLOT_PARAM_SIZE, export_name) == static_cast<int>(SDSLOT_PARAM_SIZE))
@@ -317,7 +324,7 @@ static void sdslot_import_legacy(EmuEnvState &emuenv, std::vector<uint8_t> &buf,
 
 static bool sdslot_ensure_file(EmuEnvState &emuenv, const char *export_name) {
     const auto path = construct_sdslot_path();
-    const auto fd = open_file(emuenv.io, path.c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    const auto fd = open_file(emuenv.io, path.c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
     const bool exists = fd >= 0;
     if (exists) {
         uint8_t magic[sizeof(SDSLOT_MAGIC)]{};
@@ -338,17 +345,21 @@ static bool sdslot_ensure_file(EmuEnvState &emuenv, const char *export_name) {
     std::memcpy(buf.data(), SDSLOT_MAGIC, sizeof(SDSLOT_MAGIC));
 
     const auto tmp_path = construct_sdslot_temp_path();
-    if (const auto old_tmp = open_file(emuenv.io, tmp_path.c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name); old_tmp >= 0) {
+    if (const auto old_tmp = open_file(emuenv.io, tmp_path.c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name); old_tmp >= 0) {
         close_file(emuenv.io, old_tmp, export_name);
         remove_file(emuenv.io, tmp_path.c_str(), emuenv.vita_fs_path, export_name);
     }
 
-    const auto out = open_file(emuenv.io, tmp_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+    const auto out = create_savedata0_file(emuenv.io, tmp_path, emuenv.vita_fs_path, export_name);
     if (out < 0)
         return false;
     const int written = write_file(out, buf.data(), static_cast<SceSize>(buf.size()), emuenv.io, export_name);
     const int closed = close_file(emuenv.io, out, export_name);
-    if (written != static_cast<int>(buf.size()) || closed != 0 || rename(emuenv.io, tmp_path.c_str(), path.c_str(), emuenv.vita_fs_path, export_name) != 0) {
+    // The host rename replaces the slot file in one step, which a guest rename never does
+    std::error_code replace_error;
+    if (written == static_cast<int>(buf.size()) && closed == 0)
+        fs::rename(expand_path(emuenv.io, tmp_path.c_str(), emuenv.vita_fs_path), expand_path(emuenv.io, path.c_str(), emuenv.vita_fs_path), replace_error);
+    if (written != static_cast<int>(buf.size()) || closed != 0 || replace_error) {
         remove_file(emuenv.io, tmp_path.c_str(), emuenv.vita_fs_path, export_name);
         return false;
     }
@@ -359,7 +370,7 @@ bool sdslot_read_slot_param(EmuEnvState &emuenv, uint32_t slot_id, SceAppUtilSav
     if (slot_id >= SDSLOT_MAX_SLOTS)
         return false;
 
-    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
     if (fd >= 0) {
         uint8_t magic[sizeof(SDSLOT_MAGIC)]{};
         const SceOff size = seek_file(fd, 0, SCE_SEEK_END, emuenv.io, export_name);
@@ -382,7 +393,7 @@ bool sdslot_read_slot_param(EmuEnvState &emuenv, uint32_t slot_id, SceAppUtilSav
         close_file(emuenv.io, fd, export_name);
     }
 
-    const auto legacy_fd = open_file(emuenv.io, construct_slotparam_path(slot_id).c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    const auto legacy_fd = open_file(emuenv.io, construct_slotparam_path(slot_id).c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
     if (legacy_fd < 0)
         return false;
     const int n = read_file(param, emuenv.io, legacy_fd, SDSLOT_PARAM_SIZE, export_name);
@@ -396,7 +407,7 @@ static bool sdslot_write_slot(EmuEnvState &emuenv, uint32_t slot_id, const void 
     if (slot_id >= SDSLOT_MAX_SLOTS || !sdslot_ensure_file(emuenv, export_name))
         return false;
 
-    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_WRONLY, emuenv.vita_fs_path, export_name);
+    const auto fd = open_file(emuenv.io, construct_sdslot_path().c_str(), SCE_O_WRONLY, 0, emuenv.vita_fs_path, export_name);
     if (fd < 0)
         return false;
     std::vector<uint8_t> block(SDSLOT_BLOCK_SIZE, 0);
@@ -472,11 +483,11 @@ EXPORT(int, sceAppUtilSaveDataDataSave, SceAppUtilSaveDataFileSlot *slot, SceApp
         const auto file_path = construct_savedata0_path(data_path);
         switch (files[i].mode) {
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_DIRECTORY:
-            create_dir(emuenv.io, file_path.c_str(), 0777, emuenv.vita_fs_path, export_name);
+            create_dir(emuenv.io, file_path.c_str(), 0, emuenv.vita_fs_path, export_name, true);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE:
             if (files[i].buf) {
-                fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+                fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
                 if (fd < 0) {
                     LOG_WARN("sceAppUtilSaveDataDataSave: could not open '{}' for write ({})", file_path, log_hex(fd));
                     break;
@@ -485,7 +496,8 @@ EXPORT(int, sceAppUtilSaveDataDataSave, SceAppUtilSaveDataFileSlot *slot, SceApp
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
                 close_file(emuenv.io, fd, export_name);
             }
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_APPEND | SCE_O_TRUNC, emuenv.vita_fs_path, export_name);
+            // The file keeps what was just written and ends after it
+            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY, 0, emuenv.vita_fs_path, export_name);
             if (fd < 0) {
                 LOG_WARN("sceAppUtilSaveDataDataSave: could not reopen '{}' to truncate ({})", file_path, log_hex(fd));
                 break;
@@ -495,7 +507,7 @@ EXPORT(int, sceAppUtilSaveDataDataSave, SceAppUtilSaveDataFileSlot *slot, SceApp
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE:
         default:
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+            fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
             if (fd < 0) {
                 LOG_WARN("sceAppUtilSaveDataDataSave: could not open '{}' for write ({})", file_path, log_hex(fd));
                 break;
@@ -703,7 +715,7 @@ static SceInt32 SafeMemory(EmuEnvState &emuenv, void *buf, SceSize bufSize, SceO
     SceInt32 res = 0;
 
     // Open file when it exist
-    const auto fd = open_file(emuenv.io, safe_mem_path.c_str(), SCE_O_RDONLY, emuenv.vita_fs_path, export_name);
+    const auto fd = open_file(emuenv.io, safe_mem_path.c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
     if (fd > 0) {
         // Read file for set data inside safe mem when it exist
         res = read_file(safe_mem.data(), emuenv.io, fd, SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, export_name);
@@ -712,7 +724,7 @@ static SceInt32 SafeMemory(EmuEnvState &emuenv, void *buf, SceSize bufSize, SceO
 
     if ((fd < 0) || save) {
         // When safe mem no exist or in save mode, write it with set buffer inside data
-        const auto fd = open_file(emuenv.io, safe_mem_path.c_str(), SCE_O_WRONLY | SCE_O_CREAT, emuenv.vita_fs_path, export_name);
+        const auto fd = create_savedata0_file(emuenv.io, safe_mem_path, emuenv.vita_fs_path, export_name);
         memcpy(&safe_mem[offset], buf, bufSize);
         write_file(fd, safe_mem.data(), SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, emuenv.io, export_name);
         close_file(emuenv.io, fd, export_name);

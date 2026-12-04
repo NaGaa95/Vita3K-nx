@@ -1438,7 +1438,7 @@ enum LiveSetting {
     LIVE_SCREEN_FILTER = 0,
     LIVE_VSYNC,
     LIVE_STRETCH,
-    LIVE_FPS_HACK,
+    LIVE_VBLANK_RATE,
     LIVE_SURFACE_SYNC,
     LIVE_AUDIO_VOLUME,
     LIVE_PERF_OVERLAY,
@@ -1485,8 +1485,8 @@ static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuen
     rows[LIVE_VSYNC].toggle = cc.v_sync;
     rows[LIVE_STRETCH].primary = "Stretch to screen";
     rows[LIVE_STRETCH].toggle = cc.stretch_the_display_area;
-    rows[LIVE_FPS_HACK].primary = "FPS hack";
-    rows[LIVE_FPS_HACK].toggle = cc.fps_hack;
+    rows[LIVE_VBLANK_RATE].primary = "Vblank rate";
+    rows[LIVE_VBLANK_RATE].value = cc.vblank_rate > 0 ? fmt::format("{} Hz", cc.vblank_rate) : "Screen";
     rows[LIVE_SURFACE_SYNC].primary = "Disable surface sync";
     rows[LIVE_SURFACE_SYNC].toggle = cc.disable_surface_sync;
     rows[LIVE_AUDIO_VOLUME].primary = "Audio volume";
@@ -1545,10 +1545,15 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
         if (renderer)
             renderer->set_stretch_display(cc.stretch_the_display_area);
         break;
-    case LIVE_FPS_HACK:
-        cc.fps_hack = !cc.fps_hack;
-        emuenv.display.fps_hack = cc.fps_hack;
+    case LIVE_VBLANK_RATE: {
+        // 60 Hz (the Vita's), 120 Hz (what the FPS hack did for 30 FPS games) or the screen's rate
+        static constexpr int rates[] = { 60, 120, 0 };
+        const auto current = std::find(std::begin(rates), std::end(rates), cc.vblank_rate);
+        const int position = current == std::end(rates) ? 0 : static_cast<int>(current - std::begin(rates));
+        cc.vblank_rate = rates[cycle(position, 3)];
+        emuenv.display.vblank_rate = cc.vblank_rate;
         break;
+    }
     case LIVE_SURFACE_SYNC:
         cc.disable_surface_sync = !cc.disable_surface_sync;
         if (renderer)

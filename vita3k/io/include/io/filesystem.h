@@ -65,6 +65,13 @@ using SharedFilePtr = std::shared_ptr<SharedFile>;
 SharedFilePtr open_shared_file(const fs::path &path, int flags);
 #endif
 
+// Makes a new empty file in one host step that fails when the name already has an entry, gives 0 or
+// the host errno
+int create_new_file(const fs::path &path);
+
+// Renames an entry in one host step that fails when the new name already has an entry
+std::error_code rename_no_replace(const fs::path &from, const fs::path &to);
+
 // For opening Boost.Filesystem files, Boost returns wide strings for Windows, normal strings for other OS
 // Dirent and FILE only accept and return wide char strings for Windows, and normal for other OS
 #ifdef _WIN32

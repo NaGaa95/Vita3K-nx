@@ -75,6 +75,9 @@ struct VKState : public renderer::State {
 
     MemState *mem;
 
+    // every live context, they all use the fences of the frames
+    std::vector<VKContext *> contexts;
+
     // 0 = automatic, > 0 = order in instance.enumeratePhysicalDevices
     int gpu_idx;
 
@@ -209,7 +212,7 @@ struct VKState : public renderer::State {
     // return the matching buffer and offset for the memory location
     std::tuple<vk::Buffer, uint32_t> get_matching_mapping(const Ptr<void> address);
     // return the GPU buffer device address and valid relative byte range
-    std::tuple<uint64_t, int32_t, int32_t> get_matching_device_address(const Address address);
+    std::tuple<uintptr_t, int32_t, int32_t> get_matching_device_address(const Address address);
 #ifdef __ANDROID__
     bool support_custom_drivers() override;
     void set_turbo_mode(bool set) override;

@@ -44,7 +44,7 @@ apply_one "external/concurrentqueue" \
 # staging, guarded by __SWITCH2__) applies on top of dynarmic-switch.patch. Once
 # both are in, only the newer one reverse-applies; it carries the older one's
 # lines as context, so it reverse-applying means both are applied.
-DYNARMIC_HEAD="86458a0bd369d63ba4c2ef812cacbb6c9080c065"
+DYNARMIC_HEAD="dfa9202165da24c4ec93f5623f6d87e6f22bcd50"
 if [[ "$(git -C "$ROOT/external/dynarmic" rev-parse HEAD)" == "$DYNARMIC_HEAD" ]] &&
     git -C "$ROOT/external/dynarmic" apply --reverse --check \
         "$PATCH_DIR/dynarmic-switch2.patch" >/dev/null 2>&1; then

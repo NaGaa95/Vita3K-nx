@@ -46,30 +46,72 @@ typedef enum SceIoMode {
 } SceIoMode;
 
 typedef enum SceIoAccessMode {
-    SCE_S_IXUSR = 0x0001, //!< User execute permission
-    SCE_S_IWUSR = 0x0002, //!< User write permission
-    SCE_S_IRUSR = 0x0004, //!< User read permission
-    SCE_S_IRWXU = 0x0007, //!< User access rights mask
+    SCE_S_IXUSR = 000100, //!< User execute permission
+    SCE_S_IWUSR = 000200, //!< User write permission
+    SCE_S_IRUSR = 000400, //!< User read permission
+    SCE_S_IRWXU = 000700, //!< User access rights mask
 
-    SCE_S_IXGRP = 0x0008, //!< Group execute permission
-    SCE_S_IWGRP = 0x0010, //!< Group write permission
-    SCE_S_IRGRP = 0x0020, //!< Group read permission
-    SCE_S_IRWXG = 0x0038, //!< Group access rights mask
+    SCE_S_IXGRP = 000000, //!< Group execute permission
+    SCE_S_IWGRP = 000000, //!< Group write permission
+    SCE_S_IRGRP = 000000, //!< Group read permission
+    SCE_S_IRWXG = 000000, //!< Group access rights mask
 
-    SCE_S_IXOTH = 0x0040, //!< Others execute permission
-    SCE_S_IWOTH = 0x0080, //!< Others write permission
-    SCE_S_IROTH = 0x0100, //!< Others read permission
-    SCE_S_IRWXO = 0x01C0, //!< Others access rights mask
+    SCE_S_IXSYS = 000001, //!< System execute permission
+    SCE_S_IWSYS = 000002, //!< System write permission
+    SCE_S_IRSYS = 000004, //!< System read permission
+    SCE_S_IRWXS = 000007, //!< System access rights mask
 
-    SCE_S_ISVTX = 0x0200, //!< Sticky
-    SCE_S_ISGID = 0x0400, //!< Set GID
-    SCE_S_ISUID = 0x0800, //!< Set UID
+    SCE_S_IXOTH = 000001, //!< Others execute permission
+    SCE_S_IWOTH = 000002, //!< Others write permission
+    SCE_S_IROTH = 000004, //!< Others read permission
+    SCE_S_IRWXO = 000007, //!< Others access rights mask
 
-    SCE_S_IFDIR = 0x1000, //!< Directory
-    SCE_S_IFREG = 0x2000, //!< Regular file
-    SCE_S_IFLNK = 0x4000, //!< Symbolic link
-    SCE_S_IFMT = 0xF000, //!< Format bits mask
+    SCE_S_ISVTX = 000000, //!< Sticky
+    SCE_S_ISGID = 000000, //!< Set GID
+    SCE_S_ISUID = 000000, //!< Set UID
+
+    SCE_S_IFDIR = 0010000, //!< Directory
+    SCE_S_IFREG = 0020000, //!< Regular file
+    SCE_S_IFLNK = 0040000, //!< Symbolic link
+    SCE_S_IFMT = 0170000, //!< Format bits mask
 } SceIoAccessMode;
+
+// The bits a create or mkdir mode may hold. The system level bit makes owner read and system read and
+// write give a read only entry instead of a system one when the caller runs at a system access level,
+// and nothing reads the ignored bits.
+#define SCE_S_CREATE_PERMISSIONS 0777
+#define SCE_S_CREATE_SYSTEM_LEVEL 0x10000
+#define SCE_S_CREATE_IGNORED 0xF00000
+#define SCE_S_CREATE_MASK (SCE_S_CREATE_PERMISSIONS | SCE_S_CREATE_SYSTEM_LEVEL | SCE_S_CREATE_IGNORED)
+
+// The permissions of a writable entry, also the mode the internal creates pass
+#define IO_MODE_WRITABLE (SCE_S_IRUSR | SCE_S_IWUSR | SCE_S_IRSYS | SCE_S_IWSYS)
+// The permissions of a read only entry
+#define IO_MODE_READ_ONLY (SCE_S_IRUSR | SCE_S_IRSYS | SCE_S_IWSYS)
+// The permissions of an entry on a read only mount, which the system can't write either
+#define IO_MODE_MOUNT_READ_ONLY (SCE_S_IRUSR | SCE_S_IRSYS)
+
+// The longest path a call copies from the guest
+#define IO_PATH_COPY_MAX 0x400
+
+// The size of a directory, one cluster
+#define IO_DIRECTORY_SIZE 0x8000
+
+// The fields a chstat changes
+#define SCE_CST_MODE 0x0001
+#define SCE_CST_SIZE 0x0004
+#define SCE_CST_CT 0x0008
+#define SCE_CST_AT 0x0010
+#define SCE_CST_MT 0x0020
+
+// The dates an entry can hold
+#define IO_DATE_YEAR_MIN 1980
+#define IO_DATE_YEAR_MAX 2107
+#define IO_DATE_MONTH_MAX 12
+#define IO_DATE_DAY_MAX 31
+#define IO_DATE_HOUR_MAX 23
+#define IO_DATE_MINUTE_MAX 59
+#define IO_DATE_SECOND_MAX 59
 
 enum SceIoFileMode {
     SCE_SO_IXOTH = 0x0001, //!< Hidden execute permission
@@ -114,11 +156,18 @@ struct SceIoDirent {
     int dummy;
 };
 
+// The answer to the free space query, 0x18 bytes, or 0x28 with the volume fields
 struct SceIoDevInfo {
     SceInt64 max_size;
     SceInt64 free_size;
     SceSize cluster_size;
+    // 0 in the long answer, the 0xFF fill in the short one
+    SceUInt32 unused;
+    SceUInt32 serial;
+    char label[11];
+    char end;
 };
+static_assert(sizeof(SceIoDevInfo) == 0x28);
 
 enum SceFiosOverlayType : uint8_t {
     SCE_FIOS_OVERLAY_TYPE_OPAQUE,

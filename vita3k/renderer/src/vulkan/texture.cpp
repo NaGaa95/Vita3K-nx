@@ -122,16 +122,28 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const bool texture_is_cube = texture.texture_type() == SCE_GXM_TEXTURE_CUBE
         || texture.texture_type() == SCE_GXM_TEXTURE_CUBE_ARBITRARY;
 
+    // linear strided textures use the mag filter as the min filter too
+    const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
+        && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
+
     const bool color_convertible = renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture);
     if (color_convertible && !texture_is_cube) {
         // try to retrieve it from the color surface cache
-        lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, !is_vertex);
+        lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
     }
 
     bool is_depth_surface = false;
     if (!lookup_result.has_value() && !texture_is_cube && is_depth_stencil_compatible_format(base_format, is_depth_surface)) {
         // Try to retrieve depth/stencil cache
         lookup_result = context.state.surface_cache.retrieve_depth_stencil_as_texture(texture, &texture_viewport);
+    }
+
+    if (!is_vertex) {
+        const uint32_t bit = 1U << index;
+        if (lookup_result.has_value() && lookup_result->has_mipmaps)
+            context.curr_frag_ublock.base_block.surface_mask |= bit;
+        else
+            context.curr_frag_ublock.base_block.surface_mask &= ~bit;
     }
 
     if (lookup_result.has_value()) {
@@ -317,6 +329,9 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
     const vk::FormatProperties astc_support = state.physical_device.getFormatProperties(vk::Format::eAstc4x4SrgbBlock);
     support_astc = static_cast<bool>(astc_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
+    // The Vita stores each ETC1 block as two little endian words, which ETC2 sampling would misread, so keep decoding them.
+    support_etc = false;
+
     return true;
 }
 
@@ -341,6 +356,8 @@ static vk::Format linear_to_srgb(const vk::Format format) {
         return vk::Format::eBc3SrgbBlock;
     case vk::Format::eBc7UnormBlock:
         return vk::Format::eBc7SrgbBlock;
+    case vk::Format::eEtc2R8G8B8UnormBlock:
+        return vk::Format::eEtc2R8G8B8SrgbBlock;
     default: {
         LOG_WARN_ONCE("Trying to use gamma correction with non-compatible format {}", vk::to_string(format));
         return format;
@@ -398,6 +415,9 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
     if (gxm::is_bcn_format(base_format) && !support_dxt)
         // texture will be decompressed
         vk_format = bcn_to_rgba8(vk_format);
+    if (gxm::is_etc_format(base_format) && !support_etc)
+        // texture will be decompressed
+        vk_format = vk::Format::eR8G8B8A8Unorm;
     // Use a valid fallback for unsupported formats, including S5S5U6 and X8S8S8U8.
     if (vk_format == vk::Format::eUndefined)
         vk_format = vk::Format::eR8G8B8A8Unorm;
@@ -414,6 +434,9 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         // using mips, the overall memory needed will be 4/3 of the base memory
         // round up to 3/2
         memory_needed += memory_needed / 2;
+    if (mip_count > 1 && vk::texelsPerBlock(vk_format) > 1)
+        // the smallest mips still take one whole block, which the estimate above does not cover for small textures
+        memory_needed += 2 * vk::blockSize(vk_format);
     if (is_cube)
         memory_needed *= 6;
     // Every mip and cube face starts at a 16-byte aligned staging offset.
@@ -533,7 +556,7 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
 
     vk::DeviceSize upload_size;
     uint32_t buffer_height = height;
-    if (gxm::is_bcn_format(base_format)) {
+    if (gxm::is_bcn_format(base_format) || (gxm::is_etc_format(base_format) && support_etc)) {
         upload_size = renderer::texture::get_compressed_size(base_format, pixels_per_stride, height);
         pixels_per_stride = align(pixels_per_stride, 4);
         buffer_height = align(buffer_height, 4);

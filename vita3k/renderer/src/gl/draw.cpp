@@ -34,6 +34,8 @@
 #include <spdlog/fmt/bin_to_hex.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 
 namespace renderer::gl {
 static GLenum translate_primitive(SceGxmPrimitiveType primType) {
@@ -57,19 +59,24 @@ static GLenum translate_primitive(SceGxmPrimitiveType primType) {
     return GL_TRIANGLES;
 }
 
+// Data of a draw that is skipped must not leak into the next one, which would copy the stale streams
+static void drop_draw_data(GLContext &context) {
+    for (auto &stream : context.record.vertex_streams) {
+        stream.data = nullptr;
+        stream.size = 0;
+    }
+    clear_previous_uniform_storage(context);
+}
+
 void draw(GLState &renderer, GLContext &context, const FeatureState &features, SceGxmPrimitiveType type, SceGxmIndexFormat format, void *indices, size_t count, uint32_t instance_count,
-    MemState &mem, const Config &config) {
+    MemState &mem, const Config &config, int32_t base_vertex) {
     R_PROFILE(__func__);
 
     // a draw whose color nothing observes and which leaves depth, stencil and guest memory untouched has no effect,
     // unless it counts samples for a visibility query
     if (context.record.skip_color_output && !may_write_depth_stencil(context.record) && !may_store_to_memory(context.record, mem)
         && !context.visibility_queries.counting()) {
-        for (auto &stream : context.record.vertex_streams) {
-            stream.data = nullptr;
-            stream.size = 0;
-        }
-        clear_previous_uniform_storage(context);
+        drop_draw_data(context);
         return;
     }
 
@@ -85,16 +92,30 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         return;
     }
 
+    renderer.apply_async_compilation();
+
+    // Links already in flight are still polled after the setting is turned off
+    if (renderer.defer_gl_status_checks || renderer.compile_worker || !renderer.pending_programs.empty())
+        renderer.poll_pending_programs();
+
     // Trying to cache: the last time vs this time shader pair. Does it different somehow?
     // If it's different, we need to switch. Else just stick to it.
     if (context.record.vertex_program.get(mem)->renderer_data->hash != context.last_draw_vertex_program_hash || context.record.fragment_program.get(mem)->renderer_data->hash != context.last_draw_fragment_program_hash) {
         // Need to recompile!
-        SharedGLObject program = gl::compile_program(renderer, context, context.record, features, mem, config.shader_cache, renderer.use_spirv, gxm_fragment_program.is_maskupdate);
+        bool is_compiling = false;
+        SharedGLObject program = gl::compile_program(renderer, context, context.record, features, mem, config.shader_cache, renderer.use_spirv, gxm_fragment_program.is_maskupdate, &is_compiling);
 
-        LOG_ERROR_IF(!program, "Fail to get program!");
+        if (!program) {
+            // Drop the draw. The last draw hashes are left untouched on purpose, so the next
+            // draw using this pair goes through the cache lookup again and picks the program
+            // up as soon as the driver is done with it.
+            LOG_ERROR_IF(!is_compiling, "Fail to get program!");
+            drop_draw_data(context);
+            return;
+        }
 
         // Use it
-        program_id = program ? (*program).get() : 0;
+        program_id = program->get();
         context.last_draw_program = program_id;
     } else {
         program_id = context.last_draw_program;
@@ -133,10 +154,19 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         glBindImageTexture(shader::COLOR_ATTACHMENT_TEXTURE_SLOT_IMAGE, both_side_fragment_program_disabled ? 0 : context.current_color_attachment, 0, GL_FALSE, 0, GL_READ_WRITE, surface_format);
     }
 
-    if (renderer.features.use_mask_bit)
+    if (renderer.features.use_mask_bit) {
         // The shader only reads it, but on AMD integrated GPUs a read-only binding does not see the
         // fast clear done by glClearTexImage in sync_mask: every load returns 0 and all fragments are discarded
         glBindImageTexture(shader::MASK_TEXTURE_SLOT_IMAGE, context.render_target->masktexture[0], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        // SPIR-V shaders read the mask from this sampler. The setting can change while programs
+        // built with it are cached, so bind it for every draw; GLSL programs do not declare it.
+        // Without that unit glActiveTexture would fail and the mask would replace texture 0.
+        if (renderer.support_mask_sampler) {
+            glActiveTexture(GL_TEXTURE0 + shader::MASK_TEXTURE_SLOT_SAMPLER);
+            glBindTexture(GL_TEXTURE_2D, context.render_target->masktexture[0]);
+            glActiveTexture(GL_TEXTURE0);
+        }
+    }
 
     shader::RenderVertUniformBlock &vert_ublock = context.current_vert_render_info;
     vert_ublock.viewport_flip = context.record.viewport_flip;
@@ -211,6 +241,7 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
     // the color image is the RGBA8 texture behind the sRGB view the framebuffer renders to, see set_context
     frag_ublock.is_srgb = static_cast<float>(context.record.is_gamma_corrected);
     frag_ublock.res_multiplier = renderer.res_multiplier;
+    frag_ublock.surface_lod = std::log2(renderer.res_multiplier);
     const bool has_msaa = context.render_target->multisample_mode;
     const bool has_downscale = context.record.color_surface.downscale;
     if (has_msaa && !has_downscale)
@@ -239,11 +270,24 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
     }
 
     // Upload vertex stream
-    sync_vertex_streams_and_attributes(context, context.record, mem, instance_count);
+    sync_vertex_streams_and_attributes(context, context.record, mem);
+
+    GLenum mode = translate_primitive(type);
+    const GLenum gl_type = format == SCE_GXM_INDEX_FORMAT_U16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+
+    // A texture barrier only makes the writes of the previous draws visible: when primitives of the same draw overlap,
+    // a fragment can read the color before an earlier primitive of the draw wrote it. With high accuracy, draw each
+    // primitive on its own with a barrier in between, as the Vulkan renderer does without rasterization order access.
+    // This is slow when the GPU is the bottleneck, so standard accuracy keeps a single draw.
+    // gl_InstanceID would not count instances drawn one by one, so instanced draws are left as they are.
+    const bool order_primitives = config.current_config.high_accuracy && fragment_program_gxp.is_frag_color_used()
+        && features.should_use_texture_barrier() && instance_count == 1;
+    const bool expand_to_triangles = order_primitives && (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN);
 
     // Upload index data.
     const GLsizeiptr index_size = (format == SCE_GXM_INDEX_FORMAT_U16) ? 2 : 4;
-    const std::size_t index_buffer_size = index_size * count;
+    const std::size_t upload_count = expand_to_triangles ? (count > 2 ? (count - 2) * 3 : 0) : count;
+    const std::size_t index_buffer_size = index_size * upload_count;
 
     std::pair<std::uint8_t *, std::size_t> index_gpu_ptr = context.index_stream_ring_buffer.allocate(index_buffer_size);
     if (!index_gpu_ptr.first) {
@@ -252,46 +296,88 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         return;
     }
 
-    std::memcpy(index_gpu_ptr.first, indices, index_buffer_size);
+    if (expand_to_triangles) {
+        // The same triangles, with their vertices in the same order, as GL makes of the strip or fan
+        const auto expand = [&](auto *dst, const auto *src) {
+            for (std::size_t i = 0; i + 2 < count; i++) {
+                const bool odd = mode == GL_TRIANGLE_STRIP && (i & 1);
+                dst[i * 3 + 0] = mode == GL_TRIANGLE_FAN ? src[0] : src[odd ? i + 1 : i];
+                dst[i * 3 + 1] = src[odd ? i : i + 1];
+                dst[i * 3 + 2] = src[i + 2];
+            }
+        };
+        if (format == SCE_GXM_INDEX_FORMAT_U16)
+            expand(reinterpret_cast<std::uint16_t *>(index_gpu_ptr.first), static_cast<const std::uint16_t *>(indices));
+        else
+            expand(reinterpret_cast<std::uint32_t *>(index_gpu_ptr.first), static_cast<const std::uint32_t *>(indices));
+        mode = GL_TRIANGLES;
+        count = upload_count;
+    } else {
+        std::memcpy(index_gpu_ptr.first, indices, index_buffer_size);
+    }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, context.index_stream_ring_buffer.handle());
 
-    if (fragment_program_gxp.is_native_color()) {
+    const std::uint32_t used_mipmap_units = static_cast<std::uint32_t>(gxm_fragment_program.renderer_data->textures_used.to_ulong()) & context.self_sampling_mipmap_units;
+    if (used_mipmap_units) {
+        if (features.should_use_shader_interlock())
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + std::countr_zero(used_mipmap_units)));
+        generate_surface_mipmaps(context.current_color_attachment, renderer.res_multiplier);
+    }
+
+    // The shader reads the color attachment whenever it uses the fragment color, so writes from the previous draws
+    // must be made visible to it, native color or not
+    bool color_synced = false;
+    if (fragment_program_gxp.is_frag_color_used() || fragment_program_gxp.is_native_color()) {
         if (features.should_use_shader_interlock() && !renderer.use_spirv) {
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+            color_synced = true;
         } else if (features.should_use_texture_barrier()) {
             // Needs texture barrier
             glTextureBarrier();
+            color_synced = true;
         }
-    } else if (!context.self_sampling_indices.empty()) {
+    }
+    if (!color_synced && !context.self_sampling_indices.empty()) {
         if (features.support_texture_barrier) {
             glTextureBarrier();
         } else if (const auto direct = std::find_if(context.self_sampling_indices.begin(), context.self_sampling_indices.end(),
                        [&](size_t index) { return context.self_sampling_uses_attachment[index]; });
                    direct != context.self_sampling_indices.end()) {
             glActiveTexture(GL_TEXTURE0 + *direct);
-            std::uint64_t ping_pong = renderer.surface_cache.retrieve_ping_pong_color_surface_texture_handle(context.record.color_surface.data);
+            const float mipmap_res_multiplier = used_mipmap_units ? renderer.res_multiplier : 1.0f;
+            std::uint64_t ping_pong = renderer.surface_cache.retrieve_ping_pong_color_surface_texture_handle(context.record.color_surface.data, mipmap_res_multiplier);
             if (ping_pong != 0) {
                 for (std::size_t i = 0; i < context.self_sampling_indices.size(); i++) {
-                    if (!context.self_sampling_uses_attachment[context.self_sampling_indices[i]])
+                    const std::size_t unit = context.self_sampling_indices[i];
+                    if (!context.self_sampling_uses_attachment[unit])
                         continue;
-                    glActiveTexture(GL_TEXTURE0 + context.self_sampling_indices[i]);
+                    glActiveTexture(GL_TEXTURE0 + unit);
                     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(ping_pong));
-                    texture::apply_sampler_state(context.self_sampling_textures[context.self_sampling_indices[i]], GL_TEXTURE_2D,
+                    texture::apply_sampler_state(context.self_sampling_textures[unit], GL_TEXTURE_2D,
                         renderer.texture_cache.anisotropic_filtering, color::is_write_surface_non_linearity_filtering(gxm::get_base_format(context.record.color_surface.colorFormat)));
+                    // the units filtering the attachment read the mips of the copy
+                    if ((unit < SCE_GXM_MAX_TEXTURE_UNITS) && (used_mipmap_units & (1U << unit)))
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
                 }
             }
         }
     }
 
     // Draw.
-    const GLenum mode = translate_primitive(type);
-    const GLenum gl_type = format == SCE_GXM_INDEX_FORMAT_U16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
-
     context.visibility_queries.begin_draw(renderer.res_multiplier);
-    if (instance_count == 1) {
-        glDrawElements(mode, static_cast<GLsizei>(count), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second));
+    if (order_primitives) {
+        const std::size_t per_primitive = mode == GL_POINTS ? 1 : (mode == GL_LINES ? 2 : 3);
+        for (std::size_t first = 0; first + per_primitive <= count; first += per_primitive) {
+            // the barrier before the first primitive was issued above
+            if (first)
+                glTextureBarrier();
+            glDrawElementsBaseVertex(mode, static_cast<GLsizei>(per_primitive), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second + first * index_size), base_vertex);
+        }
+    } else if (instance_count == 1) {
+        glDrawElementsBaseVertex(mode, static_cast<GLsizei>(count), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second), base_vertex);
     } else {
-        glDrawElementsInstanced(mode, static_cast<GLsizei>(count), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second), instance_count);
+        glDrawElementsInstancedBaseVertex(mode, static_cast<GLsizei>(count), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second), instance_count, base_vertex);
     }
 
     context.visibility_queries.end_draw();

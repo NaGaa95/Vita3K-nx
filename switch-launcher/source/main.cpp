@@ -348,6 +348,7 @@ static const Choice C_gyroSource[] = { {"Right Joy-Con","right"}, {"Left Joy-Con
 #ifdef __SWITCH2__
 static const Choice C_gamesharePlayer[] = { {"Shared","shared"}, {"Guest only","guest"} };
 #endif
+static const Choice C_vblank[]   = { {"60 Hz","60"}, {"120 Hz","120"}, {"Screen","0"} };
 static const Choice C_boolint[]  = { {"Off","0"}, {"On","1"} };   // int-typed on/off (e.g. psn-signed-in)
 static const Choice C_backend[]  = { {"Vulkan (NVK)","Vulkan"}, {"OpenGL (NVC0)","OpenGL"},
                                      {"Zink (OpenGL on NVK)","Zink"}
@@ -472,7 +473,7 @@ static const Opt S_graphics[] = {
   O_CHOICE("Import textures",         "import-textures",            C_bool,    "false"),
   O_CHOICE("Export textures",         "export-textures",            C_bool,    "false"),
   O_CHOICE("Export as PNG",           "export-as-png",              C_bool,    "true"),
-  O_CHOICE("FPS hack",                "fps-hack",                   C_bool,    "false"),
+  O_CHOICE("Vblank rate",             "vblank-rate",                C_vblank,  "60"),
   O_CHOICE("Performance overlay",     "performance-overlay",          C_bool,       "false"),
   O_CHOICE("Overlay detail",          "performance-overlay-detail",   C_perfdetail, "0"),
   O_CHOICE("Overlay position",        "performance-overlay-position", C_perfpos,    "0"),
@@ -2877,7 +2878,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"import-textures","Modding","Loads replacement textures from Vita3K's texture import directory."},
   {"export-textures","Modding","Dumps textures used by the game for replacement or inspection. This increases SD-card I/O."},
   {"export-as-png","Modding","Writes exported textures as PNG rather than their raw format. PNG is convenient but slower to encode."},
-  {"fps-hack","Compatibility","Enables Vita3K's experimental frame-rate hack. It can alter game speed or timing in unsupported titles."},
+  {"vblank-rate","Compatibility","The vblank rate games see. 60 Hz matches the Vita; 120 Hz can double the frame rate of 30 FPS games but makes some run too fast; Screen follows the display."},
   {"performance-overlay","Diagnostics","Shows the emulator performance overlay while a game is running."},
   {"performance-overlay-detail","Diagnostics","Controls how much timing and performance information the overlay displays."},
   {"performance-overlay-position","Interface","Places the performance overlay in a screen corner or along the top or bottom edge."},

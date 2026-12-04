@@ -440,6 +440,7 @@ std::vector<AssignedAddr> get_all_assigned_addrs() {
     } else {
         LOG_CRITICAL("GetAdaptersInfo failed with error: {}", dwRetVal);
     }
+    free(pAdapterInfo);
 #elif defined(__SWITCH__)
     // Horizon has no getifaddrs(). NIFM exposes the active IPv4 configuration
     // used by BSD sockets, which is the interface Vita networking APIs need.

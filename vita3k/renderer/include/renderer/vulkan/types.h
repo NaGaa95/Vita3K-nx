@@ -16,6 +16,8 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #pragma once
+#include <array>
+#include <deque>
 
 #include <renderer/texture_cache.h>
 #include <renderer/texture/readback.h>
@@ -24,6 +26,7 @@
 #include <vkutil/objects.h>
 
 #include <vector>
+#include <vulkan/vulkan.hpp>
 
 struct MemState;
 
@@ -142,7 +145,7 @@ struct MappedMemory {
     std::variant<ExternalBuffer, vkutil::Buffer> buffer_impl;
     vk::Buffer buffer;
     uint32_t size;
-    uint64_t buffer_address;
+    vk::DeviceAddress buffer_address;
     // Byte offset of the guest-visible start inside buffer. Page-table mappings
     // may have to move forward within a VMA allocation to obtain 4 KiB host
     // alignment; Vulkan vertex/index/transfer bindings need the same offset as
@@ -304,6 +307,39 @@ struct VKContext : public renderer::Context {
     shader::RenderFragUniformBlockExtended curr_frag_ublock;
 
     // scratch memory to contain the constructed render info uniform before copying it
+    // indices rebased on the draw's smallest index before being copied (draw, copy path)
+    std::vector<uint8_t> rebased_indices;
+
+    // RPCS3-style ring tracking: the heads of the rings at each submission, released once
+    // its fence has signaled so that the rings never overwrite data the GPU has not read yet
+    struct PendingSubmission {
+        vk::Fence fence;
+        std::array<uint64_t, 6> heads;
+    };
+    std::deque<PendingSubmission> pending_submissions;
+    // the info uniform blocks are reused while they do not change, but a block a submission uses must be
+    // allocated after the head the previous submission recorded, or its completion would release it
+    bool info_blocks_stale = true;
+    // releases the pending submissions whose fences are about to be reset
+    void release_completed_submissions(const std::vector<vk::Fence> &fences);
+    std::array<vkutil::RingBuffer *, 6> rings() {
+        return { &vertex_stream_ring_buffer, &index_stream_ring_buffer, &vertex_uniform_stream_ring_buffer,
+            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer };
+    }
+    std::array<uint64_t, 6> ring_heads() {
+        std::array<uint64_t, 6> heads;
+        const auto all = rings();
+        for (size_t i = 0; i < all.size(); i++)
+            heads[i] = all[i]->get_head();
+        return heads;
+    }
+    void release_rings(const std::array<uint64_t, 6> &heads) {
+        const auto all = rings();
+        for (size_t i = 0; i < all.size(); i++)
+            all[i]->release_until(heads[i]);
+    }
+    // waits for the oldest pending submission and releases its ring data; false if none is pending
+    bool wait_oldest_submission();
     uint8_t shader_info_temp[std::max(shader::RenderVertUniformBlockExtended::get_max_size(), shader::RenderFragUniformBlockExtended::get_max_size())];
 
     // used to implement the Visibility Buffer

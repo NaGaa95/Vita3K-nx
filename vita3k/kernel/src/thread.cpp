@@ -57,20 +57,72 @@ static CPUContext initial_context(Address stack_top) {
     return ctx;
 }
 
-// Puts the fill value in the d registers the kernel doesn't keep when it resumes a thread
+// Puts the fill value the kernel uses for the d registers it doesn't keep in d register d
+static void fill_d(std::span<float, arm::EXT_REG_WORDS> regs, uint32_t d) {
+    regs[arm::WORDS_PER_D_REG * d] = std::bit_cast<float>(SCE_KERNEL_VFP_REGISTER_FILL_LOW);
+    regs[arm::WORDS_PER_D_REG * d + 1] = std::bit_cast<float>(SCE_KERNEL_VFP_REGISTER_FILL_HIGH);
+}
+
+// The d8 to d15 part of a set of VFP registers, which a call keeps
+template <class T>
+static std::span<T, arm::AAPCS_VFP_CALLEE_SAVED_S_COUNT> callee_saved(std::span<T, arm::EXT_REG_WORDS> regs) {
+    return regs.template subspan<arm::AAPCS_VFP_CALLEE_SAVED_FIRST_S, arm::AAPCS_VFP_CALLEE_SAVED_S_COUNT>();
+}
+
+// Puts the fill value in the d registers the kernel doesn't keep when it resumes a thread that it
+// switched out in a kernel call
 static void fill_unkept_vfp(CPUContext &ctx) {
     for (uint32_t d = 0; d < arm::D_REG_COUNT; d++) {
         if (d == 2 || d == 3 || (d >= arm::AAPCS_VFP_CALLEE_SAVED_FIRST_D && d <= arm::AAPCS_VFP_CALLEE_SAVED_LAST_D))
             continue;
-        ctx.fpu_registers[arm::WORDS_PER_D_REG * d] = std::bit_cast<float>(SCE_KERNEL_VFP_REGISTER_FILL_LOW);
-        ctx.fpu_registers[arm::WORDS_PER_D_REG * d + 1] = std::bit_cast<float>(SCE_KERNEL_VFP_REGISTER_FILL_HIGH);
+        fill_d(ctx.fpu_registers, d);
     }
 }
 
-ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr)
-    : WithUidClass(SCE_KERNEL_ATTR_TH_FIFO, name)
+void VfpArea::init() {
+    for (uint32_t d = 0; d < arm::D_REG_COUNT; d++)
+        fill_d(regs, d);
+    fpscr = SCE_KERNEL_THREAD_INITIAL_FPSCR;
+}
+
+void VfpArea::save(const CPUContext &context) {
+    std::ranges::copy(callee_saved(std::span(context.fpu_registers)), callee_saved(std::span(regs)).begin());
+    // The FPSCR the kernel runs with
+    fpscr = SCE_KERNEL_THREAD_INITIAL_FPSCR;
+}
+
+void VfpArea::resume(CPUContext &context) const {
+    give_back(context);
+    fill_unkept_vfp(context);
+}
+
+void VfpArea::give_back(CPUContext &context) const {
+    std::ranges::copy(callee_saved(std::span(regs)), callee_saved(std::span(context.fpu_registers)).begin());
+}
+
+void ThreadState::enter_wait(WaitTarget target) {
+    wait_target = target;
+    vfp_area.save(cpu->get_context());
+    update_status(ThreadStatus::waiting);
+}
+
+void ThreadState::make_ready() {
+    wait_target = {};
+    update_status(ThreadStatus::ready);
+}
+
+void ThreadState::switch_in() {
+    // The way back to the thread's code, where it keeps its own FPSCR
+    CPUContext context = cpu->get_context();
+    vfp_area.resume(context);
+    cpu->set_context(context);
+    update_status(ThreadStatus::running);
+}
+
+ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr)
+    : WithClass(SCE_KERNEL_ATTR_TH_FIFO, name)
     , id(id)
-    , entry_point(entry_point)
+    , entry(std::move(entry))
     , thread_attr(attr | SCE_KERNEL_THREAD_ATTR_USER)
     , stack_size(align(stack_size, KiB(4)))
     , stack(alloc_block(mem, this->stack_size, fmt::format("Stack for thread {} (#{})", name, id).c_str()))
@@ -84,6 +136,9 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     , priority(this->init_priority)
     , affinity_mask(affinity_mask) {
     uid = id;
+    // create_thread drops a thread whose stack or TLS allocation failed
+    if (!stack.get() || !tls.get())
+        return;
     // The Vita fills a new thread's stack with 0xFF.
     memset(stack.get_ptr<void>().get(mem), 0xff, this->stack_size);
     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);
@@ -96,6 +151,7 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     tls_slot(TLS_STACK_CHECK_GUARD) = static_cast<int>(KernelState::STACK_CHECK_GUARD);
     tls_slot(TLS_CURRENT_PRIORITY) = priority;
     tls_slot(TLS_CPU_AFFINITY_MASK) = affinity_mask;
+    vfp_area.init();
 
     const Ptr<uint8_t> user_tls_ptr = tls.get_ptr<uint8_t>() + SCE_KERNEL_TLS_SIZE;
     this->cpu->set_tpidruro(user_tls_ptr.address());
@@ -109,7 +165,7 @@ ThreadState::~ThreadState() {
     assert(held_flags.empty() && held_mutexes.empty() && held_rwlocks.empty());
 }
 
-int ThreadState::start(SceSize arglen, const Ptr<void> argp, bool run_entry_callback) {
+int ThreadState::start(SceSize arglen, const Ptr<void> argp) {
     const std::lock_guard<std::mutex> thread_lock(thread_mutex);
     if (running_event_handlers)
         return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
@@ -128,13 +184,8 @@ int ThreadState::start(SceSize arglen, const Ptr<void> argp, bool run_entry_call
     } else {
         arglen = 0;
     }
-    begin_run(ctx, { arglen, data_addr }, run_entry_callback);
-    return SCE_KERNEL_OK;
-}
-
-void ThreadState::begin_run(CPUContext ctx, std::initializer_list<uint32_t> args, bool run_entry_callback) {
     assert(held_flags.empty() && held_mutexes.empty() && held_rwlocks.empty());
-    run_start_callback = run_entry_callback;
+    run_start_callback = true;
     returned_value = SCE_KERNEL_ERROR_NOT_DORMANT;
     // Vita3K runs every thread as CPU 0, and a later start keeps the CPU fields
     if (last_cpu == -1) {
@@ -144,6 +195,7 @@ void ThreadState::begin_run(CPUContext ctx, std::initializer_list<uint32_t> args
     // A start clears a callback notification and a signal left from before, which its end keeps
     callback_pending = false;
     signal_pending = false;
+    vfp_area.init();
     // Each run starts at the priority and on the cores the thread was created with, and its TLS
     // shows them
     base_priority = init_priority;
@@ -152,9 +204,11 @@ void ThreadState::begin_run(CPUContext ctx, std::initializer_list<uint32_t> args
     affinity_mask = init_affinity_mask;
     tls_slot(TLS_CURRENT_PRIORITY) = priority;
     tls_slot(TLS_CPU_AFFINITY_MASK) = affinity_mask;
-    ctx.place_call(mem, entry_point, cpu->return_pc, args);
+    if (const auto guest_entry = std::get_if<Ptr<const void>>(&entry))
+        ctx.place_call(mem, guest_entry->address(), cpu->return_pc, { arglen, data_addr });
     cpu->set_context(ctx);
     update_status(ThreadStatus::running);
+    return SCE_KERNEL_OK;
 }
 
 void ThreadState::exit(SceInt32 status) {
@@ -182,7 +236,7 @@ void ThreadState::remove() {
     request_ending(Ending::remove);
     // A dormant thread is gone at once
     if (status == ThreadStatus::dormant)
-        update_status(ThreadStatus::deleted);
+        set_deleted();
     else if (status == ThreadStatus::running)
         cpu->request_stop();
     // A kernel wait ends here with THREAD_STOPPED, a host wait with its host call
@@ -206,8 +260,13 @@ SceInt32 ThreadState::remove_dormant() {
         return SCE_KERNEL_ERROR_NOT_DORMANT;
     // A dormant thread is gone at once, and the status change wakes its parked host thread to end
     request_ending(Ending::remove);
-    update_status(ThreadStatus::deleted);
+    set_deleted();
     return SCE_KERNEL_OK;
+}
+
+void ThreadState::set_deleted() {
+    update_status(ThreadStatus::deleted);
+    kernel.objects.erase(id);
 }
 
 namespace {
@@ -490,7 +549,7 @@ void ThreadState::run_loop() {
     std::unique_lock<std::mutex> lock(thread_mutex);
     do {
         // A thread that returns from its entry ends like one that exits, end handler included
-        if (const std::optional<uint32_t> returned = run_guest(lock, false)) {
+        if (const std::optional<uint32_t> returned = std::holds_alternative<HostEntry>(entry) ? run_host(lock) : run_guest(lock, false)) {
             returned_value = *returned;
             // The return lands in libkernel's exit stub, which pushes two words before its exit call
             cpu->stack_alloc(8);
@@ -546,9 +605,12 @@ bool ThreadState::finish_run(std::unique_lock<std::mutex> &lock) {
         lock.unlock();
         // The end waiters see the status and the exit status together. Both locks stay held until
         // they are woken, so a start can't come in between.
-        const auto end_guard = this->lock();
+        const std::lock_guard<std::mutex> end_guard(mutex);
         lock.lock();
-        update_status(ending == Ending::exit ? ThreadStatus::dormant : ThreadStatus::deleted);
+        if (ending == Ending::exit)
+            update_status(ThreadStatus::dormant);
+        else
+            set_deleted();
         wake_all_if([&](auto &waiter) {
             if (waiter.wait_request().out_status)
                 *waiter.wait_request().out_status = static_cast<SceInt32>(returned_value);
@@ -659,6 +721,27 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
     }
 }
 
+std::optional<uint32_t> ThreadState::run_host(std::unique_lock<std::mutex> &lock) {
+    // A guest call of the entry's last run can leave the token held
+    if (status != ThreadStatus::running && !exiting())
+        guest_sched_release_for_block();
+    cv.wait(lock, [&] { return status == ThreadStatus::running || exiting(); });
+    if (exiting())
+        return std::nullopt;
+    if (std::exchange(run_start_callback, false))
+        run_event_handlers(lock, SCE_KERNEL_THREAD_EVENT_TYPE_START);
+    stop_for_holds(lock);
+    if (exiting())
+        return std::nullopt;
+    lock.unlock();
+    const uint32_t returned = std::get<HostEntry>(entry)(*this);
+    lock.lock();
+    // An exit or a delete the entry made keeps its own exit status
+    if (exiting())
+        return std::nullopt;
+    return returned;
+}
+
 std::optional<uint32_t> ThreadState::enter_guest(std::unique_lock<std::mutex> &lock, CPUContext ctx, Address fn, std::initializer_list<uint32_t> args) {
     ctx.place_call(mem, fn, cpu->return_pc, args);
     cpu->set_context(ctx);
@@ -686,6 +769,7 @@ std::optional<uint32_t> ThreadState::run_callback(Address fn, std::initializer_l
     CPUContext saved = cpu->get_context();
     const uint32_t tpidruro = cpu->get_tpidruro();
     CPUContext entry = initial_context(saved.get_sp());
+    vfp_area.init();
     // The callback sees the thread's TPIDRURW, and the thread gets its own value back after it
     entry.tpidrurw = saved.tpidrurw;
     const int vfp_exception = std::exchange(tls_slot(TLS_VFP_EXCEPTION), 0);
@@ -732,21 +816,11 @@ void ThreadState::dispatch_abort(Address fault_addr) {
     cpu.set_context(interrupted);
 }
 
-uint32_t ThreadState::start_and_wait(SceSize args, const Ptr<void> argp) {
-    // A refused start leaves the thread dormant, so its error is the result
+std::expected<uint32_t, int> ThreadState::start_and_wait(SceSize args, const Ptr<void> argp) {
+    // A refused start leaves the thread dormant
     if (const int error = start(args, argp))
-        return error;
+        return std::unexpected(error);
     std::unique_lock<std::mutex> lock(thread_mutex);
-    guest_sched_release_for_block();
-    cv.wait(lock, [&] { return status == ThreadStatus::dormant || status == ThreadStatus::deleted; });
-    return returned_value;
-}
-
-uint32_t ThreadState::call_and_wait(Address arg) {
-    std::unique_lock<std::mutex> lock(thread_mutex);
-    if (status != ThreadStatus::dormant)
-        return SCE_KERNEL_ERROR_NOT_DORMANT;
-    begin_run(initial_context(stack.get() + stack_size), { arg }, false);
     guest_sched_release_for_block();
     cv.wait(lock, [&] { return status == ThreadStatus::dormant || status == ThreadStatus::deleted; });
     return returned_value;
@@ -794,10 +868,9 @@ SceInt32 ThreadState::wait_for_signal(SceUInt32 *timeout, bool callbacks) {
             if (exiting())
                 return SCE_KERNEL_ERROR_THREAD_STOPPED;
             // A signal wait sleeps with a callback pending, only a notify during the sleep ends it
-            wait_target = { wait_type(SCE_KERNEL_WAITTYPE_SIGNAL, callbacks), SCE_KERNEL_SIGNAL_WAIT_ID };
             time_left = deadline == Deadline::max() ? nullptr : timeout;
             wait_deadline = deadline;
-            update_status(ThreadStatus::waiting);
+            enter_wait({ wait_type(SCE_KERNEL_WAITTYPE_SIGNAL, callbacks), SCE_KERNEL_SIGNAL_WAIT_ID });
             r = sleep(lock, deadline);
         }
         // A signal sent during the sleep ends it with 0, a notify runs the callbacks and waits again
@@ -847,11 +920,21 @@ void ThreadState::stop_for_holds(std::unique_lock<std::mutex> &lock) {
     if (!held())
         return;
     guest_sched_release_for_block();
+    // Held right after a call, the thread is switched out in it
+    const bool in_call = stopped_after_kernel_call;
+    if (in_call)
+        vfp_area.save(cpu->get_context());
     parked = true;
     cv.notify_all();
     // The holds can change while the thread waits
     cv.wait(lock, [&] { return !held(); });
     parked = false;
+    // Without the fill, since an import's float result is already in d0
+    if (in_call) {
+        CPUContext context = cpu->get_context();
+        vfp_area.give_back(context);
+        cpu->set_context(context);
+    }
 }
 
 int ThreadState::stack_free_size() const {
@@ -867,25 +950,23 @@ ThreadState::HostWait::HostWait(ThreadState &thread, std::optional<WaitTarget> s
     guest_sched_release_for_block();
     const std::lock_guard<std::mutex> lock(thread.thread_mutex);
     thread.host_waiting = true;
-    if (shown) {
-        thread.wait_target = *shown;
-        thread.update_status(ThreadStatus::waiting);
-    } else {
+    if (shown)
+        thread.enter_wait(*shown);
+    else
         thread.cv.notify_all();
-    }
 }
 
 ThreadState::HostWait::~HostWait() {
     const std::lock_guard<std::mutex> lock(thread.thread_mutex);
     thread.host_waiting = false;
     if (thread.status == ThreadStatus::waiting) {
-        thread.wait_target = {};
-        thread.update_status(ThreadStatus::running);
+        thread.make_ready();
+        thread.switch_in();
     }
 }
 
 SceInt32 ThreadState::wait_for_thread_end(ThreadState &waiter, SceInt32 *exit_status, SceUInt32 *timeout, bool callbacks) {
-    auto guard = lock();
+    std::unique_lock<std::mutex> guard(mutex);
     // An ended run gives its exit status at once with the timeout as it was. No callback runs after
     // the wait, and a thread is never deleted from the object table.
     const SceUInt32 type = wait_type(SCE_KERNEL_WAITTYPE_WAITTHEND, callbacks);
@@ -915,8 +996,7 @@ SceInt32 ThreadState::wait(WaitTarget target, Deadline deadline) {
     // timeout ends it at once
     if ((target.type & SCE_KERNEL_WAITTYPE_CB_BIT) && callback_pending && std::chrono::steady_clock::now() < deadline)
         return SCE_KERNEL_ERROR_NOTIFY_CALLBACK;
-    wait_target = target;
-    update_status(ThreadStatus::waiting);
+    enter_wait(target);
     return sleep(lock, deadline);
 }
 
@@ -937,7 +1017,7 @@ SceInt32 ThreadState::sleep(std::unique_lock<std::mutex> &lock, Deadline deadlin
     }
     // Before the call writes its result to the registers. A thread something holds goes on to its
     // holds, which keep it from its callbacks and its code.
-    update_status(ThreadStatus::running);
+    switch_in();
     return wait_result;
 }
 
@@ -1155,7 +1235,9 @@ SceKernelThreadInfo ThreadState::info() {
     info.currentPriority = priority;
     info.initCpuAffinityMask = init_affinity_mask;
     info.currentCpuAffinityMask = affinity_mask;
-    info.entry = SceKernelThreadEntry(entry_point);
+    // A host entry has no guest address
+    if (const auto guest_entry = std::get_if<Ptr<const void>>(&entry))
+        info.entry = SceKernelThreadEntry(guest_entry->address());
     // The target shows only while the thread is WAITING, since on a Vita a wait stores both at once
     const WaitTarget reported = status == ThreadStatus::waiting ? wait_target : WaitTarget{};
     info.status = std::to_underlying(shown_status());
@@ -1310,14 +1392,10 @@ SceInt32 ThreadState::get_vm_context(SceKernelThreadCpuRegisterInfo *cpu_info, S
         cpu_info->st = tls_slot(TLS_SP_BOTTOM);
     }
     if (vfp_info) {
+        // Inside a kernel call it is the save area
         if (stopped_in_kernel_call()) {
-            // Inside a kernel call the FPSCR is the one the kernel runs with, and only d8 to d15,
-            // which a call keeps, are the thread's. Every other d register reads this NaN.
-            constexpr uint32_t SCRUBBED[2] = { 0x7F80DEADU, 0x7FF8DEADU };
-            vfp_info->fpscr = SCE_KERNEL_THREAD_INITIAL_FPSCR;
-            for (size_t i = 0; i < std::size(vfp_info->reg); i += arm::WORDS_PER_D_REG)
-                memcpy(&vfp_info->reg[i], SCRUBBED, sizeof(SCRUBBED));
-            std::ranges::copy(std::span(context.fpu_registers).subspan(arm::AAPCS_VFP_CALLEE_SAVED_FIRST_S, arm::AAPCS_VFP_CALLEE_SAVED_S_COUNT), vfp_info->reg + arm::AAPCS_VFP_CALLEE_SAVED_FIRST_S);
+            vfp_info->fpscr = vfp_area.fpscr;
+            std::ranges::copy(vfp_area.regs, vfp_info->reg);
         } else {
             vfp_info->fpscr = context.fpscr;
             std::ranges::copy(context.fpu_registers, vfp_info->reg);
@@ -1339,11 +1417,10 @@ SceInt32 ThreadState::set_vm_context(const SceKernelThreadCpuRegisterInfo *cpu_i
         tls_slot(TLS_SP_BOTTOM) = static_cast<int>(cpu_info->st);
     }
     if (vfp_info) {
+        // The FPSCR goes to the thread, and inside a kernel call the d registers go to the save area
         context.fpscr = vfp_info->fpscr;
-        // Inside a kernel call they go to the save area, and the way back to the thread's code
-        // loads only d8 to d15 from it
         if (stopped_in_kernel_call())
-            std::ranges::copy(std::span(vfp_info->reg).subspan(arm::AAPCS_VFP_CALLEE_SAVED_FIRST_S, arm::AAPCS_VFP_CALLEE_SAVED_S_COUNT), context.fpu_registers.begin() + arm::AAPCS_VFP_CALLEE_SAVED_FIRST_S);
+            std::ranges::copy(vfp_info->reg, vfp_area.regs.begin());
         else
             std::ranges::copy(vfp_info->reg, context.fpu_registers.begin());
     }
@@ -1353,6 +1430,7 @@ SceInt32 ThreadState::set_vm_context(const SceKernelThreadCpuRegisterInfo *cpu_i
 
 bool ThreadState::can_preempt() const {
     const std::unique_lock<std::mutex> lock(thread_mutex, std::try_to_lock);
-    return lock.owns_lock() && status == ThreadStatus::running && !held()
+    // A host entry thread also waits in host code outside any import
+    return lock.owns_lock() && status == ThreadStatus::running && !held() && !host_waiting
         && current_import_nid.load(std::memory_order_relaxed) == 0;
 }

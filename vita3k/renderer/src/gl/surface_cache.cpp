@@ -22,9 +22,17 @@
 #include <util/log.h>
 
 #include <chrono>
+#include <cmath>
 
 namespace renderer::gl {
 static constexpr std::uint64_t CASTED_UNUSED_TEXTURE_PURGE_SECS = 40;
+
+void generate_surface_mipmaps(GLuint texture, float res_multiplier) {
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(std::ceil(std::log2(res_multiplier))));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glGenerateMipmap(GL_TEXTURE_2D);
+}
 
 GLSurfaceCache::GLSurfaceCache() = default;
 
@@ -100,18 +108,24 @@ void GLSurfaceCache::replace_color_texture(const State &state, GLuint old_textur
 void GLSurfaceCache::cleanup() {
     color_surface_textures.clear();
     scene_color_address = 0;
+    written_color_address = 0;
 
     for (auto &ds : depth_stencil_textures) {
         ds.gl_texture.cleanup();
         ds.gl_read_texture.cleanup();
+        ds.sample_texture.cleanup();
         ds.flags = GLSurfaceCacheInfo::FLAG_FREE;
         ds.width = 0;
         ds.height = 0;
         ds.read_width = 0;
         ds.read_height = 0;
+        ds.multisample_mode = SCE_GXM_MULTISAMPLE_NONE;
+        ds.sample_texture_width = 0;
+        ds.sample_texture_height = 0;
     }
 
     framebuffer_array.clear();
+    depth_scale_framebuffers.cleanup();
 
     typeless_copy_buffer.cleanup();
     typeless_copy_buffer_size = 0;
@@ -140,10 +154,14 @@ void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint so
         return;
 
     const int row_length = source_width * source_bpp / dest_bpp;
-    const int copy_width = std::min(dest_width, row_length - skip_pixels);
+    // the skipped pixels are read from the buffer offset, so that the end of a row is the start of the next one
+    const int copy_width = (dest_width <= row_length) ? dest_width : row_length - skip_pixels;
     if (copy_width <= 0)
         return;
     const std::size_t copy_size = static_cast<std::size_t>(source_width) * source_bpp * height;
+    const std::size_t skip_size = static_cast<std::size_t>(skip_pixels) * dest_bpp;
+    // the skipped bytes are less than a source pixel
+    const std::size_t tail_size = skip_size != 0 ? static_cast<std::size_t>(source_bpp) : 0;
 
     if (!typeless_copy_buffer[0]) {
         if (!typeless_copy_buffer.init(glGenBuffers, glDeleteBuffers)) {
@@ -152,11 +170,11 @@ void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint so
         }
     }
 
-    if (copy_size > typeless_copy_buffer_size) {
+    if (copy_size + tail_size > typeless_copy_buffer_size) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, typeless_copy_buffer[0]);
-        glBufferData(GL_PIXEL_PACK_BUFFER, copy_size, nullptr, GL_STATIC_COPY);
+        glBufferData(GL_PIXEL_PACK_BUFFER, copy_size + tail_size, nullptr, GL_STATIC_COPY);
 
-        typeless_copy_buffer_size = copy_size;
+        typeless_copy_buffer_size = copy_size + tail_size;
     }
 
     GLint pack_alignment, unpack_alignment;
@@ -167,13 +185,26 @@ void GLSurfaceCache::do_typeless_copy(const GLuint dest_texture, const GLuint so
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, typeless_copy_buffer[0]);
     glGetTextureSubImage(source_texture, 0, source_x, y, 0, source_width, height, 1, source_format, source_type, static_cast<GLsizei>(copy_size), nullptr);
+    if (skip_size != 0) {
+        // the last column of the last row holds the start of the next stored row
+        // (no DSA query: Nouveau's 4.3 context leaves the 4.5 entry points unloaded)
+        GLint source_height = 0;
+        glBindTexture(GL_TEXTURE_2D, source_texture);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &source_height);
+        glBindTexture(GL_TEXTURE_2D, dest_texture);
+        if (y + height < source_height) {
+            glGetTextureSubImage(source_texture, 0, source_x, y + height, 0, 1, 1, 1, source_format, source_type, static_cast<GLsizei>(tail_size), reinterpret_cast<void *>(copy_size));
+        } else {
+            // past the last row of the surface
+            const GLubyte zero = 0;
+            glClearBufferSubData(GL_PIXEL_PACK_BUFFER, GL_R8, static_cast<GLintptr>(copy_size), static_cast<GLsizeiptr>(skip_size), GL_RED, GL_UNSIGNED_BYTE, &zero);
+        }
+    }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, GL_NONE);
 
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, typeless_copy_buffer[0]);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, copy_width, height, dest_upload_format, dest_type, nullptr);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, copy_width, height, dest_upload_format, dest_type, reinterpret_cast<const void *>(skip_size));
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GL_NONE);
 
@@ -229,7 +260,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
             *stored_width = info.original_width;
         }
 
-        if (purpose == SurfaceTextureRetrievePurpose::READING
+        if (purpose != SurfaceTextureRetrievePurpose::WRITING
             && (base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8 || info.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8)
             && base_format != info.format)
             // don't even try to match u8u8u8 with something else
@@ -241,7 +272,14 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
         // 2. Same base address, but width and height change to be larger, or format change if write. Remake a new one for both read and write situation.
         // 3. Out of cache range. In write case, create a new one, in read case, lul
         // 4. Read situation with smaller width and height, probably need to extract the needed region out.
-        bool addr_in_range_of_cache = ((key + total_surface_size) <= (ite->first + info.total_bytes));
+        // The last row of the region ends at its width, not a whole stride later: a region in the bottom right
+        // corner of the surface (an atlas tile, for example) ends exactly where the surface ends
+        const std::size_t region_end = original_height ? bytes_per_stride * (original_height - 1) + original_width * color::bytes_per_pixel(base_format) : 0;
+        // A texture reading the second half of the stored pixels (Uncharted's normals in its G-buffer)
+        // goes past the surface by less than a stored pixel on its last row
+        const std::size_t stored_bpp = color::bytes_per_pixel(info.format);
+        const std::size_t read_overrun = (purpose != SurfaceTextureRetrievePurpose::WRITING && stored_bpp > color::bytes_per_pixel(base_format)) ? stored_bpp - 1 : 0;
+        bool addr_in_range_of_cache = ((key + region_end) <= (ite->first + info.total_bytes + read_overrun));
         const bool cache_probably_freed = ((ite->first != key) && addr_in_range_of_cache && (purpose == SurfaceTextureRetrievePurpose::WRITING));
         const bool surface_extent_changed = (info.width < width) || (info.height < height);
         const bool surface_pitch_changed = info.pixel_stride != pixel_stride;
@@ -282,6 +320,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
             info.format = base_format;
             info.total_bytes = total_surface_size;
             info.flags = 0;
+            info.is_mipmap_dirty = true;
             addr_in_range_of_cache = true;
             if (stored_height)
                 *stored_height = info.original_height;
@@ -350,6 +389,8 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
 
             if (info.gl_ping_pong_texture[0]) {
                 remake_and_apply_filters(info.gl_ping_pong_texture[0]);
+                // its mips are from the old level 0
+                info.is_ping_pong_mipmapped = false;
             }
 
             info.raw_texture.cleanup();
@@ -360,14 +401,14 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
         if (!cache_probably_freed) {
             if (purpose == SurfaceTextureRetrievePurpose::WRITING)
                 info.swizzle = swizzle;
-            else if (purpose == SurfaceTextureRetrievePurpose::READING)
+            else if (purpose != SurfaceTextureRetrievePurpose::WRITING)
                 swizzle = info.swizzle;
         }
         if (!addr_in_range_of_cache) {
             if (purpose == SurfaceTextureRetrievePurpose::WRITING) {
                 invalidated = true;
             }
-        } else if (purpose == SurfaceTextureRetrievePurpose::READING) {
+        } else if (purpose != SurfaceTextureRetrievePurpose::WRITING) {
             // If we read and it's still in range
             if (is_srgb)
                 surface_internal_format = texture::linear_to_srgb(surface_internal_format);
@@ -382,6 +423,17 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
                 // We can't use this texture sadly :( If it uses for writing of course it will be gud gud
                 return 0;
             }
+
+            // surface textures are never sRGB, the copies made for gamma reads decode by default
+            const auto prepare_sampling = [&](GLuint texture) {
+                if ((purpose == SurfaceTextureRetrievePurpose::SAMPLING) && (state.res_multiplier > 1.0f) && !color::is_write_surface_non_linearity_filtering(base_format)) {
+                    // earlier draws may have written the surface through image stores
+                    if (state.features.should_use_shader_interlock())
+                        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+                    generate_surface_mipmaps(texture, state.res_multiplier);
+                }
+                return texture;
+            };
 
             bool castable = (info.pixel_stride == pixel_stride);
 
@@ -420,6 +472,13 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
                     LOG_ERROR("Trying to present non-existen segment in cached color surface!");
                     return 0;
                 }
+
+                if (start_x * bytes_per_pixel_requested >= info.width * bytes_per_pixel_in_store) {
+                    LOG_ERROR("Trying to present a segment right of the cached color surface!");
+                    return 0;
+                }
+                // the part of the region past the right edge of the surface is not copied
+                const GLsizei copy_width = std::min<GLsizei>(width, static_cast<GLsizei>(info.width) - static_cast<GLsizei>(start_x));
 
                 if ((start_sourced_line != 0) || (start_x != 0) || (info.width != width) || (info.height != height) || (info.format != base_format) || is_srgb) {
                     std::uint64_t current_time = std::chrono::duration_cast<std::chrono::seconds>(
@@ -463,7 +522,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
 
                                 if (color::bytes_per_pixel_in_gl_storage(base_format) == color::bytes_per_pixel_in_gl_storage(info.format)) {
                                     glCopyImageSubData(source_texture, GL_TEXTURE_2D, 0, static_cast<GLint>(start_x), static_cast<GLint>(start_sourced_line), 0, casted_vec[i]->texture[0], GL_TEXTURE_2D,
-                                        0, 0, 0, 0, width, height, 1);
+                                        0, 0, 0, 0, copy_width, height, 1);
                                 } else {
                                     do_typeless_copy(casted_vec[i]->texture[0], source_texture, surface_internal_format, surface_upload_format,
                                         surface_data_type, static_cast<int>(bytes_per_pixel_requested), source_format, source_data_type, static_cast<int>(bytes_per_pixel_in_store),
@@ -471,7 +530,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
                                 }
 
                                 casted_vec[i]->last_used_time = current_time;
-                                return casted_vec[i]->texture[0];
+                                return prepare_sampling(casted_vec[i]->texture[0]);
                             } else {
                                 if (current_time - info.casted_textures[i]->last_used_time >= CASTED_UNUSED_TEXTURE_PURGE_SECS) {
                                     casted_vec.erase(casted_vec.begin() + i);
@@ -502,7 +561,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
                         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
                         glCopyImageSubData(source_texture, GL_TEXTURE_2D, 0, static_cast<GLint>(start_x), static_cast<GLint>(start_sourced_line), 0, casted_info.texture[0], GL_TEXTURE_2D,
-                            0, 0, 0, 0, width, height, 1);
+                            0, 0, 0, 0, copy_width, height, 1);
                     } else {
                         // We must do a typeless copy (RPCS3)
                         do_typeless_copy(casted_info.texture[0], source_texture, surface_internal_format, surface_upload_format,
@@ -522,8 +581,14 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
                     casted_info.last_used_time = current_time;
                     casted_vec.push_back(std::move(casted_info_unq));
 
-                    return casted_info.texture[0];
+                    return prepare_sampling(casted_info.texture[0]);
                 } else {
+                    if (info.is_mipmap_dirty && (purpose == SurfaceTextureRetrievePurpose::SAMPLING)) {
+                        prepare_sampling(info.gl_texture[0]);
+                        if (ite->first != written_color_address)
+                            info.is_mipmap_dirty = false;
+                    }
+
                     return info.gl_texture[0];
                 }
             }
@@ -537,6 +602,8 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
 
                 last_use_color_surface_index.push_back(ite->first);
                 info.is_ping_pong_dirty = true;
+                info.is_mipmap_dirty = true;
+                written_color_address = ite->first;
                 return info.gl_texture[0];
             } else {
                 return 0;
@@ -559,6 +626,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
     info_added->swizzle = swizzle;
     info_added->flags = 0;
     info_added->is_ping_pong_dirty = true;
+    info_added->is_mipmap_dirty = true;
 
     if (!allocate_color_texture(*info_added, surface_internal_format, surface_upload_format, surface_data_type)) {
         LOG_ERROR("Failed to initialise color surface texture!");
@@ -611,6 +679,7 @@ GLuint GLSurfaceCache::retrieve_color_surface_texture_handle(const State &state,
     }
 
     last_use_color_surface_index.push_back(key);
+    written_color_address = key;
 
     if (stored_height) {
         *stored_height = height;
@@ -663,7 +732,7 @@ void GLSurfaceCache::begin_scene(Ptr<void> color_address) {
         save_scene_start(*ite->second);
 }
 
-GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address) {
+GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address, float mipmap_res_multiplier) {
     auto ite = color_surface_textures.find(address.address());
     if (ite == color_surface_textures.end()) {
         return 0;
@@ -671,31 +740,91 @@ GLuint GLSurfaceCache::retrieve_ping_pong_color_surface_texture_handle(Ptr<void>
 
     GLColorSurfaceCacheInfo &info = *ite->second;
 
-    if (!info.is_ping_pong_dirty)
-        return info.gl_ping_pong_texture[0];
+    if (info.is_ping_pong_dirty) {
+        GLenum surface_internal_format = color::translate_internal_format(info.format);
+        GLenum surface_upload_format = color::translate_format(info.format);
+        GLenum surface_data_type = color::translate_type(info.format);
 
-    GLenum surface_internal_format = color::translate_internal_format(info.format);
-    GLenum surface_upload_format = color::translate_format(info.format);
-    GLenum surface_data_type = color::translate_type(info.format);
+        if (!info.gl_ping_pong_texture[0]) {
+            if (!info.gl_ping_pong_texture.init(glGenTextures, glDeleteTextures)) {
+                LOG_ERROR("Failed to initialise ping pong surface texture!");
+                return 0;
+            }
 
-    if (!info.gl_ping_pong_texture[0]) {
-        if (!info.gl_ping_pong_texture.init(glGenTextures, glDeleteTextures)) {
-            LOG_ERROR("Failed to initialise ping pong surface texture!");
-            return 0;
+            glBindTexture(GL_TEXTURE_2D, info.gl_ping_pong_texture[0]);
+            glTexImage2D(GL_TEXTURE_2D, 0, surface_internal_format, info.width, info.height, 0, surface_upload_format, surface_data_type, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, info.gl_ping_pong_texture[0]);
         }
 
-        glBindTexture(GL_TEXTURE_2D, info.gl_ping_pong_texture[0]);
-        glTexImage2D(GL_TEXTURE_2D, 0, surface_internal_format, info.width, info.height, 0, surface_upload_format, surface_data_type, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    } else {
-        glBindTexture(GL_TEXTURE_2D, info.gl_ping_pong_texture[0]);
+        glCopyImageSubData(info.gl_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.gl_ping_pong_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.width, info.height, 1);
+        info.is_ping_pong_dirty = false;
+        info.is_ping_pong_mipmapped = false;
     }
 
-    glCopyImageSubData(info.gl_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.gl_ping_pong_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.width, info.height, 1);
-    info.is_ping_pong_dirty = false;
+    if ((mipmap_res_multiplier > 1.0f) && !info.is_ping_pong_mipmapped) {
+        generate_surface_mipmaps(info.gl_ping_pong_texture[0], mipmap_res_multiplier);
+        info.is_ping_pong_mipmapped = true;
+    }
 
     return info.gl_ping_pong_texture[0];
+}
+
+// The Vita keeps one depth sample per MSAA sample: twice as many rows, and twice as many columns with 4x MSAA,
+// so games sample the depth of a multisampled render target with these sizes. This renderer does not draw
+// multisampled render targets at a higher resolution, so stretch the depth to one texel per sample.
+GLuint GLSurfaceCache::retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, std::int32_t width, std::int32_t height) {
+    const std::int32_t scale_x = (info.multisample_mode == SCE_GXM_MULTISAMPLE_4X) ? 2 : 1;
+    const std::int32_t scale_y = 2;
+
+    if (!info.sample_texture[0] || info.sample_texture_width != width || info.sample_texture_height != height) {
+        info.sample_texture.cleanup();
+        if (!info.sample_texture.init(glGenTextures, glDeleteTextures)) {
+            LOG_ERROR("Failed to initialise depth sample texture!");
+            return 0;
+        }
+        glBindTexture(GL_TEXTURE_2D, info.sample_texture[0]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        info.sample_texture_width = width;
+        info.sample_texture_height = height;
+    }
+
+    if (!depth_scale_framebuffers[0] && !depth_scale_framebuffers.init(glGenFramebuffers, glDeleteFramebuffers)) {
+        LOG_ERROR("Failed to initialise depth scale framebuffers!");
+        return 0;
+    }
+
+    GLint last_read_framebuffer = 0, last_draw_framebuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &last_read_framebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &last_draw_framebuffer);
+    const GLboolean scissor_enabled = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean depth_mask = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, depth_scale_framebuffers[0]);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, info.gl_texture[0], 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depth_scale_framebuffers[1]);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, info.sample_texture[0], 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+
+    if (width > info.width * scale_x || height > info.height * scale_y) {
+        // the texels past the surface get the far depth instead of what was there before
+        const GLfloat far_depth = 1.0f;
+        glClearBufferfv(GL_DEPTH, 0, &far_depth);
+    }
+    // texels beyond the destination are clipped without changing the scale
+    glBlitFramebuffer(0, 0, info.width, info.height, 0, 0, info.width * scale_x, info.height * scale_y, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+
+    glDepthMask(depth_mask);
+    if (scissor_enabled)
+        glEnable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, last_read_framebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, last_draw_framebuffer);
+
+    return info.sample_texture[0];
 }
 
 GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state, const MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width, std::int32_t force_height, const bool is_reading) {
@@ -737,6 +866,12 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
         }
 
         GLDepthStencilSurfaceCacheInfo &cached_info = depth_stencil_textures[found_index];
+        if (!is_reading)
+            cached_info.multisample_mode = target->multisample_mode;
+        else if (cached_info.multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
+            // Growing the surface to the size of the texture would throw away what was drawn in it
+            return retrieve_depth_samples(cached_info, force_width, force_height);
+
         if (is_reading) {
             if (force_width > cached_info.width || force_height > cached_info.height)
                 return 0;
@@ -809,6 +944,9 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
         depth_stencil_textures[index].gl_read_texture.cleanup();
         depth_stencil_textures[index].read_width = 0;
         depth_stencil_textures[index].read_height = 0;
+        depth_stencil_textures[index].sample_texture.cleanup();
+        depth_stencil_textures[index].sample_texture_width = 0;
+        depth_stencil_textures[index].sample_texture_height = 0;
 
         found_index = index;
     }
@@ -839,6 +977,7 @@ GLuint GLSurfaceCache::retrieve_depth_stencil_texture_handle(const State &state,
     depth_stencil_textures[found_index].surface = surface;
     depth_stencil_textures[found_index].width = force_width;
     depth_stencil_textures[found_index].height = force_height;
+    depth_stencil_textures[found_index].multisample_mode = target->multisample_mode;
 
     glBindTexture(GL_TEXTURE_2D, depth_stencil_textures[found_index].gl_texture[0]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, force_width, force_height, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
@@ -985,7 +1124,7 @@ void GLSurfaceCache::mark_raw_surface_draw(Address address, bool blended) {
     it->second->raw_blended |= blended;
 }
 
-GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size) {
+GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size, SceGxmColorFormat &color_format) {
     auto ite = color_surface_textures.lower_bound(address.address());
     if (ite == color_surface_textures.end()) {
         return 0;
@@ -1022,6 +1161,7 @@ GLuint GLSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> a
 
             texture_size.x = info.width;
             texture_size.y = info.height;
+            color_format = static_cast<SceGxmColorFormat>(info.format | info.swizzle);
 
             return info.gl_texture[0];
         }

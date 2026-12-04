@@ -80,6 +80,8 @@ struct CastedTexture {
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    uint32_t mip_levels = 1;
+    vk::ImageView mip_view = nullptr;
 };
 
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
@@ -107,8 +109,15 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     std::vector<CastedTexture> casted_textures;
     // use a unique_ptr for the following objects as they may not be used
 
-    // same image with a different view(swizzle) used for sampling
-    vk::ImageView alternate_view = nullptr;
+    // same image with a different format or swizzle, one view for each of them
+    struct AlternateView {
+        vk::ImageView view;
+        vk::Format format;
+        vk::ComponentMapping mapping;
+        uint32_t levels;
+        bool sampled_only;
+    };
+    std::vector<AlternateView> alternate_views;
     // linear view used when the color surface is accessed as a storage image
     vk::ImageView storage_view = nullptr;
     // R32G32_UINT input view for the reinterpret compute pass.
@@ -116,6 +125,11 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
 
     // sRGB attachment view of the UNORM image used for interlock storage access
     vk::ImageView gamma_view = nullptr;
+    // upscaled surfaces are sampled through all their mip levels to keep the Vita filtering footprint
+    uint32_t mip_levels = 1;
+    vk::ImageView mip_view = nullptr;
+    uint64_t written_scene = 0;
+    uint64_t mipmap_scene = 0;
 
     // only used when upscaling is enabled, to downscale the image first
     std::unique_ptr<vkutil::Image> blit_image;
@@ -199,6 +213,7 @@ struct TextureLookupResult {
     vk::ImageView view;
     vkutil::ImageLayout layout;
     vk::Format format;
+    bool has_mipmaps = false;
     bool is_typeless_cast = false;
     bool cast_phase_hi = false;
     bool is_raw_bits = false;
@@ -227,8 +242,8 @@ class VKSurfaceCache {
 private:
     VKState &state;
 
-    // only have 20 color surfaces and 20 depth surfaces allocated at most at a given time
-    static constexpr uint32_t max_surfaces_allowed = 20;
+    // only have 64 color surfaces and 64 depth surfaces allocated at most at a given time
+    static constexpr uint32_t max_surfaces_allowed = 64;
 
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
 
@@ -282,6 +297,11 @@ private:
     bool submit_immediate_surface_sync(ColorSurfaceCacheInfo &surface);
     void update_rendered_extent(ColorSurfaceCacheInfo &surface);
 
+    std::map<vk::Format, bool> mipmappable_formats;
+    uint32_t get_surface_mip_levels(vk::Format format, uint32_t width, uint32_t height);
+    void generate_mipmaps(vkutil::Image &image, uint32_t mip_levels);
+    vk::ImageView retrieve_alternate_view(ColorSurfaceCacheInfo &info, vk::Format format, vk::ComponentMapping mapping, uint32_t levels, bool sampled_only);
+
 public:
     void note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 
@@ -298,7 +318,7 @@ public:
     void cleanup();
 
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
-    std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool allow_raw_bits = false);
+    std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only, bool allow_raw_bits = false);
 
     SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
     bool begin_ds_scene_depth_check(const SceGxmDepthStencilSurface &depth_stencil, bool this_scene_stores, Address scene_color_addr);

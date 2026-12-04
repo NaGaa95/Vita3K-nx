@@ -17,15 +17,68 @@
 
 #include "SceIofilemgr.h"
 
+#include <io/device.h>
 #include <io/functions.h>
+#include <io/io.h>
+#include <kernel/state.h>
 #include <kernel/types.h>
+
+#include <array>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceIofilemgr);
 
-EXPORT(int, _sceIoChstat) {
-    TRACY_FUNC(_sceIoChstat);
-    return UNIMPLEMENTED();
+// Copies a guest path to copy, or gives the error of one with no terminator in mapped memory or in its first IO_PATH_COPY_MAX bytes
+static int check_path(const MemState &mem, Ptr<const char> path, std::string &copy) {
+    std::array<char, IO_PATH_COPY_MAX> buffer;
+    const int length = strncpy_from_guest(mem, buffer.data(), path.address(), IO_PATH_COPY_MAX);
+    if (length < 0)
+        return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
+    if (length == IO_PATH_COPY_MAX)
+        return SCE_KERNEL_ERROR_NO_MEMORY;
+    copy.assign(buffer.data(), length);
+    return 0;
+}
+
+// Copies a result to the guest up to the first unmapped page, false when it stops or a read only module is in the way
+static bool copy_result(EmuEnvState &emuenv, Address dst, const void *src, SceSize size) {
+    if (emuenv.kernel.is_read_only_module_range(dst, size))
+        return false;
+    return copy_to_guest(emuenv.mem, dst, src, size);
+}
+
+static int read_guest_path(const MemState &mem, Ptr<const char> path, std::string &host) {
+    // A null path isn't read, the lookup refuses it
+    if (!path)
+        return 0;
+    return check_path(mem, path, host);
+}
+
+// The path is copied first, then the stat is copied before the lookup
+static int chstat(EmuEnvState &emuenv, const char *export_name, Ptr<const char> path, Ptr<const SceIoStat> stat, int bits) {
+    std::string host_path;
+    if (path) {
+        if (const int error = check_path(emuenv.mem, path, host_path); error < 0)
+            return RET_ERROR(error);
+    }
+    SceIoStat stat_copy{};
+    if (stat && !copy_from_guest(emuenv.mem, &stat_copy, stat.address(), sizeof(stat_copy)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (!path)
+        return RET_ERROR(SCE_ERROR_ERRNO_EFAULT);
+    return change_stat(emuenv.io, host_path.c_str(), stat ? &stat_copy : nullptr, bits, emuenv.vita_fs_path, export_name);
+}
+
+static int chstat_by_fd(EmuEnvState &emuenv, const char *export_name, SceUID fd, Ptr<const SceIoStat> stat, int bits) {
+    SceIoStat stat_copy{};
+    if (stat && !copy_from_guest(emuenv.mem, &stat_copy, stat.address(), sizeof(stat_copy)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return change_stat_by_fd(emuenv.io, fd, stat ? &stat_copy : nullptr, bits, export_name);
+}
+
+EXPORT(int, _sceIoChstat, Ptr<const char> path, Ptr<const SceIoStat> stat, const int bits, Ptr<const void> opt) {
+    TRACY_FUNC(_sceIoChstat, path, stat, bits, opt);
+    return chstat(emuenv, export_name, path, stat, bits);
 }
 
 EXPORT(int, _sceIoChstatAsync) {
@@ -33,9 +86,9 @@ EXPORT(int, _sceIoChstatAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoChstatByFd) {
-    TRACY_FUNC(_sceIoChstatByFd);
-    return UNIMPLEMENTED();
+EXPORT(int, _sceIoChstatByFd, const SceUID fd, Ptr<const SceIoStat> stat, const int bits) {
+    TRACY_FUNC(_sceIoChstatByFd, fd, stat, bits);
+    return chstat_by_fd(emuenv, export_name, fd, stat, bits);
 }
 
 EXPORT(int, _sceIoCompleteMultiple) {
@@ -43,9 +96,26 @@ EXPORT(int, _sceIoCompleteMultiple) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoDevctl) {
-    TRACY_FUNC(_sceIoDevctl);
-    return UNIMPLEMENTED();
+// The entry is read into a copy of the guest buffer, which is copied back also when the read fails
+static int dread(EmuEnvState &emuenv, const char *export_name, SceUID fd, Ptr<SceIoDirent> dir) {
+    if (!dir)
+        return read_dir(emuenv.io, fd, nullptr, emuenv.vita_fs_path, export_name);
+    SceIoDirent entry;
+    if (!copy_from_guest(emuenv.mem, &entry, dir.address(), sizeof(entry)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    const int ret = read_dir(emuenv.io, fd, &entry, emuenv.vita_fs_path, export_name);
+    if (!copy_result(emuenv, dir.address(), &entry, sizeof(entry)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return ret;
+}
+
+EXPORT(int, _sceIoDevctl, Ptr<const char> dev, SceInt cmd, Ptr<const void> indata, Ptr<const _sceIoControlOpt> opt) {
+    TRACY_FUNC(_sceIoDevctl, dev, cmd, indata, opt);
+    // The syscall copies 0x18 bytes of the block
+    _sceIoControlOpt block;
+    if (!is_valid_addr_len(emuenv.mem, opt.address(), 0x18) || !copy_from_guest(emuenv.mem, &block, opt.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return devctl_guest(emuenv.mem, emuenv.vita_fs_path, dev.address(), cmd, indata.address(), block.inlen, block.outdata.address(), block.outlen, export_name);
 }
 
 EXPORT(int, _sceIoDevctlAsync) {
@@ -53,22 +123,48 @@ EXPORT(int, _sceIoDevctlAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoDopen, const char *dir) {
+EXPORT(int, _sceIoDopen, Ptr<const char> dir) {
     TRACY_FUNC(_sceIoDopen, dir);
-    return open_dir(emuenv.io, dir, emuenv.vita_fs_path, export_name);
+    std::string host_dir;
+    if (const int error = read_guest_path(emuenv.mem, dir, host_dir); error < 0)
+        return RET_ERROR(error);
+    return open_dir(emuenv.io, dir ? host_dir.c_str() : nullptr, emuenv.vita_fs_path, export_name);
 }
 
-EXPORT(int, _sceIoDread, const SceUID fd, SceIoDirent *dir) {
+EXPORT(int, _sceIoDread, const SceUID fd, Ptr<SceIoDirent> dir) {
     TRACY_FUNC(_sceIoDread, fd, dir);
-    if (dir == nullptr) {
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-    }
-    return read_dir(emuenv.io, fd, dir, emuenv.vita_fs_path, export_name);
+    return dread(emuenv, export_name, fd, dir);
 }
 
-EXPORT(int, _sceIoGetstat, const char *file, SceIoStat *stat) {
+// The stat is filled in a zeroed copy and copied out after the lookup, also after a failed one
+static int getstat(EmuEnvState &emuenv, const char *export_name, Ptr<const char> path, Ptr<SceIoStat> stat) {
+    std::string host_path;
+    if (path) {
+        if (const int error = check_path(emuenv.mem, path, host_path); error < 0)
+            return RET_ERROR(error);
+    }
+    SceIoStat result{};
+    const int ret = path ? stat_file(emuenv.io, host_path.c_str(), &result, emuenv.vita_fs_path, export_name) : RET_ERROR(SCE_ERROR_ERRNO_EFAULT);
+    if (!stat)
+        return ret < 0 ? ret : RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+    if (!copy_result(emuenv, stat.address(), &result, sizeof(result)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return ret;
+}
+
+static int getstat_by_fd(EmuEnvState &emuenv, const char *export_name, SceUID fd, Ptr<SceIoStat> stat) {
+    SceIoStat result{};
+    const int ret = stat_file_by_fd(emuenv.io, fd, &result, emuenv.vita_fs_path, export_name);
+    if (!stat)
+        return ret < 0 ? ret : RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+    if (!copy_result(emuenv, stat.address(), &result, sizeof(result)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return ret;
+}
+
+EXPORT(int, _sceIoGetstat, Ptr<const char> file, Ptr<SceIoStat> stat) {
     TRACY_FUNC(_sceIoGetstat, file, stat);
-    return stat_file(emuenv.io, file, stat, emuenv.vita_fs_path, export_name);
+    return getstat(emuenv, export_name, file, stat);
 }
 
 EXPORT(int, _sceIoGetstatAsync) {
@@ -76,14 +172,18 @@ EXPORT(int, _sceIoGetstatAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoGetstatByFd, const SceUID fd, SceIoStat *stat) {
+EXPORT(int, _sceIoGetstatByFd, const SceUID fd, Ptr<SceIoStat> stat) {
     TRACY_FUNC(_sceIoGetstatByFd, fd, stat);
-    return stat_file_by_fd(emuenv.io, fd, stat, emuenv.vita_fs_path, export_name);
+    return getstat_by_fd(emuenv, export_name, fd, stat);
 }
 
-EXPORT(int, _sceIoIoctl) {
-    TRACY_FUNC(_sceIoIoctl);
-    return UNIMPLEMENTED();
+EXPORT(int, _sceIoIoctl, SceUID fd, int cmd, Ptr<const void> argp, Ptr<const _sceIoControlOpt> opt) {
+    TRACY_FUNC(_sceIoIoctl, fd, cmd, argp, opt);
+    // The syscall copies 0x10 bytes of the block
+    _sceIoControlOpt block;
+    if (!is_valid_addr_len(emuenv.mem, opt.address(), 0x10) || !copy_from_guest(emuenv.mem, &block, opt.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return ioctl_guest(emuenv.io, emuenv.mem, fd, cmd, argp.address(), block.inlen, block.outdata.address(), block.outlen, export_name);
 }
 
 EXPORT(int, _sceIoIoctlAsync) {
@@ -101,9 +201,12 @@ EXPORT(int, _sceIoLseekAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoMkdir, const char *dir, const SceMode mode) {
+EXPORT(int, _sceIoMkdir, Ptr<const char> dir, const SceMode mode) {
     TRACY_FUNC(_sceIoMkdir, dir, mode);
-    return create_dir(emuenv.io, dir, mode, emuenv.vita_fs_path, export_name);
+    std::string host_dir;
+    if (const int error = read_guest_path(emuenv.mem, dir, host_dir); error < 0)
+        return RET_ERROR(error);
+    return create_dir(emuenv.io, dir ? host_dir.c_str() : nullptr, mode, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, _sceIoMkdirAsync) {
@@ -111,18 +214,20 @@ EXPORT(int, _sceIoMkdirAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoOpen, const char *file, const int flags, const SceMode mode) {
+EXPORT(int, _sceIoOpen, Ptr<const char> file, const int flags, const SceMode mode) {
     TRACY_FUNC(_sceIoOpen, file, flags, mode);
-    if (file == nullptr) {
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-    }
+    std::string host_file;
+    if (const int error = read_guest_path(emuenv.mem, file, host_file); error < 0)
+        return RET_ERROR(error);
+    if (file) {
 #ifdef __SWITCH__
-    if (const uint32_t count = count_path_log(PathLogChannel::Open, file); path_log_due(count))
-        LOG_INFO("Opening file: {} (open #{})", file, count);
+        if (const uint32_t count = count_path_log(PathLogChannel::Open, host_file.c_str()); path_log_due(count))
+            LOG_INFO("Opening file: {} (open #{})", host_file, count);
 #else
-    LOG_INFO("Opening file: {}", file);
+        LOG_INFO("Opening file: {}", host_file);
 #endif
-    return open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    }
+    return open_file(emuenv.io, file ? host_file.c_str() : nullptr, flags, mode, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, _sceIoOpenAsync) {
@@ -130,12 +235,13 @@ EXPORT(int, _sceIoOpenAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, _sceIoPread, SceUID fd, void *buf, SceSize nbyte, SceOff offset) {
-    TRACY_FUNC(_sceIoPread, fd, buf, nbyte, offset);
-    // A negative offset is the caller's error, as on the Vita.
-    if (offset < 0)
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-    return read_file_at(buf, emuenv.io, fd, nbyte, offset, export_name);
+EXPORT(SceSSize, _sceIoPread, SceUID fd, Ptr<void> buf, SceSize size, Ptr<const _sceIoOffsetOpt> offset) {
+    TRACY_FUNC(_sceIoPread, fd, buf, size, offset);
+    // The syscall copies 0x10 bytes of the block
+    _sceIoOffsetOpt block;
+    if (!is_valid_addr_len(emuenv.mem, offset.address(), 0x10) || !copy_from_guest(emuenv.mem, &block, offset.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return pread_guest_buffer(emuenv.io, emuenv.mem, fd, buf.address(), size, (static_cast<SceOff>(block.high) << 32) | block.low, export_name);
 }
 
 EXPORT(int, _sceIoPreadAsync) {
@@ -143,9 +249,13 @@ EXPORT(int, _sceIoPreadAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, _sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
-    TRACY_FUNC(_sceIoPwrite, fd, buf, nbyte, offset);
-    return write_file_at(fd, buf, nbyte, offset, emuenv.io, export_name);
+EXPORT(SceSSize, _sceIoPwrite, SceUID fd, Ptr<const void> buf, SceSize size, Ptr<const _sceIoOffsetOpt> offset) {
+    TRACY_FUNC(_sceIoPwrite, fd, buf, size, offset);
+    // The syscall copies 0x10 bytes of the block
+    _sceIoOffsetOpt block;
+    if (!is_valid_addr_len(emuenv.mem, offset.address(), 0x10) || !copy_from_guest(emuenv.mem, &block, offset.address(), sizeof(block)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return pwrite_guest_buffer(emuenv.io, emuenv.mem, fd, buf.address(), size, (static_cast<SceOff>(block.high) << 32) | block.low, export_name);
 }
 
 EXPORT(int, _sceIoPwriteAsync) {
@@ -153,9 +263,12 @@ EXPORT(int, _sceIoPwriteAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoRemove) {
-    TRACY_FUNC(_sceIoRemove);
-    return UNIMPLEMENTED();
+EXPORT(int, _sceIoRemove, Ptr<const char> path) {
+    TRACY_FUNC(_sceIoRemove, path);
+    std::string host_path;
+    if (const int error = read_guest_path(emuenv.mem, path, host_path); error < 0)
+        return RET_ERROR(error);
+    return remove_file(emuenv.io, path ? host_path.c_str() : nullptr, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, _sceIoRemoveAsync) {
@@ -163,9 +276,15 @@ EXPORT(int, _sceIoRemoveAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoRename) {
-    TRACY_FUNC(_sceIoRename);
-    return UNIMPLEMENTED();
+EXPORT(int, _sceIoRename, Ptr<const char> old_name, Ptr<const char> new_name) {
+    TRACY_FUNC(_sceIoRename, old_name, new_name);
+    std::string host_old_name;
+    if (const int error = read_guest_path(emuenv.mem, old_name, host_old_name); error < 0)
+        return RET_ERROR(error);
+    std::string host_new_name;
+    if (const int error = read_guest_path(emuenv.mem, new_name, host_new_name); error < 0)
+        return RET_ERROR(error);
+    return rename(emuenv.io, old_name ? host_old_name.c_str() : nullptr, new_name ? host_new_name.c_str() : nullptr, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, _sceIoRenameAsync) {
@@ -173,9 +292,12 @@ EXPORT(int, _sceIoRenameAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceIoRmdir) {
-    TRACY_FUNC(_sceIoRmdir);
-    return UNIMPLEMENTED();
+EXPORT(int, _sceIoRmdir, Ptr<const char> path) {
+    TRACY_FUNC(_sceIoRmdir, path);
+    std::string host_path;
+    if (const int error = read_guest_path(emuenv.mem, path, host_path); error < 0)
+        return RET_ERROR(error);
+    return remove_dir(emuenv.io, path ? host_path.c_str() : nullptr, emuenv.vita_fs_path, export_name);
 }
 
 EXPORT(int, _sceIoRmdirAsync) {
@@ -278,9 +400,9 @@ EXPORT(int, sceIoLseek32, const SceUID fd, const int32_t offset, const SceIoSeek
     return static_cast<int>(seek_file(fd, offset, whence, emuenv.io, export_name));
 }
 
-EXPORT(int, sceIoRead, const SceUID fd, void *data, const SceSize size) {
+EXPORT(int, sceIoRead, const SceUID fd, Ptr<void> data, const SceSize size) {
     TRACY_FUNC(sceIoRead, fd, data, size);
-    return read_file(data, emuenv.io, fd, size, export_name);
+    return read_guest_buffer(emuenv.io, emuenv.mem, fd, data.address(), size, export_name);
 }
 
 EXPORT(int, sceIoReadAsync) {
@@ -313,9 +435,10 @@ EXPORT(int, sceIoSetThreadDefaultPriorityForSystem) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoSyncByFd) {
-    TRACY_FUNC(sceIoSyncByFd);
-    return UNIMPLEMENTED();
+// The flag isn't read
+EXPORT(int, sceIoSyncByFd, const SceUID fd, const int flag) {
+    TRACY_FUNC(sceIoSyncByFd, fd, flag);
+    return sync_file(emuenv.io, fd, export_name);
 }
 
 EXPORT(int, sceIoSyncByFdAsync) {
@@ -323,9 +446,9 @@ EXPORT(int, sceIoSyncByFdAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoWrite, const SceUID fd, const void *data, const SceSize size) {
+EXPORT(int, sceIoWrite, const SceUID fd, Ptr<const void> data, const SceSize size) {
     TRACY_FUNC(sceIoWrite, fd, data, size);
-    return write_file(fd, data, size, emuenv.io, export_name);
+    return write_guest_buffer(emuenv.io, emuenv.mem, fd, data.address(), size, export_name);
 }
 
 EXPORT(int, sceIoWriteAsync) {

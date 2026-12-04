@@ -26,6 +26,7 @@
 #include <touch/functions.h>
 #include <util/log.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -323,7 +324,7 @@ int ctrl_get(const SceUID thread_id, EmuEnvState &emuenv, int port, SceCtrlData2
             wait_until_vblank(emuenv, *thread, state.last_vcount[port] + 1, false);
         }
         uint64_t vblank_count = emuenv.display.vblank_count.load();
-        nb_returned_data = std::min<int32_t>(count, vblank_count - state.last_vcount[port]);
+        nb_returned_data = static_cast<int>(std::min<uint64_t>(count, vblank_count - state.last_vcount[port]));
         state.last_vcount[port] = vblank_count;
     }
 
@@ -332,12 +333,14 @@ int ctrl_get(const SceUID thread_id, EmuEnvState &emuenv, int port, SceCtrlData2
     pData->timeStamp = timestamp;
     retrieve_ctrl_data(emuenv, port, is_v2, negative, from_ext, pData->buttons, pData->lx, pData->ly, pData->rx, pData->ry);
 
+    // the pad is read when the app asks for it and keeps no history, so a higher vblank rate only adds copies of the same state
+    // update the timestamp, 1 vsync earlier for each copy (16 667 us at the native vblank rate)
+    const uint64_t vblank_rate = std::max(1, emuenv.display.active_vblank_rate.load());
+    const uint64_t vblank_period_us = (1000000ULL + vblank_rate / 2) / vblank_rate;
     for (int i = 1; i < nb_returned_data; i++) {
         auto *const entry = reinterpret_cast<uint8_t *>(pData) + element_size * i;
         memcpy(entry, pData, element_size);
-
-        // update the timestamp, 1 vsync = 1/60 sec = 16 667 us earlier
-        reinterpret_cast<SceCtrlData2 *>(entry)->timeStamp -= i * 16667ULL;
+        reinterpret_cast<SceCtrlData2 *>(entry)->timeStamp -= i * vblank_period_us;
     }
 
     return nb_returned_data;

@@ -107,6 +107,7 @@ struct TranslationState {
     spv::Id color_attachment_id = spv::NoResult;
     spv::Id color_attachment_raw_id = spv::NoResult;
     spv::Id mask_id = spv::NoResult;
+    bool mask_is_sampled = false;
     spv::Id frag_coord_id = spv::NoResult;
     spv::Id front_facing_id = spv::NoResult;
     spv::Id render_info_id = spv::NoResult;
@@ -715,7 +716,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 pa_dtype = DataType::F16;
             } else if (input_type == 0x10000000) {
                 pa_type = "fixed";
-                // TODO: Supply data type
+                pa_dtype = DataType::C10;
             } else if (input_type == 0x100000) {
                 if (input_id == 0xA000 || input_id == 0xB000) {
                     pa_type = "float";
@@ -975,14 +976,22 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
     }
 
     if (features.use_mask_bit) {
-        const spv::Id mask = create_builtin_sampler(b, features, translation_state, "f_mask");
-        translation_state.mask_id = mask;
-
-        if (translation_state.is_vulkan) {
-            b.addDecoration(mask, spv::DecorationBinding, 1);
-            b.addDecoration(mask, spv::DecorationDescriptorSet, 1);
+        if (!translation_state.is_vulkan && !translation_state.is_target_glsl) {
+            // AMD reads zeros from storage images in OpenGL SPIR-V shaders, which discarded every fragment
+            const spv::Id mask = create_param_sampler(b, "f_mask", spv::Dim2D);
+            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_SAMPLER);
+            translation_state.mask_id = mask;
+            translation_state.mask_is_sampled = true;
         } else {
-            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
+            const spv::Id mask = create_builtin_sampler(b, features, translation_state, "f_mask");
+            translation_state.mask_id = mask;
+
+            if (translation_state.is_vulkan) {
+                b.addDecoration(mask, spv::DecorationBinding, 1);
+                b.addDecoration(mask, spv::DecorationDescriptorSet, 1);
+            } else {
+                b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
+            }
         }
     }
 
@@ -1263,7 +1272,9 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     }
 
     if (program_type == SceGxmProgramType::Fragment) {
-        std::vector<spv::Id> uniform_composition(FRAG_UNIFORM_is_srgb + 1, f32);
+        // every member before the surface mask is a float
+        std::vector<spv::Id> uniform_composition(FRAG_UNIFORM_surface_mask, f32);
+        uniform_composition.push_back(u32);
         if (uniform_buffer_count > 0) {
             uniform_composition.push_back(buffer_addresses_type);
             uniform_composition.push_back(buffer_bounds_type);
@@ -1297,6 +1308,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_FRAG_UNIFORM_MEMBER(raw_cast_mask);
         ADD_FRAG_UNIFORM_MEMBER(iterator_written_mask);
         ADD_FRAG_UNIFORM_MEMBER(is_srgb);
+        ADD_FRAG_UNIFORM_MEMBER(surface_lod);
+        ADD_FRAG_UNIFORM_MEMBER(surface_mask);
 
 #undef ADD_FRAG_UNIFORM_MEMBER
         // the resolution multiplier does not require a high precision
@@ -1665,6 +1678,11 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         create_fragment_inputs(b, spv_params, utils, features, translation_state, texture_queries, samplers, program);
         spv_params.frag_coord_id = translation_state.frag_coord_id;
         spv_params.front_facing_id = translation_state.front_facing_id;
+#ifdef __ANDROID__
+        spv_params.use_surface_lod = translation_state.is_vulkan;
+#else
+        spv_params.use_surface_lod = true;
+#endif
     }
 
     return spv_params;
@@ -1686,7 +1704,14 @@ static void discard_masked_fragments(spv::Builder &b, const TranslationState &tr
 
     spv::Id sampled_type = b.makeFloatType(32);
     spv::Id v4 = b.makeVectorType(sampled_type, 4);
-    spv::Id texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+    spv::Id texel;
+    if (translate_state.mask_is_sampled) {
+        const spv::Id image_type = b.makeImageType(sampled_type, spv::Dim2D, false, false, false, 1, spv::ImageFormatUnknown);
+        const spv::Id image = b.createUnaryOp(spv::OpImage, image_type, b.createLoad(translate_state.mask_id, spv::NoPrecision));
+        texel = b.createOp(spv::OpImageFetch, v4, { { true, image }, { true, current_coord }, { false, spv::ImageOperandsLodMask }, { true, b.makeIntConstant(0) } });
+    } else {
+        texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+    }
     spv::Id rezero = b.makeFloatConstant(0.5f);
     spv::Id zero = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
     spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeVectorType(b.makeBoolType(), 4), { texel, zero });

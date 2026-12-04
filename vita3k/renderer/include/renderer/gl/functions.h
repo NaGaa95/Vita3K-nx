@@ -32,7 +32,9 @@ struct FeatureState;
 namespace renderer::gl {
 
 // Compile program.
-SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem, bool shader_cache, bool spirv, bool maskupdate);
+// Returns a null object when the program is not usable yet. When that happens, is_compiling
+// tells whether it is still being linked (retry later) or whether it failed for good.
+SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem, bool shader_cache, bool spirv, bool maskupdate, bool *is_compiling = nullptr);
 void pre_compile_program(GLState &renderer, const ShadersHash &hashs);
 
 // Uniforms.
@@ -48,7 +50,7 @@ void set_context(GLState &state, GLContext &ctx, const MemState &mem, const GLRe
 void queue_surface_data(GLState &renderer, GLContext &context, MemState &mem, SceGxmColorSurface &surface, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification);
 void lookup_and_get_surface_data(GLState &renderer, MemState &mem, SceGxmColorSurface &surface);
 void draw(GLState &renderer, GLContext &context, const FeatureState &features, SceGxmPrimitiveType type, SceGxmIndexFormat format,
-    void *indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config);
+    void *indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config, int32_t base_vertex);
 
 // State
 void sync_viewport_flat(const GLState &state, GLContext &context);
@@ -69,7 +71,7 @@ void sync_point_line_width(const GLState &state, const std::uint32_t size, const
 void sync_depth_bias(const float factor, const int unit, const bool front);
 void sync_blending(const GxmRecordState &state, const FeatureState &features, const MemState &mem);
 void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config);
-void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &state, const MemState &mem, uint32_t instance_count);
+void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &state, const MemState &mem);
 void bind_fundamental(GLContext &context);
 void clear_previous_uniform_storage(GLContext &context);
 

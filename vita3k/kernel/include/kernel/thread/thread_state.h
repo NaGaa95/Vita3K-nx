@@ -27,14 +27,22 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <expected>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <variant>
 
 struct ThreadState;
 using ThreadStateRef = Ref<ThreadState>;
+// HLE code that runs as a thread's entry, for a thread of an HLE library. It returns the thread's
+// exit status.
+using HostEntry = std::function<uint32_t(ThreadState &)>;
+// What a thread runs when it starts: guest code at an address, or host code
+using ThreadEntry = std::variant<Ptr<const void>, HostEntry>;
 struct KernelState;
 class Callback;
 using CallbackRef = Ref<Callback>;
@@ -46,6 +54,12 @@ class RWLock;
 // complete
 template <class T>
 struct HeldLink : MemberLink<&T::held_link> {};
+
+// Whether a game may create a thread with this priority, absolute or relative to the default one
+inline bool is_user_priority(int priority) {
+    return (priority >= SCE_KERNEL_HIGHEST_PRIORITY_USER && priority <= SCE_KERNEL_LOWEST_PRIORITY_USER)
+        || (priority >= SCE_KERNEL_HIGHEST_DEFAULT_PRIORITY && priority <= SCE_KERNEL_LOWEST_DEFAULT_PRIORITY);
+}
 
 // Values are what sceKernelGetThreadInfo reports
 enum class ThreadStatus : SceUInt32 {
@@ -68,12 +82,33 @@ struct DisplayWaitBases {
     uint32_t depth = 0;
 };
 
-struct ThreadState final : public WithUidClass<ThreadState, Waitable, UidClass::thread> {
+// A thread's VFP save area, which the kernel saves into when a call switches the thread out, and
+// which the ForVM calls read and write while the thread is in a call
+struct VfpArea {
+    // d0 to d31
+    std::array<float, arm::EXT_REG_WORDS> regs;
+    // The FPSCR the save took, the kernel's
+    uint32_t fpscr;
+
+    // Fills every d register and gives the kernel's FPSCR, as each start and callback entry does
+    void init();
+    // Takes d8 to d15 of context and the kernel's FPSCR, when a call switches the thread out
+    void save(const CPUContext &context);
+    // Gives context d8 to d15 back and fills the others but d2 and d3, when the call goes on
+    void resume(CPUContext &context) const;
+    // Gives context d8 to d15 back and leaves the others, after a hold right after a call
+    void give_back(CPUContext &context) const;
+};
+
+struct ThreadState final : public WithClass<ThreadState, Waitable> {
+public:
+    static constexpr UidClass uid_class = UidClass::thread;
+
 private:
     friend class Ref<ThreadState>;
 
     // A dormant thread with its stack and TLS, which runs on cpu
-    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, Address entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
+    ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUStatePtr cpu, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
 
 public:
     // The thread's place in the queue of the object it waits on
@@ -81,7 +116,7 @@ public:
 
     // Fixed when the thread is created
     const SceUID id;
-    const Address entry_point;
+    const ThreadEntry entry;
     // What thread info reports, the creation attributes and SCE_KERNEL_THREAD_ATTR_USER
     const SceUInt32 thread_attr;
     // The stack size, a whole number of pages
@@ -110,8 +145,8 @@ public:
     bool can_preempt() const;
 
     // Lifecycle
-    // Starts a dormant thread at entry_point.
-    int start(SceSize arglen, Ptr<void> argp, bool run_entry_callback = false);
+    // Starts a dormant thread at its entry, and its START handlers run first
+    int start(SceSize arglen, Ptr<void> argp);
     // Ends the thread like sceKernelExitThread: the end handler runs, then it parks dormant
     void exit(SceInt32 status);
     // Ends the thread like sceKernelExitDeleteThread: the end handler runs, then it's deleted
@@ -127,12 +162,9 @@ public:
     // itself made, like a function pointer call from library code. The registers are then the ones
     // the function leaves. Returns its r0, or nothing if the thread's or the app's end cut it short.
     std::optional<uint32_t> call_guest(Address fn, std::initializer_list<uint32_t> args);
-    // Starts the dormant thread from another thread and returns its exit status once it ends, or the
-    // start's error. Used for module start and stop.
-    uint32_t start_and_wait(SceSize args, Ptr<void> argp);
-    // Runs the dormant thread's entry as a call with one argument from another thread and returns
-    // its exit status once it ends. Used for the GXM display queue callback.
-    uint32_t call_and_wait(Address arg);
+    // Starts the dormant thread from another thread and returns its exit status once it ends, or
+    // the start's error. Used for module start and stop.
+    std::expected<uint32_t, int> start_and_wait(SceSize args, Ptr<void> argp);
 
     // Status and info
     ThreadStatus get_status() const;
@@ -249,13 +281,10 @@ public:
 
 private:
     friend class Waitable;
-    friend class Event;
+    friend class RegisterCallback;
     friend class Mutex;
 
     WaitRequest request;
-
-    // Resets what each run starts with and runs the entry with these arguments, under the thread lock
-    void begin_run(CPUContext ctx, std::initializer_list<uint32_t> args, bool run_entry_callback);
 
     // How a thread ends, each value stronger than the ones before it
     enum class Ending : uint8_t {
@@ -270,6 +299,16 @@ private:
 
     // The private methods are called with thread_mutex held, unless they say otherwise
     void update_status(ThreadStatus status);
+    // Marks the thread deleted and takes its UID out of the object table, so no guest call finds it
+    void set_deleted();
+    // Shows the thread WAITING on the target, which switches it out in its call, so its VFP state goes
+    // to the save area first. The lock must be held.
+    void enter_wait(WaitTarget target);
+    // Clears the target and shows the thread READY, as whoever ends the wait does. The lock must be held.
+    void make_ready();
+    // Gives the thread its VFP state back as it runs again in its call, and shows it RUNNING. The lock
+    // must be held.
+    void switch_in();
     // The status the guest sees: SUSPENDED for a thread a ForVM suspend holds at its stop
     ThreadStatus shown_status() const;
     // Whether the thread is ending
@@ -325,6 +364,9 @@ private:
     // from_kernel_call. Returns r0 once the level's function returns, or nothing once the
     // thread is ending.
     std::optional<uint32_t> run_guest(std::unique_lock<std::mutex> &lock, bool from_kernel_call);
+    // Runs a host entry like run_guest runs the entry's guest code, with thread_mutex held through lock,
+    // which it releases around the entry. Returns its status, or nothing once the thread is ending.
+    std::optional<uint32_t> run_host(std::unique_lock<std::mutex> &lock);
     // Runs fn with args from ctx until it returns, with thread_mutex held through lock. Returns r0, or
     // nothing once the thread is ending.
     std::optional<uint32_t> enter_guest(std::unique_lock<std::mutex> &lock, CPUContext ctx, Address fn, std::initializer_list<uint32_t> args);
@@ -412,6 +454,8 @@ private:
     // ForVM suspend
     // The sceKernelSuspendThreadForVM calls no sceKernelResumeThreadForVM undid yet
     int vm_suspend_count = 0;
+    // The VFP save area, guarded by the lock
+    VfpArea vfp_area;
     // Whether the guest code of the level about to run last stopped right after a kernel call, which
     // a hold there reports. run_guest() sets it before the holds.
     bool stopped_after_kernel_call = false;

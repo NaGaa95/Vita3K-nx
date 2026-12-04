@@ -33,8 +33,16 @@
 
 #include <SDL3/SDL_thread.h>
 
+#include <algorithm>
 #include <limits>
+#include <random>
 #include <utility>
+
+#ifdef __SWITCH__
+extern "C" {
+#include <switch/kernel/random.h>
+}
+#endif
 
 int CorenumAllocator::new_corenum() {
     const std::lock_guard<std::mutex> guard(lock);
@@ -103,9 +111,18 @@ static int SDLCALL thread_function(void *data) {
 
 KernelState::KernelState()
     : debugger(*this) {
+#ifdef __SWITCH__
+    // std::random_device is not usable on Horizon
+    random_generator.seed(randomGet64());
+#else
+    random_generator.seed(std::random_device{}());
+#endif
 }
 
 bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt) {
+    self_auth_info.reset();
+    // A new process registers its own libkernel addresses
+    libkernel_addresses = {};
     timers.start();
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
     start_tick = rtc_get_ticks(rtc_base_ticks());
@@ -155,53 +172,56 @@ void KernelState::invalidate_jit_cache(Address start, size_t length) {
     }
 }
 
+void KernelState::random_numbers(std::span<uint64_t> out) {
+    const std::lock_guard<std::mutex> lock(random_mutex);
+    // By reference, so the shared generator advances
+    std::ranges::generate(out, std::ref(random_generator));
+}
+
 uint64_t KernelState::process_time_at(uint64_t clock_time) const {
     // The process started at the host clock time start_tick - base_tick.tick
     return clock_time - (start_tick - base_tick.tick);
 }
 
 ThreadStateRef KernelState::get_thread(SceUID thread_id) {
-    ThreadStateRef thread;
-    // A thread finds itself without the kernel lock
-    if (current_thread && current_thread->id == thread_id) {
-        thread = current_thread;
-    } else {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto it = threads.find(thread_id); it != threads.end())
-            thread = it->second;
-    }
-    // A deleted thread stays in threads until its host thread ends, but guest calls can't find it
-    if (thread && thread->get_status() == ThreadStatus::deleted)
-        return nullptr;
-    return thread;
+    // A thread finds itself without the table lock. It is only deleted once its run has ended.
+    if (current_thread && current_thread->id == thread_id)
+        return current_thread;
+    // A deleted thread stays in threads until its host thread ends, but it left the object table
+    return objects.find<ThreadState>(thread_id);
 }
 
-ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<const void> entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
+ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
 #ifdef __SWITCH__
     host_threads.reap();
 #endif
     const SceUID id = get_next_uid();
-    int core_num = corenum_allocator.new_corenum();
-    const bool allocated_core = core_num >= 0;
-    if (core_num < 0) {
+    const int new_core_num = corenum_allocator.new_corenum();
+    if (new_core_num < 0)
         LOG_ERROR("Out of core number to allocate, use 0");
-        core_num = 0;
-    }
+    const int core_num = std::max(new_core_num, 0);
     CPUStatePtr cpu = init_cpu(cpu_opt, id, static_cast<std::size_t>(core_num), mem);
     if (!cpu) {
-        if (allocated_core)
-            corenum_allocator.free_corenum(core_num);
+        if (new_core_num >= 0)
+            corenum_allocator.free_corenum(new_core_num);
         return nullptr;
     }
     // A guest function the kernel calls returns to the halt instruction, in Thumb mode
     cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
     cpu->set_log_code(debugger.watch_code);
     cpu->set_log_mem(debugger.watch_memory);
-    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, entry_point.address(), init_priority, affinity_mask, stack_size, attr);
+    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, std::move(entry), init_priority, affinity_mask, stack_size, attr);
+    // A stack size of 0 or no free memory leaves the thread without a stack or TLS
+    if (!thread->stack.get() || !thread->tls.get()) {
+        if (new_core_num >= 0)
+            corenum_allocator.free_corenum(new_core_num);
+        return nullptr;
+    }
 
     {
         const std::lock_guard<std::mutex> lock(mutex);
         threads.emplace(thread->id, thread);
+        objects.add(thread, thread->id);
         // A new thread starts with the debugger's hold every thread has, and sees the pause too
         thread->set_suspended(threads_suspended);
         if (process_exiting)
@@ -216,8 +236,9 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Ptr<c
         LOG_ERROR("Could not create host thread for '{}' ({}): {}", name, id, SDL_GetError());
         const std::lock_guard<std::mutex> lock(mutex);
         threads.erase(id);
-        if (allocated_core)
-            corenum_allocator.free_corenum(core_num);
+        objects.erase(id);
+        if (new_core_num >= 0)
+            corenum_allocator.free_corenum(new_core_num);
         thread_deleted_cond.notify_all();
         return nullptr;
     }
@@ -331,14 +352,17 @@ void KernelState::deinit(MemState &mem) {
     objects.clear();
 
     loaded_modules.clear();
-    loaded_sysmodules.clear();
-    loaded_internal_sysmodules.clear();
+    sysmodules.records = {};
+    sysmodules.ids = {};
+    sysmodules.internal_ids = {};
 
     {
         std::lock_guard<std::mutex> lock(export_nids_mutex);
         export_nids.clear();
         export_nids_by_lib.clear();
         export_nid_owners.clear();
+        var_stubs.clear();
+        libraries = nullptr;
         func_binding_infos.clear();
         var_binding_infos.clear();
         module_uid_by_nid.clear();
@@ -370,16 +394,45 @@ void KernelState::deinit(MemState &mem) {
     process_exiting = false;
 }
 
-SceKernelModuleInfo *KernelState::find_module_by_addr(Address address) {
+void KernelModule::set_state(ModuleState new_state) {
+    state = new_state;
+    switch (new_state) {
+    case ModuleState::loaded:
+    case ModuleState::starting:
+        info.state = SCE_KERNEL_MODULE_STATE_READY;
+        break;
+    case ModuleState::resident:
+        info.state = SCE_KERNEL_MODULE_STATE_STARTED;
+        break;
+    default:
+        info.state = SCE_KERNEL_MODULE_STATE_ENDED;
+        break;
+    }
+}
+
+std::optional<SceKernelModuleInfo> KernelState::find_module_by_addr(Address address) {
     const auto lock = std::lock_guard(mutex);
     for (auto &[_, mod] : loaded_modules) {
         for (auto &seg : mod->info.segments) {
             if (!seg.size)
                 continue;
             if (seg.vaddr.address() <= address && address <= seg.vaddr.address() + seg.memsz) {
-                return &mod->info;
+                return mod->info;
             }
         }
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+bool KernelState::is_read_only_module_range(Address address, uint32_t size) {
+    const auto lock = std::lock_guard(mutex);
+    const uint64_t end = static_cast<uint64_t>(address) + size;
+    for (const auto &[_, mod] : loaded_modules) {
+        for (const auto &seg : mod->info.segments) {
+            const uint64_t seg_start = seg.vaddr.address();
+            if (address < seg_start + seg.memsz && seg_start < end && !(seg.perms & MODULE_SEGMENT_PERM_W))
+                return true;
+        }
+    }
+    return false;
 }

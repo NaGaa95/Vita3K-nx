@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <gxm/types.h>
 #include <util/align.h>
 
@@ -45,7 +46,9 @@ struct alignas(16) RenderFragUniformBlock {
     float raw_cast_mask = 0.0f;
     float iterator_written_mask = 16777215.0f;
     float is_srgb = 0.0f;
-    std::array<float, 3> padding{};
+    float surface_lod = 0.0f;
+    uint32_t surface_mask = 0;
+    std::array<float, 1> padding{};
 };
 
 enum FragUniformFieldId : uint32_t {
@@ -61,14 +64,16 @@ enum FragUniformFieldId : uint32_t {
     FRAG_UNIFORM_surface_res_multiplier,
     FRAG_UNIFORM_raw_cast_mask,
     FRAG_UNIFORM_iterator_written_mask,
-    FRAG_UNIFORM_is_srgb
+    FRAG_UNIFORM_is_srgb,
+    FRAG_UNIFORM_surface_lod,
+    FRAG_UNIFORM_surface_mask
 };
 
 template <typename T>
 struct UniformBlockExtended {
     T base_block;
 
-    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
+    uintptr_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
     std::pair<int32_t, int32_t> buffer_bounds[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
     std::pair<float, float> viewport_ratio[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     std::pair<float, float> viewport_offset[SCE_GXM_MAX_TEXTURE_UNITS] = {};
@@ -92,7 +97,7 @@ struct UniformBlockExtended {
         texture_count = new_texture_count;
     }
 
-    void set_buffer_address(int idx, uint64_t buffer_address) {
+    void set_buffer_address(int idx, uintptr_t buffer_address) {
         if (buffer_addresses[idx] != buffer_address) {
             changed = true;
             buffer_addresses[idx] = buffer_address;

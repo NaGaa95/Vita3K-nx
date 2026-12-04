@@ -46,6 +46,8 @@ public:
     vk::SurfaceFormatKHR surface_format;
     vk::PresentModeKHR present_mode{};
     vk::Extent2D extent;
+    // aspect ratio of the frame being presented, the surface cache can clamp the viewport it is sourced from
+    float frame_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
     uint32_t swapchain_size{};
     std::vector<vk::Image> swapchain_images;
     std::vector<vk::ImageView> swapchain_views;
@@ -70,6 +72,8 @@ public:
 
     std::vector<vkutil::Image> vita_surface;
     std::vector<vkutil::Buffer> vita_surface_staging;
+    // The largest framebuffer the display takes: 1920 by 1088 with up to 511 pixels of row padding
+    static constexpr uint32_t STAGING_SIZE = (1920 + 511) * 1088 * sizeof(uint32_t);
 
     vk::CommandBuffer current_cmd_buffer;
 

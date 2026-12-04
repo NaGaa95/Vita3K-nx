@@ -32,16 +32,20 @@
 #include <mem/util.h>
 #include <rtc/rtc.h>
 #include <util/containers.h>
+#include <util/self_auth_info.h>
 #include <util/types.h>
 
 #include <emuenv/app_launch_request.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <span>
 #include <vector>
 
 struct ThreadState;
@@ -49,13 +53,57 @@ struct MemState;
 
 struct CodecEngineBlock;
 
+// The addresses libkernel registers when it starts, in the order of its block
+enum LibkernelAddress : uint32_t {
+    LIBKERNEL_EXIT_THREAD, // Where a thread's entry returns to, it calls sceKernelExitThread
+    LIBKERNEL_EXIT_DELETE_THREAD, // The same with sceKernelExitDeleteThread
+    LIBKERNEL_CALLBACK_RETURN, // Where a callback returns to
+    LIBKERNEL_COREDUMP_HANDLER_RUNNER, // The coredump handler thread's entry, it calls the handler with its argument
+    LIBKERNEL_PROCESS_TIME_BASE, // Where the kernel writes the process start time
+    LIBKERNEL_PMUSERENR, // Where the kernel writes the PMUSERENR value
+    LIBKERNEL_ADDRESS_COUNT,
+};
+
+// Where a module is in its load, start, stop and unload
+enum class ModuleState : uint8_t {
+    none,
+    loaded,
+    starting,
+    resident,
+    stopping,
+    stopped,
+};
+
+// An export library of a module, in the process list while the module is started
+struct ExportLibrary {
+    // The export entry in the module's memory
+    Address entry;
+    // The next library in the process list
+    ExportLibrary *next;
+    // The library of the same NID and name this one hides from the list
+    ExportLibrary *older;
+    bool registered;
+};
+
 struct KernelModule {
     SceKernelModuleInfo info;
+    ModuleState state;
 #ifdef __SWITCH__
     Block job_drain_code;
 #endif
     Ptr<const uint8_t> info_segment_address;
     uint32_t info_offset;
+    // SCE_KERNEL_MODULE_FLAG_* bits
+    uint16_t flags;
+    // The program authority ID from the SELF's app info, 0 for a plain ELF
+    uint64_t auth_id;
+    // The SceKernelModuleThreadParam blocks its start and stop threads take, 0 for none
+    Address start_thread_param;
+    Address stop_thread_param;
+    std::vector<ExportLibrary> libraries;
+
+    // Sets the state and the state the module info calls report
+    void set_state(ModuleState new_state);
 };
 using SceKernelModulePtr = std::shared_ptr<KernelModule>;
 
@@ -81,8 +129,29 @@ struct CodecEngineBlock {
     int32_t vaddr;
 };
 
-using LoadedSysmodules = std::map<SceSysmoduleModuleId, std::vector<SceUID>>;
-using LoadedInternalSysmodules = std::vector<SceSysmoduleInternalModuleId>;
+// A module of the sysmodule table: how many loaded ids use it and its UID, -1 for one it skipped
+struct SysmoduleRecord {
+    uint32_t count = 0;
+    SceUID uid = 0;
+};
+
+// A sysmodule id: how many loads it has and how many of its modules are loaded so far
+struct SysmoduleSlot {
+    uint16_t count = 0;
+    uint16_t progress = 0;
+#ifdef __SWITCH__
+    // Counted as loaded with HLE functions, since its firmware modules didn't load
+    bool without_firmware = false;
+#endif
+};
+
+// What sysmodule keeps for the process, a load or unload holds the mutex all along
+struct Sysmodules {
+    std::mutex mutex;
+    std::array<SysmoduleRecord, SYSMODULE_MODULE_COUNT> records;
+    std::array<SysmoduleSlot, SYSMODULE_COUNT> ids;
+    std::array<SysmoduleSlot, SYSMODULE_INTERNAL_COUNT> internal_ids;
+};
 
 struct CorenumAllocator {
     BitmapAllocator alloc;
@@ -97,12 +166,19 @@ struct CorenumAllocator {
 struct VarBindingInfo {
     void *entries;
     uint32_t size;
-    uint32_t module_nid;
+    const KernelModule *module;
 };
 
+// An imported function's stub and the fields of its import entry
 struct FuncBindingInfo {
     Address entry_address;
     uint32_t library_nid;
+    Address library_name;
+    uint16_t version;
+    // SCE_KERNEL_IMPORT_ATTR_* bits
+    uint16_t attr;
+    // The library the stub is linked to, null when it calls the HLE function or an export no library owns
+    const ExportLibrary *library;
 };
 
 using VarBindingInfos = std::multimap<uint32_t, VarBindingInfo>;
@@ -133,14 +209,20 @@ struct KernelState {
     void *jni_activity;
 
     SceKernelModuleInfoPtrs loaded_modules;
-    LoadedSysmodules loaded_sysmodules;
-    LoadedInternalSysmodules loaded_internal_sysmodules;
+    // The app's program authority ID, the one of its main module
+    uint64_t auth_id = 0;
+    std::optional<SceSelfAuthInfo> self_auth_info;
+    Sysmodules sysmodules;
 
     // the variables in this block must be accessed by first locking export_nids_mutex
     std::mutex export_nids_mutex;
     ExportNids export_nids;
     LibExportNids export_nids_by_lib;
     ExportNidOwners export_nid_owners;
+    // The stub word of each imported variable that no library exports
+    ExportNids var_stubs;
+    // The export libraries an import can link to, the newest first
+    ExportLibrary *libraries = nullptr;
     FuncBindingInfos func_binding_infos;
     VarBindingInfos var_binding_infos;
     ModuleUidByNid module_uid_by_nid;
@@ -159,6 +241,8 @@ struct KernelState {
     // Returns the process time at a time of the host clock that timers count with
     uint64_t process_time_at(uint64_t clock_time) const;
     Ptr<SceProcessParam> process_param;
+    // The addresses libkernel registers, each one keeps the first address it gets
+    std::array<Address, LIBKERNEL_ADDRESS_COUNT> libkernel_addresses{};
     Ptr<void> client_vtable = Ptr<void>(0);
     Ptr<Address> shellsvc_client = Ptr<Address>(0);
     Ptr<void> libc_dso_handle_main = Ptr<void>(0);
@@ -179,12 +263,18 @@ struct KernelState {
         return static_cast<SceUID>(0x40000000 | next_uid++ << 1 | 1);
     }
 
+    // The random number generator of the random number calls, seeded once by the constructor, and its lock
+    std::mutex random_mutex;
+    std::mt19937_64 random_generator;
+    // Fills out with random numbers
+    void random_numbers(std::span<uint64_t> out);
+
     bool init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt);
     void deinit(MemState &mem);
     void load_process_param(MemState &mem, Ptr<uint32_t> ptr);
     // Creates a dormant thread with these creation arguments, attr without
     // SCE_KERNEL_THREAD_ATTR_USER, or returns null
-    ThreadStateRef create_thread(MemState &mem, const char *name, Ptr<const void> entry_point, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
+    ThreadStateRef create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
 
     ThreadStateRef get_thread(SceUID thread_id);
 
@@ -217,7 +307,10 @@ struct KernelState {
 
     void set_memory_watch(bool enabled);
     void invalidate_jit_cache(Address start, size_t length);
-    SceKernelModuleInfo *find_module_by_addr(Address address);
+    // A copy of the info of the module that holds the address, made under the kernel lock
+    std::optional<SceKernelModuleInfo> find_module_by_addr(Address address);
+    // Tells if the size bytes at address overlap a module segment the guest can't write
+    bool is_read_only_module_range(Address address, uint32_t size);
 
 private:
 #ifdef __SWITCH__

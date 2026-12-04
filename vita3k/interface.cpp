@@ -37,6 +37,7 @@
 #include <kernel/state.h>
 #include <lang/state.h>
 #include <packages/pkg.h>
+#include <packages/sce_types.h>
 #include <packages/sfo.h>
 #include <packages/vci.h>
 #include <renderer/state.h>
@@ -46,7 +47,6 @@
 #include <pugixml.hpp>
 
 #include <modules/module_parent.h>
-#include <modules/sysmem_state.h>
 #include <string>
 #include <util/log.h>
 #include <util/string_utils.h>
@@ -97,6 +97,16 @@ static std::string fallback_theme_root_name(const std::string &content_path) {
 
     const auto separator = trimmed.find_last_of("/\\");
     return (separator == std::string::npos) ? trimmed : trimmed.substr(separator + 1);
+}
+
+// Removes an install directory and everything in it
+static void remove_install_tree(const fs::path &path, std::error_code &error) {
+#ifdef __SWITCH__
+    // libstdc++ remove_all can delete an empty directory before closing it
+    fs_utils::remove_path(path, error);
+#else
+    fs_utils::remove_tree(path, error);
+#endif
 }
 
 static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path) {
@@ -213,7 +223,12 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
                 return true;
             }
         }
-        fs_utils::remove_path(output_path);
+        std::error_code error;
+        remove_install_tree(output_path, error);
+        if (error) {
+            LOG_ERROR("Failed to remove {}: {}", output_path, error.message());
+            return false;
+        }
     }
 
     float file_progress = 0;
@@ -260,6 +275,10 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
                     // Half an app is not an app. Failing here is what lets the
                     // frontend report the install as failed instead of "OK".
                     LOG_CRITICAL("miniz error: {} extracting {}", miniz_get_error(zip), file_output);
+                    std::error_code ec;
+                    remove_install_tree(output_path, ec);
+                    if (ec)
+                        LOG_WARN("Failed to remove {}: {}", output_path, ec.message());
                     return false;
                 }
             }
@@ -427,8 +446,14 @@ static bool install_content(EmuEnvState &emuenv, const fs::path &content_path) {
         if (!set_content_path(emuenv, is_theme, dst_path))
             return false;
 
-        if (exists(dst_path))
-            fs_utils::remove_path(dst_path);
+        if (exists(dst_path)) {
+            std::error_code error;
+            remove_install_tree(dst_path, error);
+            if (error) {
+                LOG_ERROR("Failed to remove {}: {}", dst_path, error.message());
+                return false;
+            }
+        }
 
     } else if (fs_utils::read_data(theme_path, buffer)) {
         set_theme_name(emuenv, buffer, fs_utils::path_to_utf8(content_path.filename()));
@@ -589,11 +614,28 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
         emuenv.self_path = !emuenv.cfg.self_path.empty() ? emuenv.cfg.self_path : EBOOT_PATH;
     }
 
-    main_module_id = load_module(emuenv, "app0:" + emuenv.self_path);
+    main_module_id = load_module(emuenv, "app0:" + emuenv.self_path, SCE_KERNEL_MODULE_FLAG_MAIN);
 
     if (main_module_id >= 0) {
         const auto module = emuenv.kernel.loaded_modules[main_module_id];
         LOG_INFO("Main executable {} ({}) loaded", module->info.module_name, emuenv.self_path);
+        emuenv.kernel.auth_id = module->auth_id;
+        emuenv.io.system_io = false;
+        if (emuenv.kernel.self_auth_info) {
+            const uint32_t level = get_self_access_level(*emuenv.kernel.self_auth_info);
+            if (is_system_access_level(level))
+                emuenv.io.system_io = true;
+            else if (level != 0x10 && level != 0x20)
+                LOG_WARN("Unsupported SELF access level {}, using game IO permissions", log_hex(level));
+        } else {
+            LOG_WARN("SELF capabilities unavailable, using game IO permissions");
+        }
+        emuenv.io.game_level = !emuenv.io.system_io && emuenv.kernel.auth_id != UNSAFE_HOMEBREW_AUTH_ID;
+        // The main module runs from the main thread, its start only links it
+        if (const ModuleStatus status = start_module(emuenv, *module); !status) {
+            LOG_ERROR("Failed to link main executable {}: {}", module->info.module_name, log_hex(status.error()));
+            return ModuleLoadFailed;
+        }
         uint32_t module_nid = 0;
         {
             const std::lock_guard<std::mutex> guard(emuenv.kernel.export_nids_mutex);
@@ -629,7 +671,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
 
     std::vector<std::string> lib_load_list = {};
     // todo: check if module is imported
-    auto add_preload_module = [&](uint32_t code, SceSysmoduleModuleId module_id, const std::string &name, bool load_from_app) {
+    auto add_preload_module = [&](uint32_t code, const std::string &name, bool load_from_app) {
         if ((process_preload_disabled & code) == 0) {
             if (is_lle_module(name, emuenv)) {
                 const auto module_name_file = fmt::format("{}.suprx", name);
@@ -638,25 +680,24 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
                 else if (fs::exists(emuenv.vita_fs_path / "vs0/sys/external" / module_name_file))
                     lib_load_list.emplace_back(fmt::format("vs0:sys/external/{}", module_name_file));
             }
-
-            if (module_id != SCE_SYSMODULE_INVALID)
-                emuenv.kernel.loaded_sysmodules[module_id] = {};
         }
     };
     lib_load_list.emplace_back("os0:kd/bootimage.skprx");
     lib_load_list.emplace_back("os0:kd/sysmodule.skprx");
-    add_preload_module(0x00010000, SCE_SYSMODULE_INVALID, "libc", true);
-    add_preload_module(0x00020000, SCE_SYSMODULE_DBG, "libdbg", false);
-    add_preload_module(0x00080000, SCE_SYSMODULE_INVALID, "libshellsvc", false);
-    add_preload_module(0x00100000, SCE_SYSMODULE_INVALID, "libcdlg", false);
-    add_preload_module(0x00200000, SCE_SYSMODULE_FIOS2, "libfios2", true);
-    add_preload_module(0x00400000, SCE_SYSMODULE_APPUTIL, "apputil", false);
-    add_preload_module(0x00800000, SCE_SYSMODULE_INVALID, "libSceFt2", false);
-    add_preload_module(0x01000000, SCE_SYSMODULE_INVALID, "libpvf", false);
-    add_preload_module(0x02000000, SCE_SYSMODULE_PERF, "libperf", false); // if DEVELOPMENT_MODE dipsw is set
+    add_preload_module(0x00010000, "libc", true);
+    add_preload_module(0x00020000, "libdbg", false);
+    add_preload_module(0x00080000, "libshellsvc", false);
+    add_preload_module(0x00100000, "libcdlg", false);
+    add_preload_module(0x00200000, "libfios2", true);
+    add_preload_module(0x00400000, "apputil", false);
+    add_preload_module(0x00800000, "libSceFt2", false);
+    add_preload_module(0x01000000, "libpvf", false);
+    add_preload_module(0x02000000, "libperf", false); // if DEVELOPMENT_MODE dipsw is set
 
     for (const auto &module_path : lib_load_list) {
-        auto res = load_module(emuenv, module_path);
+        // The kernel modules aren't preload modules of the process
+        const uint16_t flags = module_path.starts_with("os0:kd/") ? 0 : SCE_KERNEL_MODULE_FLAG_PRELOAD;
+        auto res = load_module(emuenv, module_path, flags);
         LOG_ERROR_IF(res < 0, "Failed to load preloaded module: {}. Ignoring this error.", module_path);
     }
 
@@ -803,6 +844,13 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
     }
     emuenv.main_thread_id = main_thread->id;
 
+    // Before any guest code runs
+    emuenv.io.stdio_fds = {
+        open_file(emuenv.io, "tty0:", SCE_O_RDONLY, 0, emuenv.vita_fs_path, "run_app"),
+        open_file(emuenv.io, "tty0:", SCE_O_WRONLY, 0, emuenv.vita_fs_path, "run_app"),
+        open_file(emuenv.io, "tty0:", SCE_O_WRONLY, 0, emuenv.vita_fs_path, "run_app"),
+    };
+
     // Before any guest code runs, module_start functions included, since they can read it too
     emuenv.set_launch_uri(emuenv.cfg.launch_uri);
 
@@ -812,10 +860,18 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
     // Before any guest code runs
     gxm::init_compat_mask(emuenv, main_thread->id);
 
-    // Run `module_start` export (entry point) of loaded libraries
-    for (auto &[_, module] : emuenv.kernel.loaded_modules) {
+    // Run `module_start` export (entry point) of loaded libraries. A start can unload its module, so
+    // the modules are listed first. A preload module whose start fails ends the launch.
+    std::vector<SceKernelModulePtr> libraries;
+    for (const auto &[_, module] : emuenv.kernel.loaded_modules) {
         if (module->info.modid != main_module_id)
-            start_module(emuenv, module->info);
+            libraries.push_back(module);
+    }
+    for (const SceKernelModulePtr &module : libraries) {
+        if (const ModuleStatus status = start_module(emuenv, *module); !status && (module->flags & SCE_KERNEL_MODULE_FLAG_PRELOAD)) {
+            LOG_ERROR("Failed to start preload module {}: {}", module->info.module_name, log_hex(status.error()));
+            return ModuleLoadFailed;
+        }
     }
 
     SceKernelThreadOptParam param{ 0, 0 };
@@ -835,7 +891,7 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
         param.size = static_cast<SceSize>(buf.size());
         param.attr = arr.address();
     }
-    if (main_thread->start(param.size, Ptr<void>(param.attr), true) < 0) {
+    if (main_thread->start(param.size, Ptr<void>(param.attr)) < 0) {
         LOG_ERROR("Failed to run main thread.");
         return RunThreadFailed;
     }

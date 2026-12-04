@@ -14,12 +14,18 @@ add_library(
 )
 
 target_include_directories(mem PUBLIC include)
+
 target_link_libraries(mem PUBLIC util)
+
+if(TRACY_ENABLE_ON_CORE_COMPONENTS)
+	target_link_libraries(mem PRIVATE tracy)
+endif()
 
 if(NOT ANDROID AND NOT SWITCH)
 	add_executable(
 		mem-tests
 		tests/allocator_tests.cpp
+		tests/guest_copy_tests.cpp
 	)
 
 	target_include_directories(mem-tests PRIVATE include)

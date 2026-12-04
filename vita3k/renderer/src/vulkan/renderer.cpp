@@ -1377,6 +1377,12 @@ void VKState::cleanup() {
     if (gpu_request_wait_thread.joinable())
         gpu_request_wait_thread.join();
 
+    // callbacks that were never run still own their std::function
+    for (auto pending = request_queue.take_all(); !pending.empty(); pending.pop()) {
+        if (auto *callback = std::get_if<CallbackRequest>(&pending.front()))
+            delete callback->callback;
+    }
+
     context = nullptr;
 
     for (int i = 0; i < MAX_FRAMES_RENDERING; i++) {
@@ -1498,13 +1504,15 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
 
     // store viewport for touch
     {
+        std::lock_guard<std::mutex> guard(display.display_info_mutex);
+        display.viewport_frame_size = frame.image_size;
         const float fb_w = static_cast<float>(screen_renderer.extent.width);
         const float fb_h = static_cast<float>(screen_renderer.extent.height);
         display.viewport_drawable_w = static_cast<int>(fb_w);
         display.viewport_drawable_h = static_cast<int>(fb_h);
         if (fb_h > 0.0f) {
             const float window_aspect = fb_w / fb_h;
-            constexpr float vita_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
+            const float vita_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
             const bool pixel_perfect = fullscreen_hd_res_pixel_perfect && fullscreen
                 && !(screen_renderer.extent.width % DEFAULT_RES_WIDTH)
                 && !(screen_renderer.extent.height % (DEFAULT_RES_HEIGHT - 4));
@@ -1553,7 +1561,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 vita_surface.init_image(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
             }
 
-            // copy surface to staging buffer
+            // copy surface to staging buffer, a frame larger than the display takes shows black
             const vk::DeviceSize texture_data_size = vk::DeviceSize(frame.pitch) * frame.image_size.y * 4;
             auto &staging = screen_renderer.vita_surface_staging[screen_renderer.swapchain_image_idx];
             if (staging.size < texture_data_size) {
@@ -1561,7 +1569,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 staging = vkutil::Buffer(texture_data_size);
                 staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc_cached);
             }
-            memcpy(staging.mapped_data, frame.base.get(mem), texture_data_size);
+            if (texture_data_size <= ScreenRenderer::STAGING_SIZE)
+                memcpy(staging.mapped_data, frame.base.get(mem), texture_data_size);
+            else
+                std::memset(staging.mapped_data, 0, texture_data_size);
             if (!staging.is_host_coherent())
                 staging.flush(0, texture_data_size);
 #ifdef __SWITCH__
@@ -1596,6 +1607,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
+        screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
         screen_renderer.render(surface_handle, layout, viewport);
     } else if (has_overlays) {
         screen_renderer.begin_default_render_pass();
@@ -1795,7 +1807,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = mapped_buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info);
+        const uintptr_t buffer_address = device.getBufferAddress(address_info);
 
         add_external_mapping(mem, address.address(), size, reinterpret_cast<uint8_t *>(mapped_location));
         mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, buffer }, mapped_buffer, size, buffer_address };
@@ -1815,14 +1827,14 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
             .preferredFlags = vk::MemoryPropertyFlagBits::eHostCached,
         };
         buffer.init_buffer(mapped_memory_flags, memory_mapped_alloc);
-        const uint64_t buffer_ptr_val = std::bit_cast<uint64_t>(buffer.mapped_data);
-        const uint64_t buffer_offset = align(buffer_ptr_val, KiB(4)) - buffer_ptr_val;
+        const uintptr_t buffer_ptr_val = std::bit_cast<uintptr_t>(buffer.mapped_data);
+        const uintptr_t buffer_offset = align(buffer_ptr_val, KiB(4)) - buffer_ptr_val;
         auto *const mapped_start = std::bit_cast<uint8_t *>(buffer_ptr_val + buffer_offset);
 
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = buffer.buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info) + buffer_offset;
+        const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info) + buffer_offset;
         const vk::Buffer mapped_buffer = buffer.buffer;
 
         add_external_mapping(mem, address.address(), size, mapped_start);
@@ -1912,7 +1924,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
             vk::BufferDeviceAddressInfoKHR address_info{
                 .buffer = mapped_buffer
             };
-            const uint64_t buffer_address = device.getBufferAddress(address_info);
+            const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
 
             mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, host_address }, mapped_buffer, size, buffer_address };
 #ifdef __SWITCH__
@@ -1972,7 +1984,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = buffer.buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info);
+        const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
         const vk::Buffer mapped_buffer = buffer.buffer;
         mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
 #ifdef __SWITCH__
@@ -2071,7 +2083,7 @@ std::tuple<vk::Buffer, uint32_t> VKState::get_matching_mapping(const Ptr<void> a
     return { nullptr, 0 };
 }
 
-std::tuple<uint64_t, int32_t, int32_t> VKState::get_matching_device_address(const Address address) {
+std::tuple<uintptr_t, int32_t, int32_t> VKState::get_matching_device_address(const Address address) {
     // an inner mapping must not hide the one that encloses the address, as above
     auto mapped_memory = mapped_memories.lower_bound(address);
     while (mapped_memory != mapped_memories.end()

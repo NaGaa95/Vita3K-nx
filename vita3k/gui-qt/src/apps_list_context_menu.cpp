@@ -32,6 +32,7 @@
 #include <packages/sce_types.h>
 #include <renderer/state.h>
 #include <util/log.h>
+#include <util/string_utils.h>
 #include <util/sysinfo.h>
 
 #include <QApplication>
@@ -148,6 +149,7 @@ AppsListContextMenu::AppPaths AppsListContextMenu::make_app_paths(const app::App
         .shader_log_alt = m_emuenv.log_path / "shaderlog" / title_id,
         .export_textures = m_emuenv.shared_path / "textures/export" / title_id,
         .import_textures = m_emuenv.shared_path / "textures/import" / title_id,
+        .screenshots = m_emuenv.shared_path / "screenshots" / string_utils::remove_special_chars(app.title),
     };
 }
 
@@ -474,6 +476,13 @@ void AppsListContextMenu::add_open_folder_actions(const app::AppEntry &app) {
             gui::utils::open_dir(m_paths.import_textures);
         });
     }
+
+    if (fs::exists(m_paths.screenshots)) {
+        auto *a = open_menu->addAction(tr("Screenshots"));
+        connect(a, &QAction::triggered, this, [this] {
+            gui::utils::open_dir(m_paths.screenshots);
+        });
+    }
 }
 
 void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
@@ -503,11 +512,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the save data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.save_data);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.save_data, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.save_data, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.save_data, error.message());
             }
         });
     }
@@ -520,11 +527,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the patch data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.patch);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.patch, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.patch, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.patch, error.message());
             }
         });
     }
@@ -537,11 +542,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the DLC data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.addcont);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.addcont, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.addcont, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.addcont, error.message());
             }
         });
     }
@@ -554,11 +557,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the license?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.license);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.license, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.license, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.license, error.message());
             }
         });
     }

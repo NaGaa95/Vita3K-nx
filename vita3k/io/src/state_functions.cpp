@@ -96,8 +96,8 @@ SceOff FileStats::write(const void *data, const SceSize size, const int count) c
     auto *file = get_file_pointer();
     shared_file->invalidate_read_cache();
     clearerr(file);
-    const bool append = get_open_mode() & SCE_O_APPEND;
-    if (fseeko(file, append ? 0 : file_offset, append ? SEEK_END : SEEK_SET) != 0)
+    // write_file takes an APPEND write to the end, and a pwrite writes at its offset
+    if (fseeko(file, file_offset, SEEK_SET) != 0)
         return -1;
     const auto result = fwrite(data, size, count, file);
     const auto position = ftello(file);
@@ -112,7 +112,7 @@ SceOff FileStats::write(const void *data, const SceSize size, const int count) c
 #endif
 }
 
-int FileStats::truncate(const SceSize size) const {
+int FileStats::truncate(const SceOff size) const {
 #ifdef __SWITCH__
     if (!(get_open_mode() & SCE_O_WRONLY) || !shared_file || !shared_file->writable) {
         errno = EBADF;
@@ -127,6 +127,24 @@ int FileStats::truncate(const SceSize size) const {
     return _chsize_s(_fileno(get_file_pointer()), size);
 #else
     return ftruncate(fileno(get_file_pointer()), size);
+#endif
+}
+
+int FileStats::sync() const {
+#ifdef __SWITCH__
+    if (!shared_file) {
+        errno = EBADF;
+        return -1;
+    }
+    // The stream is shared with the other descriptors of the path
+    const std::lock_guard<std::mutex> lock(shared_file->mutex);
+#endif
+    if (fflush(get_file_pointer()) != 0)
+        return -1;
+#ifdef _WIN32
+    return _commit(_fileno(get_file_pointer()));
+#else
+    return fsync(fileno(get_file_pointer()));
 #endif
 }
 

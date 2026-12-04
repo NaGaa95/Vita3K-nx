@@ -32,6 +32,8 @@ using AccessViolationHandler = std::function<bool(uint8_t *addr, bool write)>;
 constexpr Address cdram_memory_start = 0x60000000U;
 constexpr Address phycont_memory_start = 0x70000000U;
 constexpr Address user_main_memory_start = 0x80000000U;
+// The size of a guest page
+constexpr uint32_t STANDARD_PAGE_SIZE = KiB(4);
 
 // Permission when protecting a memory range
 // Note: WriteOnly is actually not supported (ReadWrite used instead)
@@ -91,6 +93,15 @@ bool is_valid_addr(const MemState &state, Address addr);
 bool is_valid_addr_range(const MemState &state, Address start, Address end);
 bool is_valid_addr_range_size(const MemState &state, Address start, uint64_t size);
 bool is_valid_addr_len(const MemState &state, Address addr, uint32_t len);
+// The bytes from addr, at most size, that are one run of host memory, so one host pointer covers them
+uint32_t host_run_len(const MemState &state, Address addr, uint32_t size);
+// Copies size guest bytes to dst, false and nothing copied when any of them isn't mapped
+bool copy_from_guest(const MemState &state, void *dst, Address src, uint32_t size);
+// Copies size bytes to the guest up to the first unmapped page, false when it stops there
+bool copy_to_guest(const MemState &state, Address dst, const void *src, uint32_t size);
+// Copies a guest string up to its terminator or max bytes like sceKernelStrncpyFromUser.
+// Gives the length of the copy, max when no terminator is in it, -1 at an unmapped page.
+int strncpy_from_guest(const MemState &state, char *dst, Address src, uint32_t max);
 bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept;
 Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
 Address alloc_at(MemState &state, Address address, uint32_t size, const char *name);

@@ -41,6 +41,7 @@ struct GLRenderTarget;
 enum SurfaceTextureRetrievePurpose {
     READING,
     WRITING,
+    SAMPLING,
 };
 
 struct GLSurfaceCacheInfo {
@@ -76,6 +77,8 @@ struct GLColorSurfaceCacheInfo : public GLSurfaceCacheInfo {
 
     Ptr<void> data;
     bool is_ping_pong_dirty;
+    bool is_ping_pong_mipmapped = false;
+    bool is_mipmap_dirty = true;
     GLObjectArray<1> gl_texture;
     GLObjectArray<1> raw_texture;
     bool raw_filled = false;
@@ -103,11 +106,19 @@ struct GLDepthStencilSurfaceCacheInfo : public GLSurfaceCacheInfo {
     std::int32_t height;
     std::int32_t read_width = 0;
     std::int32_t read_height = 0;
+    // multisample mode of the render target that last wrote it
+    SceGxmMultisampleMode multisample_mode = SCE_GXM_MULTISAMPLE_NONE;
+    // copy with one texel per sample, given to textures reading a multisampled depth
+    GLObjectArray<1> sample_texture;
+    std::int32_t sample_texture_width = 0;
+    std::int32_t sample_texture_height = 0;
 };
+
+void generate_surface_mipmaps(GLuint texture, float res_multiplier);
 
 class GLSurfaceCache {
 private:
-    static constexpr std::uint32_t MAX_CACHE_SIZE_PER_CONTAINER = 20;
+    static constexpr std::uint32_t MAX_CACHE_SIZE_PER_CONTAINER = 64;
 
     std::map<std::uint64_t, std::unique_ptr<GLColorSurfaceCacheInfo>, std::greater<std::uint64_t>> color_surface_textures;
     std::array<GLDepthStencilSurfaceCacheInfo, MAX_CACHE_SIZE_PER_CONTAINER> depth_stencil_textures;
@@ -119,8 +130,13 @@ private:
     GLObjectArray<1> typeless_copy_buffer;
     std::size_t typeless_copy_buffer_size = 0;
 
+    // read and draw framebuffers used to scale multisampled depth surfaces
+    GLObjectArray<2> depth_scale_framebuffers;
+
     const GLRenderTarget *target = nullptr;
     std::uint64_t scene_color_address = 0;
+    // the color surface being rendered to: its mips stay dirty while it is sampled during its scene
+    std::uint64_t written_color_address = 0;
 
 private:
     void attach_raw_texture(GLuint framebuffer, Address address);
@@ -131,6 +147,7 @@ private:
         const GLenum dest_upload_format, const GLenum dest_type, const int dest_bpp, const GLenum source_format, const GLenum source_type,
         const int source_bpp, const int dest_x, const int y, const int source_texture_width, const int dest_width, const int height);
     void save_scene_start(GLColorSurfaceCacheInfo &info);
+    GLuint retrieve_depth_samples(GLDepthStencilSurfaceCacheInfo &info, std::int32_t width, std::int32_t height);
 
 public:
     // GL_EXT_texture_sRGB_decode, only used by the screen renderer: an RGBA8 surface written with gamma
@@ -146,7 +163,7 @@ public:
     GLuint retrieve_color_surface_texture_handle(const State &state, std::uint16_t width, std::uint16_t height, const std::uint32_t pixel_stride,
         const SceGxmColorBaseFormat color_format, Ptr<void> address, SurfaceTextureRetrievePurpose purpose, std::uint32_t &swizzle,
         std::uint16_t *stored_height = nullptr, std::uint16_t *stored_width = nullptr, bool is_srgb = false);
-    GLuint retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address);
+    GLuint retrieve_ping_pong_color_surface_texture_handle(Ptr<void> address, float mipmap_res_multiplier);
 
     GLuint retrieve_depth_stencil_texture_handle(const State &state, const MemState &mem, const SceGxmDepthStencilSurface &surface, std::int32_t force_width = -1,
         std::int32_t force_height = -1, const bool is_reading = false);
@@ -162,7 +179,7 @@ public:
         scene_color_address = 0;
     }
 
-    GLuint sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size);
+    GLuint sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t width, uint32_t height, const std::uint32_t pitch, float *uvs, const float res_multiplier, SceFVector2 &texture_size, SceGxmColorFormat &color_format);
     std::vector<uint32_t> dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch, float res_multiplier, bool support_get_texture_sub_image);
 };
 } // namespace gl

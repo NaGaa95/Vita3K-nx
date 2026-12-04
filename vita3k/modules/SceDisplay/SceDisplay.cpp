@@ -32,11 +32,6 @@ TRACY_MODULE_NAME(SceDisplay);
 static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, int vcount, const bool is_since_setbuf, const bool is_cb) {
     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    if (emuenv.display.fps_hack)
-        // a game can use a vcount of 2 to render as 30fps
-        // thus doing this can allow some games to run at 60fps
-        vcount = 1;
-
     const SceInt32 result = is_since_setbuf
         ? wait_until_vblank(emuenv, *thread, emuenv.display.last_setframe_vblank_count + vcount, is_cb)
         : wait_vblank_start(emuenv, *thread, vcount, is_cb);
@@ -51,7 +46,9 @@ static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, int vcount, 
 
 EXPORT(SceInt32, _sceDisplayGetFrameBuf, SceDisplayFrameBuf *pFrameBuf, SceDisplaySetBufSync sync, uint32_t *pFrameBuf_size) {
     TRACY_FUNC(_sceDisplayGetFrameBuf, pFrameBuf, sync, pFrameBuf_size);
-    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBuf2))
+    if (!pFrameBuf)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
+    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBufExt))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
     else if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
@@ -59,7 +56,7 @@ EXPORT(SceInt32, _sceDisplayGetFrameBuf, SceDisplayFrameBuf *pFrameBuf, SceDispl
     const std::lock_guard<std::mutex> guard(emuenv.display.display_info_mutex);
 
     // ignore value of sync in GetFrameBuf
-    DisplayFrameInfo *info = &emuenv.display.sce_frame;
+    const DisplayFrameInfo *info = &emuenv.display.next_rendered_frame;
 
     pFrameBuf->base = info->base;
     pFrameBuf->pitch = info->pitch;
@@ -83,7 +80,7 @@ EXPORT(SceInt32, _sceDisplayGetMaximumFrameBufResolution, SceInt32 *width, SceIn
         *width = 1920;
         *height = 1088;
     } else {
-        // PSVita does this exact same check
+        // Only these high resolution titles get the 1280 by 725 framebuffer
         auto &title_id = emuenv.io.title_id;
         bool cond = (title_id == "PCSG80001")
             || (title_id == "PCSG80007")
@@ -93,12 +90,11 @@ EXPORT(SceInt32, _sceDisplayGetMaximumFrameBufResolution, SceInt32 *width, SceIn
             || (title_id == "PCSG00321")
             || (title_id == "PCSH00059");
         if (cond) {
-            *width = 960;
-            *height = 544;
-
-        } else {
             *width = 1280;
             *height = 725;
+        } else {
+            *width = 960;
+            *height = 544;
         }
     }
     return 0;
@@ -109,27 +105,42 @@ EXPORT(int, _sceDisplayGetResolutionInfoInternal) {
     return UNIMPLEMENTED();
 }
 
+// Tells if the main display shows framebuffers of this size. The 1280 wide sizes are the ones the
+// high resolution titles get, and the 1088 high ones need PS TV mode.
+static bool is_display_resolution(EmuEnvState &emuenv, SceUInt32 width, SceUInt32 height) {
+    if ((width == 480 && height == 272) || (width == 640 && height == 368) || (width == 720 && height == 408) || (width == 704 && height == 488) || (width == 960 && height == 544))
+        return true;
+    if (width == 1280 && (height == 725 || height == 736))
+        return true;
+    return emuenv.cfg.pstv_mode && height == 1088 && (width == 1440 || width == 1920);
+}
+
 EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, SceDisplaySetBufSync sync, uint32_t *pFrameBuf_size) {
     TRACY_FUNC(_sceDisplaySetFrameBuf, pFrameBuf, sync, pFrameBuf_size);
+    if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
     if (!pFrameBuf)
         return SCE_DISPLAY_ERROR_OK;
-    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBuf2)) {
+    if (pFrameBuf->size != sizeof(SceDisplayFrameBuf) && pFrameBuf->size != sizeof(SceDisplayFrameBufExt))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_VALUE);
-    }
-    if (!pFrameBuf->base) {
+    // The base must be set and 256 byte aligned
+    if (!pFrameBuf->base || pFrameBuf->base.address() % 0x100)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
-    }
-    if (pFrameBuf->pitch < pFrameBuf->width) {
+    if (pFrameBuf->pitch % 64)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PITCH);
-    }
-    if (pFrameBuf->pixelformat != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8) {
+    // A user caller sets the A8B8G8R8 or the A2B10G10R10 format, each with or without bit 0x8000
+    // TODO: the renderers upload a frame with no GXM surface as A8B8G8R8, so an A2B10G10R10 one shows wrong colors
+    if ((pFrameBuf->pixelformat & ~0x8000U) != SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 && (pFrameBuf->pixelformat & ~0x8000U) != SCE_DISPLAY_PIXELFORMAT_A2B10G10R10)
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PIXELFORMAT);
-    }
-    if (sync != SCE_DISPLAY_SETBUF_NEXTFRAME && sync != SCE_DISPLAY_SETBUF_IMMEDIATE) {
-        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_UPDATETIMING);
-    }
-    if ((pFrameBuf->width < 480) || (pFrameBuf->height < 272) || (pFrameBuf->pitch < 480))
+    if (!is_display_resolution(emuenv, pFrameBuf->width, pFrameBuf->height))
         return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_RESOLUTION);
+    // At most 511 pixels of row padding
+    if (pFrameBuf->width > pFrameBuf->pitch || pFrameBuf->pitch - pFrameBuf->width >= 512)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_PITCH);
+    // The display takes the physical address of the framebuffer after the other checks, which faults
+    // for memory that isn't mapped
+    if (!is_valid_addr_len(emuenv.mem, pFrameBuf->base.address(), pFrameBuf->pitch * pFrameBuf->height * 4))
+        return RET_ERROR(SCE_KERNEL_ERROR_VA2PA_FAULT);
 
     if (sync == SCE_DISPLAY_SETBUF_IMMEDIATE) {
         // we are supposed to swap the displayed buffer in the middle of the frame
@@ -137,14 +148,13 @@ EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, Sc
         STUBBED("SCE_DISPLAY_SETBUF_IMMEDIATE is not supported");
     }
 
-    DisplayFrameInfo &info = emuenv.display.sce_frame;
-
+    DisplayFrameInfo info;
     info.base = pFrameBuf->base;
     info.pitch = pFrameBuf->pitch;
     info.pixelformat = pFrameBuf->pixelformat;
     info.image_size.x = pFrameBuf->width;
     info.image_size.y = pFrameBuf->height;
-    update_prediction(emuenv, info);
+    set_next_rendered_frame(emuenv, info);
 
     emuenv.display.last_setframe_vblank_count = emuenv.display.vblank_count.load();
     emuenv.frame_count++;
@@ -181,13 +191,15 @@ EXPORT(int, sceDisplayGetPrimaryHead) {
 
 EXPORT(SceInt32, sceDisplayGetRefreshRate, float *pFps) {
     TRACY_FUNC(sceDisplayGetRefreshRate, pFps);
+    if (!pFps)
+        return RET_ERROR(SCE_DISPLAY_ERROR_INVALID_ADDR);
     *pFps = 59.94005f;
     return 0;
 }
 
 EXPORT(SceInt32, sceDisplayGetVcount) {
     TRACY_FUNC(sceDisplayGetVcount);
-    return static_cast<SceInt32>(emuenv.display.vblank_count.load()) & 0xFFFF;
+    return static_cast<SceInt32>(emuenv.display.vcount_60hz.load()) & 0xFFFF;
 }
 
 EXPORT(int, sceDisplayGetVcountInternal) {

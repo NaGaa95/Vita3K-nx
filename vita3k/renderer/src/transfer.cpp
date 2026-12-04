@@ -204,7 +204,7 @@ COMMAND(handle_transfer_copy) {
     const uint32_t colorKeyValue = helper.pop<uint32_t>();
     const uint32_t colorKeyMask = helper.pop<uint32_t>();
     SceGxmTransferColorKeyMode colorKeyMode = helper.pop<SceGxmTransferColorKeyMode>();
-    const SceGxmTransferImage *images = helper.pop<SceGxmTransferImage *>();
+    const std::shared_ptr<const SceGxmTransferImage[]> images(helper.pop<SceGxmTransferImage *>());
     const SceGxmTransferFormat src_fmt = images[0].format;
     const SceGxmTransferFormat dst_fmt = images[1].format;
     SceGxmTransferType src_type = helper.pop<SceGxmTransferType>();
@@ -214,14 +214,12 @@ COMMAND(handle_transfer_copy) {
         auto &vk_state = dynamic_cast<vulkan::VKState &>(renderer);
         if (vk_state.surface_cache.try_transfer_depth_gpu(images[0].address.address(), images[1].address.address(),
                 images[0].width, images[0].height)) {
-            delete[] images;
             return;
         }
     }
 
     if (src_fmt != dst_fmt) {
         LOG_ERROR_ONCE("Unhandled format conversion from 0x{:0X} to 0x{:0X}", fmt::underlying(src_fmt), fmt::underlying(dst_fmt));
-        delete[] images;
         return;
     }
 
@@ -239,7 +237,6 @@ COMMAND(handle_transfer_copy) {
             else
                 perform_transfer_copy_mode<uint32_t>(mem, images[0], images[1], src_type, dst_type,
                     colorKeyValue, colorKeyMask, colorKeyMode, reinterpret_cast<const uint32_t *>(source));
-            delete[] images;
             return;
         }
     }
@@ -272,8 +269,6 @@ COMMAND(handle_transfer_copy) {
             perform_transfer_copy_src_type<std::array<uint64_t, 2>, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
             break;
         }
-
-        delete[] images;
     };
 
     if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {
@@ -295,8 +290,8 @@ static uint64_t transfer_region_bytes(const SceGxmTransferImage &image, uint32_t
 
 COMMAND(handle_transfer_downscale) {
     TRACY_FUNC_COMMANDS(handle_transfer_downscale);
-    SceGxmTransferImage *src = helper.pop<SceGxmTransferImage *>();
-    SceGxmTransferImage *dst = helper.pop<SceGxmTransferImage *>();
+    const std::shared_ptr<SceGxmTransferImage> src(helper.pop<SceGxmTransferImage *>());
+    const std::shared_ptr<SceGxmTransferImage> dst(helper.pop<SceGxmTransferImage *>());
 
     if (src->format != dst->format) {
         LOG_ERROR_ONCE("Unhandled format conversion from 0x{:0X} to 0x{:0X}", fmt::underlying(src->format), fmt::underlying(dst->format));
@@ -371,9 +366,6 @@ COMMAND(handle_transfer_downscale) {
                 break;
             }
         }
-
-        delete src;
-        delete dst;
     };
 
     if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {

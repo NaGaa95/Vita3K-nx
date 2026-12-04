@@ -292,7 +292,11 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
 }
 
 // vertex count is only used with double buffer mapping
-static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index) {
+// base_index: smallest index of the draw when its indices were rebased on it (copy path only): per-vertex
+// streams then start at that vertex instead of vertex 0.
+// Returns false when a stream is too big for its ring: the draw must be skipped, as a cut stream
+// would make the vertex fetch read past the buffer.
+static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index, uint32_t base_index = 0) {
     GxmRecordState &state = context.record;
     const SceGxmVertexProgram &vertex_program = *state.vertex_program.get(mem);
     VertexProgram *vkvert = vertex_program.renderer_data.get();
@@ -327,8 +331,12 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
     }
 
     if (max_stream_idx == 0)
-        return;
+        return true;
 
+    // a ring replaced by a larger buffer (RingBuffer::grow) is destroyed once its work has completed,
+    // so no stream may stay bound to it, not even one this draw does not read
+    vk::Buffer ring_handle = context.vertex_stream_ring_buffer.handle();
+    bool fits = true;
     for (int i = 0; i < max_stream_idx; i++) {
         if ((layout.used_streams & (1u << i)) && state.vertex_streams[i].data) {
             const auto &stream_layout = layout.streams[i];
@@ -345,25 +353,42 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
                 const size_t records = source_layout.stride == 0 ? 1 : instanced ? instance_count : size_t(max_index) + 1;
                 if (stream_layout.repack || stream_layout.extended_source) {
                     source_size = std::max<uint64_t>(source_size, (records - 1) * uint64_t(source_layout.stride) + stream_layout.source_record_size);
-                    if (source_size > context.vertex_stream_ring_buffer.size()
+                    if (source_size > context.vertex_stream_ring_buffer.max_request()
                         || !is_valid_addr_range_size(mem, state.vertex_streams[i].data.address(), source_size))
                         throw std::runtime_error("Invalid Vulkan vertex stream span");
+                } else if (base_index != 0 && !instanced) {
+                    // the indices were rebased on base_index, the stream starts at that vertex
+                    const size_t skip = std::min<uint64_t>(uint64_t(base_index) * source_layout.stride, source_size);
+                    stream += skip;
+                    source_size -= skip;
                 }
                 if (!context.vertex_stream_ring_buffer.handle())
                     context.vertex_stream_ring_buffer.create();
                 if (stream_layout.repack) {
                     const uint64_t size = (records - 1) * uint64_t(stream_layout.stride) + stream_layout.record_size;
-                    if (size > context.vertex_stream_ring_buffer.size())
+                    if (size > context.vertex_stream_ring_buffer.max_request())
                         throw std::runtime_error("Repacked vertex stream exceeds buffer limits");
-                    context.vertex_stream_ring_buffer.allocate(uint32_t(size));
-                    repack_vertex_stream(stream_layout, source_layout.stride, stream, source_size,
-                        static_cast<uint8_t *>(context.vertex_stream_ring_buffer.mapped_data()), records);
-                    context.vertex_stream_ring_buffer.flush(uint32_t(size));
-                } else {
-                    context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, uint32_t(source_size), stream);
+                    if (context.vertex_stream_ring_buffer.allocate(uint32_t(size), false)) {
+                        repack_vertex_stream(stream_layout, source_layout.stride, stream, source_size,
+                            static_cast<uint8_t *>(context.vertex_stream_ring_buffer.mapped_data()), records);
+                        context.vertex_stream_ring_buffer.flush(uint32_t(size));
+                    } else {
+                        LOG_ERROR("The vertex ring is full of work not submitted yet, skipping the draw");
+                        fits = false;
+                    }
+                } else if (source_size > context.vertex_stream_ring_buffer.max_request()) {
+                    LOG_ERROR("Vertex stream {} of {} bytes does not fit in the vertex ring, skipping the draw", i, source_size);
+                    fits = false;
+                } else if (!context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, uint32_t(source_size), stream, false)) {
+                    LOG_ERROR("The vertex ring is full of work not submitted yet, skipping the draw");
+                    fits = false;
                 }
+                const vk::Buffer new_ring_handle = context.vertex_stream_ring_buffer.handle();
+                if (ring_handle && new_ring_handle != ring_handle)
+                    std::replace(std::begin(context.vertex_stream_buffers), std::end(context.vertex_stream_buffers), ring_handle, new_ring_handle);
+                ring_handle = new_ring_handle;
                 context.vertex_stream_offsets[i] = context.vertex_stream_ring_buffer.data_offset;
-                context.vertex_stream_buffers[i] = context.vertex_stream_ring_buffer.handle();
+                context.vertex_stream_buffers[i] = new_ring_handle;
             }
 
             state.vertex_streams[i].data = nullptr;
@@ -371,9 +396,12 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         }
     }
 
+    if (!fits)
+        return false;
+
     if (!layout.attribute_bindings) {
         context.render_cmd.bindVertexBuffers(0, max_stream_idx, context.vertex_stream_buffers, context.vertex_stream_offsets);
-        return;
+        return true;
     }
 
     static thread_local std::vector<vk::Buffer> buffers;
@@ -388,6 +416,7 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         offsets.push_back(context.vertex_stream_offsets[attribute.streamIndex] + layout.attribute_offsets[i]);
     }
     context.render_cmd.bindVertexBuffers(0, buffers, offsets);
+    return true;
 }
 
 struct OrderedMaskIndices {
@@ -470,7 +499,7 @@ static void framebuffer_fetch_barrier(VKContext &context) {
 }
 
 void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
-    Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config) {
+    Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config, int32_t base_vertex) {
     // Without a mask attachment, mask updates would overwrite the color surface.
     if (!context.state.features.use_mask_bit && context.record.fragment_program.get(mem)->is_maskupdate)
         return;
@@ -644,7 +673,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
     vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
 
-    if (context.curr_vert_ublock.changed || memcmp(&context.prev_vert_ublock, &vert_ublock, sizeof(vert_ublock)) != 0) {
+    if (context.info_blocks_stale || context.curr_vert_ublock.changed || memcmp(&context.prev_vert_ublock, &vert_ublock, sizeof(vert_ublock)) != 0) {
         // TODO: this intermediate step can be avoided
         context.curr_vert_ublock.copy_to(context.shader_info_temp);
         context.vertex_info_uniform_buffer.allocate(context.prerender_cmd, context.curr_vert_ublock.get_size(), context.shader_info_temp);
@@ -660,6 +689,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         ? 1.0f
         : 0.0f;
     frag_ublock.res_multiplier = context.state.res_multiplier;
+    frag_ublock.surface_lod = std::log2(context.state.res_multiplier);
     const bool has_msaa = context.render_target->multisample_mode;
     const bool has_downscale = context.record.color_surface.downscale;
     if (has_msaa && !has_downscale)
@@ -675,12 +705,14 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     // Cast dimensions exclude the render target MSAA and downscale factors.
     frag_ublock.surface_res_multiplier = context.state.res_multiplier;
 
-    if (context.curr_frag_ublock.changed || memcmp(&context.prev_frag_ublock, &frag_ublock, sizeof(frag_ublock)) != 0) {
+    if (context.info_blocks_stale || context.curr_frag_ublock.changed || memcmp(&context.prev_frag_ublock, &frag_ublock, sizeof(frag_ublock)) != 0) {
         // TODO: this intermediate step can be avoided
         context.curr_frag_ublock.copy_to(context.shader_info_temp);
         context.fragment_info_uniform_buffer.allocate(context.prerender_cmd, context.curr_frag_ublock.get_size(), context.shader_info_temp);
         memcpy(&context.prev_frag_ublock, &frag_ublock, sizeof(frag_ublock));
     }
+
+    context.info_blocks_stale = false;
 
     // create, update and bind descriptors (uniforms and textures)
     draw_bind_descriptors(context, mem);
@@ -690,6 +722,11 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     const size_t index_size = (format == SCE_GXM_INDEX_FORMAT_U16) ? 2 : 4;
 
     uint32_t max_index = 0;
+    // first vertex copied by the copy path, the indices are rebased on it
+    uint32_t min_index = 0;
+    // false when the indices or a vertex stream are too big for their ring, the draw is then skipped
+    bool draw_fits = true;
+    const auto &input_layout = context.state.pipeline_cache.vertex_input_layout(*context.record.vertex_program.get(mem));
     if (use_memory_mapping) {
 #ifdef __APPLE__
         // macOS does not yet have memory mapping but it will soon
@@ -710,7 +747,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
                     trapped_buffer->extra = *std::max_element(&data[0], &data[count]);
                 }
             }
-            max_index = trapped_buffer->extra;
+            // the vertices are fetched at index + base_vertex
+            max_index = trapped_buffer->extra + static_cast<uint32_t>(std::max(base_vertex, 0));
         }
         context.render_cmd.bindIndexBuffer(buffer, offset, index_type);
     } else if (!ordered_indices) {
@@ -730,14 +768,57 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             }
         }
 #endif
-        if (count) {
+        if (count && index_size * count > context.index_stream_ring_buffer.max_request()) {
+            LOG_ERROR("{} indices do not fit in the index ring, skipping the draw", count);
+            draw_fits = false;
+        }
+        if (count && draw_fits) {
             const size_t index_buffer_size = index_size * count;
-            context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, indices_ptr);
-            context.render_cmd.bindIndexBuffer(context.index_stream_ring_buffer.handle(), context.index_stream_ring_buffer.data_offset, index_type);
+            // Copy only the vertex range the draw uses: rebase the indices on the smallest one, so the vertex
+            // streams are copied from that vertex instead of vertex 0. A draw using a few vertices at the end of a
+            // large buffer otherwise copies the whole buffer, and the ring wraps over data not yet consumed.
+            // The shader reads the original index when it uses the INDEX semantic, so the indices are left as they are then.
+            // Repacked and extended streams are always read from vertex 0.
+            const bool index_used = context.record.vertex_program.get(mem)->program.get(mem)->program_flags & SCE_GXM_PROGRAM_FLAG_INDEX_USED;
+            if (instance_count == 1 && !index_used && !input_layout.repack_vertices && !input_layout.extended_vertex_source) {
+                min_index = UINT32_MAX;
+                if (format == SCE_GXM_INDEX_FORMAT_U16) {
+                    const uint16_t *data = static_cast<const uint16_t *>(indices_ptr);
+                    for (size_t i = 0; i < count; i++)
+                        min_index = std::min<uint32_t>(min_index, data[i]);
+                } else {
+                    const uint32_t *data = static_cast<const uint32_t *>(indices_ptr);
+                    for (size_t i = 0; i < count; i++)
+                        min_index = std::min<uint32_t>(min_index, data[i]);
+                }
+            }
+            bool index_allocated;
+            if (min_index == 0) {
+                index_allocated = context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, indices_ptr, false);
+            } else {
+                context.rebased_indices.resize(index_buffer_size);
+                if (format == SCE_GXM_INDEX_FORMAT_U16) {
+                    const uint16_t *data = static_cast<const uint16_t *>(indices_ptr);
+                    uint16_t *out = reinterpret_cast<uint16_t *>(context.rebased_indices.data());
+                    for (size_t i = 0; i < count; i++)
+                        out[i] = static_cast<uint16_t>(data[i] - min_index);
+                } else {
+                    const uint32_t *data = static_cast<const uint32_t *>(indices_ptr);
+                    uint32_t *out = reinterpret_cast<uint32_t *>(context.rebased_indices.data());
+                    for (size_t i = 0; i < count; i++)
+                        out[i] = data[i] - min_index;
+                }
+                index_allocated = context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, context.rebased_indices.data(), false);
+            }
+            if (index_allocated) {
+                context.render_cmd.bindIndexBuffer(context.index_stream_ring_buffer.handle(), context.index_stream_ring_buffer.data_offset, index_type);
+            } else {
+                LOG_ERROR("The index ring is full of work not submitted yet, skipping the draw");
+                draw_fits = false;
+            }
         }
     }
 
-    const auto &input_layout = context.state.pipeline_cache.vertex_input_layout(*context.record.vertex_program.get(mem));
     if ((input_layout.repack_vertices || (!use_memory_mapping && input_layout.extended_vertex_source)) && !max_index && count) {
         if (format == SCE_GXM_INDEX_FORMAT_U16) {
             const auto *data = static_cast<const uint16_t *>(indices_ptr);
@@ -746,9 +827,15 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             const auto *data = static_cast<const uint32_t *>(indices_ptr);
             max_index = *std::max_element(data, data + count);
         }
+        // the vertices are fetched at index + base_vertex
+        max_index += static_cast<uint32_t>(std::max(base_vertex, 0));
     }
     // bind the vertex streams
-    bind_vertex_streams(context, mem, instance_count, max_index);
+    if (!draw_fits || !bind_vertex_streams(context, mem, instance_count, max_index, min_index)) {
+        context.vertex_uniform_storage_allocated = false;
+        context.fragment_uniform_storage_allocated = false;
+        return;
+    }
 
     if (ordered_fetch) {
         if (ordered_indices) {
@@ -761,11 +848,11 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         for (uint32_t instance = 0; instance < instance_count; ++instance) {
             for (size_t first = 0; first + vertices_per_primitive <= count; first += vertices_per_primitive) {
                 framebuffer_fetch_barrier(context);
-                context.render_cmd.drawIndexed(vertices_per_primitive, 1, static_cast<uint32_t>(first), 0, instance);
+                context.render_cmd.drawIndexed(vertices_per_primitive, 1, static_cast<uint32_t>(first), base_vertex, instance);
             }
         }
     } else {
-        context.render_cmd.drawIndexed(count, instance_count, 0, 0, 0);
+        context.render_cmd.drawIndexed(count, instance_count, 0, base_vertex, 0);
     }
     if (maskupdate && count && instance_count && context.record.writing_mask < 0.5f)
         context.render_target->mask_may_reject = true;

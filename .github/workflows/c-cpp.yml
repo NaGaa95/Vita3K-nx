@@ -13,7 +13,7 @@ env:
   QT_VERSION: '6.11.0'
   SCCACHE_GHA_ENABLED: "true"
   # The VitaAutotests commit to test with. Bump it to pick up new tests.
-  AUTOTESTS_REF: 3d028bdad917d95776028e4c5792f16b6285f916
+  AUTOTESTS_REF: deba53aa3abdcc4df5dbf21a3f62708316f94680
 
 jobs:
   desktop-build:
@@ -28,11 +28,12 @@ jobs:
             runs_on: ubuntu-26.04-arm
             arch: aarch64
             cmake_preset: ci-linux-clang-appimage
-            cache_path: ''
+            cache_path: ~/.cache/ccache
             qt_install_deps: 'true'
 
           - platform: windows-x64
-            runs_on: windows-latest
+            # MSVC 14.52 (VS 2026 image) emits AVX in generic code and breaks CPUs without AVX (#4502); stay on VS 2022
+            runs_on: windows-2022
             arch: x86_64
             cmake_preset: ci-windows-msvc
             vcpkg_root: C:\vcpkg
@@ -63,14 +64,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      # Not by checkout, which would fetch the whole history of every submodule too
+      - name: Check out submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
 
       - name: Restore cache
         uses: actions/cache@v6
         if: ${{ matrix.cache_path != '' }}
         with:
           path: ${{ matrix.cache_path }}
-          key: cache-${{ matrix.platform }}-${{ env.BUILD_CONFIG }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', '.ci/**', '.github/workflows/c-cpp.yml', 'vcpkg.json') }}
+          # A key of its own every run, since a cache is never saved again under a key it was restored from
+          key: cache-${{ matrix.platform }}-${{ env.BUILD_CONFIG }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', '.ci/**', '.github/workflows/c-cpp.yml', 'vcpkg.json') }}-${{ github.run_id }}
           restore-keys: |
             cache-${{ matrix.platform }}-${{ env.BUILD_CONFIG }}-
 
@@ -98,7 +103,7 @@ jobs:
         if: matrix.platform == 'windows-x64'
 
       - uses: mozilla-actions/sccache-action@v0.0.11
-        if: startsWith(matrix.platform, 'linux-') || matrix.platform == 'windows-x64'
+        if: matrix.platform == 'windows-x64'
         with:
           disable_annotations: true
 
@@ -128,7 +133,7 @@ jobs:
 
       - name: Reset ccache statistics
         run: ccache -z
-        if: startsWith(matrix.platform, 'macos-')
+        if: startsWith(matrix.platform, 'linux-') || startsWith(matrix.platform, 'macos-')
 
       - name: Install Qt 6.11.0 (Windows MSVC)
         uses: jurplel/install-qt-action@v4
@@ -196,11 +201,11 @@ jobs:
 
       - name: Print ccache statistics
         run: ccache -s
-        if: startsWith(matrix.platform, 'macos-')
+        if: startsWith(matrix.platform, 'linux-') || startsWith(matrix.platform, 'macos-')
 
       - name: Print sccache statistics
         run: sccache --show-stats
-        if: startsWith(matrix.platform, 'linux-') || matrix.platform == 'windows-x64'
+        if: matrix.platform == 'windows-x64'
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v7
@@ -220,17 +225,22 @@ jobs:
             runs_on: ubuntu-26.04
             arch: x86_64
             cmake_preset: ci-linux-clang-appimage
-            cache_path: ''
+            cache_path: ~/.cache/ccache
             qt_install_deps: 'true'
 
     steps: *desktop-build-steps
 
   autotests:
-    name: VitaAutotests (linux-x64)
+    name: VitaAutotests (linux-x64, ${{ matrix.shard }})
     # Its own job, so a runner lost during the tests doesn't fail the build, and a rerun of the tests
-    # doesn't build again
+    # doesn't build again. Two jobs, each with half of the tests, since the tests are the longest part.
     needs: linux-x64-build
     runs-on: ubuntu-26.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/2', '2/2']
 
     steps:
       - uses: actions/checkout@v7
@@ -270,6 +280,8 @@ jobs:
 
       # An artifact doesn't keep the executable bit
       - name: Run the autotests
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           chmod +x vita3k/bin/Vita3K
           bash ./.ci/run-autotests.sh vita3k/bin/Vita3K autotests
@@ -279,12 +291,17 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-binary-cache
+      # By the version of the compiler, not by its modification time, which differs between the runner VMs
+      # of one image, and a cache made on one then never hits on another
+      CCACHE_COMPILERCHECK: '%compiler% --version'
 
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          submodules: recursive
+
+      - name: Check out submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
 
       - name: Restore vcpkg binary cache
         uses: actions/cache@v6
@@ -312,14 +329,16 @@ jobs:
         with:
           packages: ''
 
+      # vcpkg installs the packages when Gradle configures CMake
       - name: Set up Android build environment
-        env:
-          VCPKG_ROOT: /usr/local/share/vcpkg
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
           bash ./.ci/setup-android.sh
 
-      - uses: hendrikmuhs/ccache-action@v1.2.24
+      # The default 500M holds a fraction of the two ABIs' objects, so the cache barely hits
+      - uses: hendrikmuhs/ccache-action@v1.2.26
+        with:
+          max-size: 5G
 
       - name: Decode Android keystore
         env:

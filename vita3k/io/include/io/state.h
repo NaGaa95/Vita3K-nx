@@ -21,6 +21,7 @@
 #include <io/types.h>
 #include <io/util.h>
 
+#include <array>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -39,6 +40,8 @@ class FileStats : public VitaStats {
 public:
     std::mutex mutex;
     bool closed = false;
+    // Set while the entry is read only, guarded by IOState::write_mutex once the file is listed
+    bool read_only = false;
 
     // Constructor used for files
     // Based on https://codereview.stackexchange.com/questions/4679/
@@ -98,7 +101,9 @@ public:
     // File functions
     SceOff read(void *input_data, int element_size, SceSize element_count) const;
     SceOff write(const void *data, SceSize size, int count) const;
-    int truncate(const SceSize size) const;
+    int truncate(SceOff size) const;
+    // Writes the buffered data out to the host disk
+    int sync() const;
     bool seek(SceOff offset, SceIoSeekMode seek_mode) const;
     SceOff tell() const;
 };
@@ -155,11 +160,17 @@ struct IOState {
     std::string user_name;
 
     bool redirect_stdio;
+    // Homebrew retains its existing device-root exception independently of the SELF access level.
+    bool game_level = true;
+    bool system_io = false;
 
     mutable std::mutex fd_mutex;
-    SceUID next_fd = 0;
+    // A descriptor is a UID, so 0 is never one
+    SceUID next_fd = 1;
     TtyFiles tty_files;
     StdFiles std_files;
+    // The stdin, stdout and stderr the process opens at its start
+    std::array<SceUID, 3> stdio_fds{};
     DirEntries dir_entries;
 
     std::unordered_map<std::string, std::string> cachemap;
@@ -168,6 +179,8 @@ struct IOState {
     fs::path memory_path;
 
     std::mutex overlay_mutex;
+    // Taken by every write and truncate, so an APPEND write goes to the end the other descriptors left
+    mutable std::mutex write_mutex;
     SceUID next_overlay_id = 1;
     // overlay in the order they should be applied
     std::vector<FiosOverlay> overlays;
