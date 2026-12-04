@@ -31,17 +31,22 @@ static float point_amplitude(const SceNgsEnvelopeParams *params, const int32_t i
     return std::isfinite(amp) ? std::clamp(amp, 0.0f, 16.0f) : 1.0f;
 }
 
-void EnvelopeModule::on_param_change(const MemState &mem, ModuleData &data) {
-    EnvelopeLogicalState *logical = data.get_logical_state<EnvelopeLogicalState>();
+static void restart_envelope(EnvelopeLogicalState *logical) {
     logical->position_in_segment_ms = 0.0;
     logical->total_position_ms = 0.0;
     logical->current_point = 0;
     logical->releasing = false;
 }
 
+// A rewritten point set reshapes the envelope at the voice's current time; only
+// starting the voice rewinds it. Restarting on every write kept Gundam Breaker 3's
+// music from ever fading out.
+void EnvelopeModule::on_param_change(const MemState &mem, ModuleData &data) {
+}
+
 void EnvelopeModule::on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) {
     if (data.parent->state == VOICE_STATE_ACTIVE && previous == VOICE_STATE_AVAILABLE)
-        on_param_change(mem, data);
+        restart_envelope(data.get_logical_state<EnvelopeLogicalState>());
 }
 
 bool EnvelopeModule::can_release(const MemState &mem, ModuleData &data) {
