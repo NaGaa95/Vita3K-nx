@@ -624,8 +624,10 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
             auto features = state.features;
             if (masked_fetch)
                 features.direct_fragcolor = true;
+            // Only listed shaders are read from disk, but every new translation is written at once, so
+            // the next run reads it instead of translating it again.
             source = load_spirv_shader(*program, hash, features, true, *hints, maskupdate, state.shaders_path, state.shaders_log_path,
-                masked_fetch ? shader_version + "-masked-fetch1" : shader_version, !masked_fetch && listed, state.shader_debug_dump, false);
+                masked_fetch ? shader_version + "-masked-fetch1" : shader_version, !masked_fetch, state.shader_debug_dump, false);
         }
 
         if (!source.empty()) {
