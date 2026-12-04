@@ -52,6 +52,16 @@ struct Ime {
     uint32_t caretIndex = 0;
     uint32_t event_id = SCE_IME_EVENT_OPEN;
     uint32_t queued_event_id = SCE_IME_EVENT_OPEN;
+    SceImeRect preedit_rect{}; // from sceImeSetPreeditGeometry, for its CHANGE_SIZE event
+
+    // An event for the next sceImeUpdate to deliver (OPEN means none): the second
+    // waits behind the first, a third replaces the second. Hold the mutex.
+    void queue_event(uint32_t id) {
+        if (event_id == SCE_IME_EVENT_OPEN)
+            event_id = id;
+        else
+            queued_event_id = id;
+    }
 
     void deinit() {
         state = false;
@@ -63,5 +73,6 @@ struct Ime {
         caretIndex = 0;
         event_id = SCE_IME_EVENT_OPEN;
         queued_event_id = SCE_IME_EVENT_OPEN;
+        preedit_rect = {};
     }
 };
