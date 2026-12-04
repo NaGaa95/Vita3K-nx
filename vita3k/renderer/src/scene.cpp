@@ -317,6 +317,13 @@ COMMAND(handle_draw) {
     GxmRecordState &record = render_context->record;
     RenderTarget *target = render_context->current_render_target;
     const bool has_color_surface = static_cast<bool>(record.color_surface.data);
+
+    // A mask update writes 0 under the NEVER stencil function and 1 under ALWAYS. Stencil state is
+    // only sent when it changes, and at a scene start it can come before the fragment program, so
+    // the value is taken from the function in force at the draw.
+    if (const SceGxmFragmentProgram *fragment = record.fragment_program.get(mem); fragment && fragment->is_maskupdate)
+        record.writing_mask = record.front_stencil_state_op.func == SCE_GXM_STENCIL_FUNC_NEVER ? 0.0f : 1.0f;
+
     if (!has_color_surface && target && !target->color_observed_without_surface) {
         const SceGxmProgram &fragment_program = *record.fragment_program.get(mem)->program.get(mem);
         const bool stores_to_memory = (fragment_program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
