@@ -424,9 +424,17 @@ EXPORT(int, sceAppUtilSaveDataDataRemove, SceAppUtilSaveDataFileSlot *slot, SceA
 
     if (slot && (slot->id >= SCE_APPUTIL_SAVEDATA_SLOT_MAX))
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
+    // No list, or an entry without a path, must not be read.
+    if (!files && fileNum)
+        return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
 
     for (unsigned int i = 0; i < fileNum; i++) {
-        const auto file = fs::path(construct_savedata0_path(files[i].dataPath.get(emuenv.mem)));
+        const char *const data_path = files[i].dataPath.get(emuenv.mem);
+        if (!data_path) {
+            LOG_WARN("{}: file entry {} of {} has no path, skipping it", export_name, i, fileNum);
+            continue;
+        }
+        const auto file = fs::path(construct_savedata0_path(data_path));
         // This is a guest path ("savedata0:/..."), which the host cannot stat. On
         // Horizon the leading device name resolves to a real fsdev device lookup
         // and the throwing overload aborts the emulator; everywhere else it just
