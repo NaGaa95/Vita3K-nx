@@ -132,6 +132,9 @@ EXPORT(int, _sceIoOpenAsync) {
 
 EXPORT(SceSSize, _sceIoPread, SceUID fd, void *buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(_sceIoPread, fd, buf, nbyte, offset);
+    // A negative offset is the caller's error, as on the Vita.
+    if (offset < 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     return read_file_at(buf, emuenv.io, fd, nbyte, offset, export_name);
 }
 
