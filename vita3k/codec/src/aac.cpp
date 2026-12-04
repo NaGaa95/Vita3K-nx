@@ -174,3 +174,12 @@ bool AacDecoderState::receive(uint8_t *data, DecoderSize *size) {
 uint32_t AacDecoderState::get_es_size() {
     return es_size_used;
 }
+
+void AacDecoderState::flush() {
+    DecoderState::flush();
+
+    // The converter still holds samples of the previous stream.
+    const std::lock_guard<std::mutex> lock(codec_mutex);
+    swr_free(&swr);
+    av_frame_unref(frame);
+}

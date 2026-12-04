@@ -248,6 +248,7 @@ struct AacDecoderState : public DecoderState {
     bool send(const uint8_t *data, uint32_t size) override;
     bool receive(uint8_t *data, DecoderSize *size) override;
     uint32_t get_es_size() override;
+    void flush() override;
 
     explicit AacDecoderState(uint32_t sample_rate, uint32_t channels, bool is_sbr = false);
     ~AacDecoderState() override;
