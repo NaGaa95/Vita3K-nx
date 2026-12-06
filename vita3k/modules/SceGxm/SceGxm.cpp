@@ -3020,6 +3020,11 @@ EXPORT(int, sceGxmGetContextType, const SceGxmContext *context, SceGxmContextTyp
     return 0;
 }
 
+// Games put the next buffer of a deferred context where the last one stopped being used
+static Ptr<void> first_unused(const Ptr<void> buffer, const size_t used) {
+    return buffer ? Ptr<void>(buffer.address() + static_cast<Address>(used)) : Ptr<void>();
+}
+
 EXPORT(int, sceGxmGetDeferredContextFragmentBuffer, const SceGxmContext *deferredContext, Ptr<void> *mem) {
     TRACY_FUNC(sceGxmGetDeferredContextFragmentBuffer, deferredContext, mem);
     if (!deferredContext || !mem) {
@@ -3034,7 +3039,7 @@ EXPORT(int, sceGxmGetDeferredContextFragmentBuffer, const SceGxmContext *deferre
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_COMMAND_LIST);
     }
 
-    *mem = deferredContext->state.fragment_ring_buffer;
+    *mem = first_unused(deferredContext->state.fragment_ring_buffer, deferredContext->state.fragment_ring_buffer_used);
     return 0;
 }
 
@@ -3052,7 +3057,11 @@ EXPORT(int, sceGxmGetDeferredContextVdmBuffer, const SceGxmContext *deferredCont
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_COMMAND_LIST);
     }
 
-    *mem = deferredContext->state.vdm_buffer;
+    // a size of 0 means the buffer is the one in use
+    if (deferredContext->state.vdm_buffer && deferredContext->state.vdm_buffer_size > 0)
+        *mem = deferredContext->state.vdm_buffer;
+    else
+        *mem = deferredContext->alloc_space.cast<void>();
     return 0;
 }
 
@@ -3070,7 +3079,7 @@ EXPORT(int, sceGxmGetDeferredContextVertexBuffer, const SceGxmContext *deferredC
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_COMMAND_LIST);
     }
 
-    *mem = deferredContext->state.vertex_ring_buffer;
+    *mem = first_unused(deferredContext->state.vertex_ring_buffer, deferredContext->state.vertex_ring_buffer_used);
     return 0;
 }
 
@@ -4273,6 +4282,8 @@ EXPORT(int, sceGxmSetDeferredContextVdmBuffer, SceGxmContext *deferredContext, P
     deferredContext->state.vdm_buffer_size = size;
 
     // make sure the next call will use the new vdm buffer
+    if (!mem)
+        deferredContext->alloc_space_end = Ptr<uint8_t>();
     deferredContext->alloc_space = deferredContext->alloc_space_end;
 
     return 0;
