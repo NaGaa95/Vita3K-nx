@@ -128,6 +128,9 @@ struct FrameObject {
 
     // destroy gpu objects MAX_FRAMES_RENDERING frames later to make sure they are no longer being used
     vkutil::DestroyQueue destroy_queue;
+
+    // used by this frame, can be used again once it is done
+    std::vector<vk::QueryPool> visibility_query_pools;
 };
 
 struct MappedMemoryBuffer {
@@ -204,15 +207,18 @@ struct VisibilityBuffer {
     vk::Buffer gpu_buffer;
     uint64_t buffer_offset;
     uint32_t size;
-    std::map<uint32_t, uint64_t> result_scenes;
+    // the last scene that wrote each entry
+    std::vector<uint64_t> result_scenes;
 };
+
+constexpr uint32_t VISIBILITY_POOL_SIZE = 256;
+// most memory the queries of one scene can take to be resolved
+constexpr uint32_t VISIBILITY_MAX_RANGE = KiB(500);
 
 struct VisibilityQuery {
     VisibilityBuffer *buffer;
     uint32_t index;
     bool increment;
-    vk::QueryPool pool;
-    uint32_t slot;
 };
 
 struct FenceWaitRequest {
@@ -295,6 +301,8 @@ struct VKContext : public renderer::Context {
     vkutil::HostRingBuffer fragment_uniform_stream_ring_buffer;
     vkutil::HostRingBuffer vertex_info_uniform_buffer;
     vkutil::HostRingBuffer fragment_info_uniform_buffer;
+    vkutil::HostRingBuffer visibility_ring_buffer;
+    static constexpr size_t RING_COUNT = 7;
 
     vk::DescriptorImageInfo vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     vk::DescriptorImageInfo fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
@@ -319,7 +327,7 @@ struct VKContext : public renderer::Context {
     // its fence has signaled so that the rings never overwrite data the GPU has not read yet
     struct PendingSubmission {
         vk::Fence fence;
-        std::array<uint64_t, 6> heads;
+        std::array<uint64_t, RING_COUNT> heads;
     };
     std::deque<PendingSubmission> pending_submissions;
     // the info uniform blocks are reused while they do not change, but a block a submission uses must be
@@ -327,18 +335,18 @@ struct VKContext : public renderer::Context {
     bool info_blocks_stale = true;
     // releases the pending submissions whose fences are about to be reset
     void release_completed_submissions(const std::vector<vk::Fence> &fences);
-    std::array<vkutil::RingBuffer *, 6> rings() {
+    std::array<vkutil::RingBuffer *, RING_COUNT> rings() {
         return { &vertex_stream_ring_buffer, &index_stream_ring_buffer, &vertex_uniform_stream_ring_buffer,
-            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer };
+            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer, &visibility_ring_buffer };
     }
-    std::array<uint64_t, 6> ring_heads() {
-        std::array<uint64_t, 6> heads;
+    std::array<uint64_t, RING_COUNT> ring_heads() {
+        std::array<uint64_t, RING_COUNT> heads;
         const auto all = rings();
         for (size_t i = 0; i < all.size(); i++)
             heads[i] = all[i]->get_head();
         return heads;
     }
-    void release_rings(const std::array<uint64_t, 6> &heads) {
+    void release_rings(const std::array<uint64_t, RING_COUNT> &heads) {
         const auto all = rings();
         for (size_t i = 0; i < all.size(); i++)
             all[i]->release_until(heads[i]);
@@ -353,8 +361,13 @@ struct VKContext : public renderer::Context {
     std::vector<VisibilityQuery> visibility_queries;
     std::vector<vk::QueryPool> visibility_query_pools;
     std::vector<BufferSyncRequest> visibility_sync_ranges;
+    // scratch memory of resolve_visibility_queries
+    std::vector<uint32_t> visibility_order;
+    std::vector<vk::BufferCopy> visibility_copies;
     vk::ShaderModule visibility_shader;
     vk::DescriptorSetLayout visibility_descriptor_layout;
+    vk::DescriptorPool visibility_descriptor_pool;
+    vk::DescriptorSet visibility_descriptor;
     vk::PipelineLayout visibility_pipeline_layout;
     vk::Pipeline visibility_pipeline;
     bool is_in_query = false;
@@ -441,6 +454,7 @@ struct VKContext : public renderer::Context {
     void stop_render_pass();
     void begin_visibility_query();
     void end_visibility_query();
+    void create_visibility_pipeline();
     void resolve_visibility_queries();
     void stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit = true);
 

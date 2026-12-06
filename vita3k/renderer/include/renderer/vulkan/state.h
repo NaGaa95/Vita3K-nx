@@ -77,6 +77,7 @@ struct VKState : public renderer::State {
 
     // every live context, they all use the fences of the frames
     std::vector<VKContext *> contexts;
+    std::vector<vk::QueryPool> free_visibility_pools;
 
     // 0 = automatic, > 0 = order in instance.enumeratePhysicalDevices
     int gpu_idx;

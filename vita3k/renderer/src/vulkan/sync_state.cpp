@@ -244,6 +244,7 @@ void sync_visibility_buffer(VKContext &context, Ptr<uint32_t> buffer, uint32_t s
         ite = context.visibility_buffers.find(buffer.address());
 
         std::tie(ite->second.gpu_buffer, ite->second.buffer_offset) = context.state.get_matching_mapping(buffer.cast<void>());
+        ite->second.result_scenes.resize(std::max(ite->second.size, 1U));
     }
 
     context.current_visibility_buffer = &ite->second;

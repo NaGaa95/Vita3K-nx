@@ -37,7 +37,8 @@ VKContext::VKContext(VKState &state, MemState &mem)
     , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
     , fragment_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
     , vertex_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(16))
-    , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(32)) {
+    , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(32))
+    , visibility_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst, MiB(2)) {
     memset(&prev_vert_ublock, 0, sizeof(shader::RenderVertUniformBlock));
     memset(&prev_frag_ublock, 0, sizeof(shader::RenderFragUniformBlock));
 
@@ -60,6 +61,7 @@ VKContext::VKContext(VKState &state, MemState &mem)
     fragment_uniform_stream_ring_buffer.name = "fragment uniforms";
     vertex_info_uniform_buffer.name = "vertex info";
     fragment_info_uniform_buffer.name = "fragment info";
+    visibility_ring_buffer.name = "visibility queries";
     for (vkutil::RingBuffer *ring : rings())
         ring->make_room = [this]() { return wait_oldest_submission(); };
     // bound per draw, so they can grow when a single scene does not fit
@@ -170,6 +172,7 @@ VKContext::~VKContext() {
     visibility_buffers.clear();
     state.device.destroy(visibility_pipeline);
     state.device.destroy(visibility_pipeline_layout);
+    state.device.destroy(visibility_descriptor_pool);
     state.device.destroy(visibility_descriptor_layout);
     state.device.destroy(visibility_shader);
 

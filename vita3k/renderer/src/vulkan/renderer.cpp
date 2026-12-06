@@ -1419,8 +1419,15 @@ void VKState::cleanup() {
 
     pipeline_cache.cleanup();
 
-    for (int i = 0; i < MAX_FRAMES_RENDERING; i++)
+    for (int i = 0; i < MAX_FRAMES_RENDERING; i++) {
         frames[i].destroy_queue.destroy_objects();
+        for (const vk::QueryPool pool : frames[i].visibility_query_pools)
+            device.destroy(pool);
+        frames[i].visibility_query_pools.clear();
+    }
+    for (const vk::QueryPool pool : free_visibility_pools)
+        device.destroy(pool);
+    free_visibility_pools.clear();
 
     screen_renderer.cleanup();
 

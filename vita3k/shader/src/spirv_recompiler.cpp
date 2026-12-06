@@ -1769,10 +1769,12 @@ usse::SpirvCode create_visibility_reduce_shader() {
     b.addDecoration(results, spv::DecorationDescriptorSet, 0);
     b.addDecoration(results, spv::DecorationBinding, 0);
 
-    const auto parameters_type = b.makeStructType({ uint_type, uint_type }, "VisibilityParameters");
+    // where the entries start, how many there are and where their results go (see resolve_visibility_queries)
+    const auto parameters_type = b.makeStructType({ uint_type, uint_type, uint_type }, "VisibilityParameters");
     b.addDecoration(parameters_type, spv::DecorationBlock);
     b.addMemberDecoration(parameters_type, 0, spv::DecorationOffset, 0);
     b.addMemberDecoration(parameters_type, 1, spv::DecorationOffset, sizeof(uint32_t));
+    b.addMemberDecoration(parameters_type, 2, spv::DecorationOffset, 2 * sizeof(uint32_t));
     const auto parameters = b.createVariable(spv::NoPrecision, spv::StorageClassPushConstant, parameters_type, "parameters");
     const auto invocation = b.createVariable(spv::NoPrecision, spv::StorageClassInput, b.makeVectorType(uint_type, 3), "invocation");
     b.addDecoration(invocation, spv::DecorationBuiltIn, spv::BuiltInGlobalInvocationId);
@@ -1780,6 +1782,7 @@ usse::SpirvCode create_visibility_reduce_shader() {
     auto *entry = b.makeEntryPoint("main");
     b.addExecutionMode(entry, spv::ExecutionModeLocalSize, 64, 1, 1);
     const auto iterator = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, uint_type, "i");
+    const auto current = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, uint_type, "query");
     const auto result = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, uint_type, "result");
     const auto group = b.createCompositeExtract(b.createLoad(invocation, spv::NoPrecision), uint_type, 0);
     const auto group_count = b.createLoad(utils::create_access_chain(b, spv::StorageClassPushConstant, parameters, { one }), spv::NoPrecision);
@@ -1792,8 +1795,8 @@ usse::SpirvCode create_visibility_reduce_shader() {
         return b.createLoad(word_pointer(index), spv::NoPrecision);
     };
     const auto headers_offset = b.createLoad(utils::create_access_chain(b, spv::StorageClassPushConstant, parameters, { zero }), spv::NoPrecision);
-    const auto header = b.createBinOp(spv::OpIAdd, uint_type, headers_offset, b.createBinOp(spv::OpIMul, uint_type, group, b.makeUintConstant(4)));
-    const auto first = load_word(header);
+    const auto header = b.createBinOp(spv::OpIAdd, uint_type, headers_offset, b.createBinOp(spv::OpIMul, uint_type, group, b.makeUintConstant(3)));
+    b.createStore(load_word(header), current);
     const auto count = load_word(b.createBinOp(spv::OpIAdd, uint_type, header, one));
     b.createStore(load_word(b.createBinOp(spv::OpIAdd, uint_type, header, b.makeUintConstant(2))), result);
 
@@ -1806,9 +1809,11 @@ usse::SpirvCode create_visibility_reduce_shader() {
     b.createLoopMerge(&loop.merge, &loop.continue_target, spv::LoopControlMaskNone, {});
     b.createConditionalBranch(has_query, &loop.body, &loop.merge);
     b.setBuildPoint(&loop.body);
-    const auto index = b.createBinOp(spv::OpIMul, uint_type, b.createBinOp(spv::OpIAdd, uint_type, first, i), b.makeUintConstant(2));
+    const auto index = b.createBinOp(spv::OpIMul, uint_type, b.createLoad(current, spv::NoPrecision), b.makeUintConstant(2));
     const auto samples = load_word(index);
-    const auto increment = b.createBinOp(spv::OpINotEqual, b.makeBoolType(), load_word(b.createBinOp(spv::OpIAdd, uint_type, index, one)), zero);
+    const auto operation = load_word(b.createBinOp(spv::OpIAdd, uint_type, index, one));
+    b.createStore(b.createBinOp(spv::OpShiftRightLogical, uint_type, operation, one), current);
+    const auto increment = b.createBinOp(spv::OpINotEqual, b.makeBoolType(), b.createBinOp(spv::OpBitwiseAnd, uint_type, operation, one), zero);
     const auto previous = b.createLoad(result, spv::NoPrecision);
     const auto accumulated = b.createBinOp(spv::OpIAdd, uint_type, previous, samples);
     const auto visible = b.createBinOp(spv::OpINotEqual, b.makeBoolType(), samples, zero);
@@ -1821,7 +1826,8 @@ usse::SpirvCode create_visibility_reduce_shader() {
     b.setBuildPoint(&loop.merge);
     b.closeLoop();
 
-    b.createStore(b.createLoad(result, spv::NoPrecision), word_pointer(b.createBinOp(spv::OpIAdd, uint_type, header, b.makeUintConstant(3))));
+    const auto results_offset = b.createLoad(utils::create_access_chain(b, spv::StorageClassPushConstant, parameters, { b.makeUintConstant(2) }), spv::NoPrecision);
+    b.createStore(b.createLoad(result, spv::NoPrecision), word_pointer(b.createBinOp(spv::OpIAdd, uint_type, results_offset, group)));
     active_group.makeEndIf();
     b.makeReturn(false);
     b.leaveFunction();
