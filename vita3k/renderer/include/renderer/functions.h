@@ -20,6 +20,7 @@
 #include <renderer/commands.h>
 #include <renderer/types.h>
 
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -63,6 +64,10 @@ SyncWaitResult wishlist(SceGxmSyncObject *sync_object, const uint32_t timestamp,
  * This will also signals wishlists that are waiting.
  */
 void subject_done(SceGxmSyncObject *sync_object, const uint32_t timestamp);
+// a notification was written or a sync object signaled
+void signal_gpu_event();
+// wait until there were other events than the ones already seen, returns the events so far
+uint64_t wait_gpu_event(uint64_t seen, std::chrono::milliseconds timeout);
 
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal);
 void reset_command_list(CommandList &command_list);

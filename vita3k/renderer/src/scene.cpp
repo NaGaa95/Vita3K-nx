@@ -19,6 +19,7 @@
 #include <gxm/types.h>
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
+#include <renderer/functions.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
 
@@ -207,6 +208,7 @@ void signal_notifications(State &state, MemState &mem, const SceGxmNotification 
     // unlocking before a notify should be faster
     lock.unlock();
     state.notification_ready.notify_all();
+    signal_gpu_event();
 }
 
 COMMAND(handle_sync_surface_data) {

@@ -6211,5 +6211,9 @@ EXPORT(Ptr<const SceGxmProgram>, sceGxmVertexProgramGetProgram, const SceGxmVert
 
 EXPORT(int, sceGxmWaitEvent) {
     TRACY_FUNC(sceGxmWaitEvent);
-    return UNIMPLEMENTED();
+    // Games call this in a loop until what they wait for is done, it can have happened since the last call.
+    thread_local uint64_t seen_events = 0;
+    const ThreadState::HostWait waiting(*emuenv.kernel.get_thread(thread_id));
+    seen_events = renderer::wait_gpu_event(seen_events, std::chrono::milliseconds(5));
+    return 0;
 }

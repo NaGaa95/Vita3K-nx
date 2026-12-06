@@ -125,6 +125,7 @@ COMMAND(handle_notification) {
             *val = notif.value;
     }
     renderer.notification_ready.notify_all();
+    signal_gpu_event();
 }
 
 COMMAND(handle_set_screen_filter) {
@@ -208,6 +209,25 @@ void subject_done(SceGxmSyncObject *sync_object, const uint32_t timestamp) {
     }
     // maybe notify_one is enough
     sync_object->cond.notify_all();
+    signal_gpu_event();
+}
+
+static std::mutex gpu_event_mutex;
+static std::condition_variable gpu_event_ready;
+static uint64_t gpu_event_count = 0;
+
+void signal_gpu_event() {
+    {
+        const std::lock_guard<std::mutex> lock(gpu_event_mutex);
+        gpu_event_count++;
+    }
+    gpu_event_ready.notify_all();
+}
+
+uint64_t wait_gpu_event(const uint64_t seen, const std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(gpu_event_mutex);
+    gpu_event_ready.wait_for(lock, timeout, [&]() { return gpu_event_count != seen; });
+    return gpu_event_count;
 }
 
 void submit_command_list(State &state, renderer::Context *context, CommandList &command_list) {
