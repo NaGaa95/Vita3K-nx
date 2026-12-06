@@ -203,8 +203,8 @@ EXPORT(int, sceLocationGetLocation, SceLocationHandle handle, Ptr<SceLocationLoc
     return RET_ERROR(SCE_LOCATION_INFO_LOCATION_NOT_AVAILABLE);
 }
 
-EXPORT(int, sceLocationGetLocationWithTimeout, SceLocationHandle handle, Ptr<SceLocationLocationInfo> locationInfo, SceUInt32 timeout) {
-    TRACY_FUNC(sceLocationGetLocationWithTimeout, handle, locationInfo, timeout);
+EXPORT(int, sceLocationGetLocationWithTimeout, SceLocationHandle handle, SceUInt32 timeout, Ptr<SceLocationLocationInfo> locationInfo) {
+    TRACY_FUNC(sceLocationGetLocationWithTimeout, handle, timeout, locationInfo);
     return CALL_EXPORT(sceLocationGetLocation, handle, locationInfo);
 }
 
