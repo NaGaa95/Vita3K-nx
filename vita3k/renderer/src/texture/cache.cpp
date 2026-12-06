@@ -419,9 +419,6 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         return;
     }
 
-    std::vector<uint8_t> texture_data_decompressed;
-    std::vector<uint8_t> texture_pixels_lineared;
-
     const void *pixels = nullptr;
 
     uint32_t pixels_per_stride = 0;
@@ -742,6 +739,9 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             texture_data += total_source_so_far - source_unaligned_size;
         }
     }
+
+    texture_data_decompressed.trim();
+    texture_pixels_lineared.trim();
 }
 
 // remove everything related to the sampler state

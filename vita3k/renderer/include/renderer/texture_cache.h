@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gxm/types.h>
+#include <mem/util.h>
 #include <util/containers.h>
 #include <util/fs.h>
 
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 namespace ddspp {
 struct Descriptor;
@@ -77,8 +79,30 @@ struct AvailableTexture {
     std::shared_ptr<fs::path> folder_path;
 };
 
+// Texels being converted. Its memory is kept between uploads, where a vector would clear it for each of them.
+class TextureConversionBuffer {
+    std::vector<uint8_t> bytes;
+
+public:
+    void resize(size_t size) {
+        if (bytes.size() < size)
+            bytes.resize(size);
+    }
+    uint8_t *data() {
+        return bytes.data();
+    }
+    // keep only what most textures need
+    void trim() {
+        if (bytes.size() > MiB(8))
+            std::vector<uint8_t>().swap(bytes);
+    }
+};
+
 class TextureCache {
 protected:
+    TextureConversionBuffer texture_data_decompressed;
+    TextureConversionBuffer texture_pixels_lineared;
+
     // current texture info the cache is looking at
     TextureCacheInfo *current_info = nullptr;
 
