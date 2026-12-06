@@ -33,6 +33,7 @@ struct FeatureState {
     bool support_clip_distance = false;
     bool support_gxm_clip_planes = false; ///< Write a vertex program's own CLIP0..7 outputs to gl_ClipDistance
     bool force_full_precision = false;
+    bool filter_upscaled_surfaces = false; ///< OpenGL only: can surfaces have a higher resolution than on the Vita? Their filter makes shaders much larger
 
     bool is_programmable_blending_supported() const {
         return support_shader_interlock || support_texture_barrier || direct_fragcolor;

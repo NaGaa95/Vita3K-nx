@@ -140,10 +140,15 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
 
     if (!is_vertex) {
         const uint32_t bit = 1U << index;
+        uint32_t &surface_mask = context.curr_frag_ublock.base_block.surface_mask;
+        const uint32_t old_surface_mask = surface_mask;
         if (lookup_result.has_value() && lookup_result->has_mipmaps)
-            context.curr_frag_ublock.base_block.surface_mask |= bit;
+            surface_mask |= bit;
         else
-            context.curr_frag_ublock.base_block.surface_mask &= ~bit;
+            surface_mask &= ~bit;
+        // the pipeline is specialized on the units with an upscaled surface
+        if (surface_mask != old_surface_mask)
+            context.refresh_pipeline = true;
     }
 
     if (lookup_result.has_value()) {

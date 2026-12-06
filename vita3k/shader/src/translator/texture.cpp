@@ -368,7 +368,10 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         const spv::Id u32 = m_b.makeUintType(32);
         spv::Id surface_mask = utils::create_access_chain(m_b, spv::StorageClassUniform, m_spirv_params.render_info_id, { m_b.makeIntConstant(FRAG_UNIFORM_surface_mask) });
         surface_mask = m_b.createBinOp(spv::OpBitwiseAnd, u32, m_b.createLoad(surface_mask, spv::NoPrecision), m_b.makeUintConstant(1U << texture_index));
-        const spv::Id is_surface = m_b.createBinOp(spv::OpINotEqual, m_b.makeBoolType(), surface_mask, m_b.makeUintConstant(0));
+        spv::Id is_surface = m_b.createBinOp(spv::OpINotEqual, m_b.makeBoolType(), surface_mask, m_b.makeUintConstant(0));
+        // the filter is several times the size of the rest of the shader, pipelines without such a surface must not compile it
+        if (m_spirv_params.has_surface_filter_constant != spv::NoResult)
+            is_surface = m_b.createBinOp(spv::OpLogicalAnd, m_b.makeBoolType(), m_spirv_params.has_surface_filter_constant, is_surface);
 
         const spv::Id result = m_b.createVariable(spv::NoPrecision, spv::StorageClassFunction, type_f32_v[4], "surface_sample");
         spv::Builder::If cond_builder(is_surface, spv::SelectionControlMaskNone, m_b);

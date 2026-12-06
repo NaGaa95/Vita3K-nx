@@ -1350,6 +1350,11 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             spv_params.has_surface_casts_constant = b.makeBoolConstant(false, true);
             b.addDecoration(spv_params.has_surface_casts_constant, spv::DecorationSpecId, (int)SURFACE_CAST_SPECIALIZATION_ID);
             b.addName(spv_params.has_surface_casts_constant, "has_surface_casts");
+
+            // layout (constant_id = SURFACE_FILTER_SPECIALIZATION_ID) const bool has_surface_filter = false;
+            spv_params.has_surface_filter_constant = b.makeBoolConstant(false, true);
+            b.addDecoration(spv_params.has_surface_filter_constant, spv::DecorationSpecId, static_cast<int>(SURFACE_FILTER_SPECIALIZATION_ID));
+            b.addName(spv_params.has_surface_filter_constant, "has_surface_filter");
         }
     }
 
@@ -1681,7 +1686,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 #ifdef __ANDROID__
         spv_params.use_surface_lod = translation_state.is_vulkan;
 #else
-        spv_params.use_surface_lod = true;
+        // Vulkan pipelines specialize it out, OpenGL has to leave it out of the shader
+        spv_params.use_surface_lod = translation_state.is_vulkan || features.filter_upscaled_surfaces;
 #endif
     }
 

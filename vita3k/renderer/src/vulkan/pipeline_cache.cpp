@@ -136,6 +136,7 @@ struct CompileRequest {
     VKFragmentProgram fragment_renderer_data;
     shader::Hints hints;
     bool has_casts;
+    bool has_surface_filter;
     bool with_raw_attachment;
 
     // the content of the record useful for the pipeline creation
@@ -667,21 +668,34 @@ void PipelineCache::cleanup() {
 static const vk::SpecializationMapEntry frag_spec_entries[] = {
     { .constantID = shader::GAMMA_CORRECTION_SPECIALIZATION_ID, .offset = 0, .size = sizeof(uint32_t) },
     { .constantID = shader::SURFACE_CAST_SPECIALIZATION_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::SURFACE_FILTER_SPECIALIZATION_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 };
 
-// indexed by (is_srgb << 1) | has_casts
-static const uint32_t frag_spec_data[4][2] = {
-    { vk::False, vk::False },
-    { vk::False, vk::True },
-    { vk::True, vk::False },
-    { vk::True, vk::True },
+// indexed by (has_surface_filter << 2) | (is_srgb << 1) | has_casts
+static const uint32_t frag_spec_data[8][3] = {
+    { vk::False, vk::False, vk::False },
+    { vk::False, vk::True, vk::False },
+    { vk::True, vk::False, vk::False },
+    { vk::True, vk::True, vk::False },
+    { vk::False, vk::False, vk::True },
+    { vk::False, vk::True, vk::True },
+    { vk::True, vk::False, vk::True },
+    { vk::True, vk::True, vk::True },
 };
 
-static const vk::SpecializationInfo frag_spec_infos[4] = {
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[0]), .pData = frag_spec_data[0] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[1]), .pData = frag_spec_data[1] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[2]), .pData = frag_spec_data[2] },
-    { .mapEntryCount = 2, .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[3]), .pData = frag_spec_data[3] },
+static vk::SpecializationInfo frag_spec_info(const uint32_t (&data)[3]) {
+    return { .mapEntryCount = static_cast<uint32_t>(std::size(frag_spec_entries)), .pMapEntries = frag_spec_entries, .dataSize = sizeof(data), .pData = data };
+}
+
+static const vk::SpecializationInfo frag_spec_infos[8] = {
+    frag_spec_info(frag_spec_data[0]),
+    frag_spec_info(frag_spec_data[1]),
+    frag_spec_info(frag_spec_data[2]),
+    frag_spec_info(frag_spec_data[3]),
+    frag_spec_info(frag_spec_data[4]),
+    frag_spec_info(frag_spec_data[5]),
+    frag_spec_info(frag_spec_data[6]),
+    frag_spec_info(frag_spec_data[7]),
 };
 
 vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints *hints, bool maskupdate) {
@@ -758,10 +772,10 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
     return module;
 }
 
-vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb, bool has_casts) {
+vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb, bool has_casts, bool has_surface_filter) {
 
     // Entries for constants a module does not declare are ignored.
-    const vk::SpecializationInfo *spec_info = is_vertex ? nullptr : &frag_spec_infos[(is_srgb ? 2 : 0) | (has_casts ? 1 : 0)];
+    const vk::SpecializationInfo *spec_info = is_vertex ? nullptr : &frag_spec_infos[(has_surface_filter ? 4 : 0) | (is_srgb ? 2 : 0) | (has_casts ? 1 : 0)];
     return vk::PipelineShaderStageCreateInfo{
         .stage = is_vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment,
         .module = load_shader_module(hash, program, &hints, maskupdate),
@@ -1173,7 +1187,7 @@ void PipelineCache::compiler_thread(MemState &mem) {
         std::unique_ptr<CompileRequest> request(queued_request);
         const PipelineVertexProgram vertex_program = request->get_vertex_program();
         const PipelineFragmentProgram fragment_program = request->get_fragment_program();
-        const vk::Pipeline pipeline = compile_pipeline(request->type, request->render_pass, vertex_program, fragment_program, *request->get_record(), request->hints, request->has_casts, request->with_raw_attachment, mem);
+        const vk::Pipeline pipeline = compile_pipeline(request->type, request->render_pass, vertex_program, fragment_program, *request->get_record(), request->hints, request->has_casts, request->has_surface_filter, request->with_raw_attachment, mem);
         request->pipeline->store(pipeline, std::memory_order_release);
 
         if (pipeline) {
@@ -1193,7 +1207,7 @@ static vk::StencilOpState convert_op_state(const GxmStencilStateOp &state) {
     };
 }
 
-vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, bool has_casts, bool with_raw_attachment, MemState &mem, bool cache_only) try {
+vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, bool has_casts, bool has_surface_filter, bool with_raw_attachment, MemState &mem, bool cache_only) try {
     const VertexProgram &vertex_program = vertex_program_gxm.renderer_data;
     const SceGxmProgram *gxm_fragment_shader = &fragment_program_gxm.program;
     const VKFragmentProgram &fragment_program = fragment_program_gxm.renderer_data;
@@ -1221,7 +1235,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
             .pName = "main_fs"
         };
     } else if (!is_fragment_disabled) {
-        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_shader_key(fragment_program.hash, hints), false, maskupdate, mem, hints, record.is_gamma_corrected, has_casts);
+        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_shader_key(fragment_program.hash, hints), false, maskupdate, mem, hints, record.is_gamma_corrected, has_casts, has_surface_filter);
     }
     const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
     // Depth-only draws still need the mask test before depth/stencil updates.
@@ -1371,6 +1385,11 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if (has_casts)
         key ^= 0xC2B2AE3D27D4EB4Full;
 
+    // and so is the filter when no sampled unit holds an upscaled surface
+    const bool has_surface_filter = (context.curr_frag_ublock.base_block.surface_mask & fragment_program.textures_used.to_ulong()) != 0;
+    if (has_surface_filter)
+        key ^= 0x165667B19E3779F9ull;
+
     // add the hash of the attribute and stream layout
     SceGxmVertexProgram &vertex_program_gxm = *record.vertex_program.get(mem);
     vertex_input_layout(vertex_program_gxm);
@@ -1419,7 +1438,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         }
         // A saved hash alone does not guarantee the driver can skip compilation.
         if (modules_ready) {
-            const auto pipeline = compile_pipeline(type, render_pass, vertex_program, fragment_program_view, record, context.shader_hints, has_casts, with_raw_attachment, mem, true);
+            const auto pipeline = compile_pipeline(type, render_pass, vertex_program, fragment_program_view, record, context.shader_hints, has_casts, has_surface_filter, with_raw_attachment, mem, true);
             if (pipeline) {
                 entry.pipeline.store(pipeline, std::memory_order_release);
                 entry.requested = true;
@@ -1443,6 +1462,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         request->hints = context.shader_hints;
         request->hints.attributes = &request->vertex_attributes;
         request->has_casts = has_casts;
+        request->has_surface_filter = has_surface_filter;
         request->with_raw_attachment = with_raw_attachment;
         memcpy(request->record_data, &record, record_pipeline_len);
         if (!pipeline_compile_queue.enqueue(pipeline_compile_queue_token, request.get())) {
@@ -1455,7 +1475,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         return nullptr;
     } else {
         // can't wait, compile it right now
-        vk::Pipeline result = compile_pipeline(type, render_pass, vertex_program, fragment_program_view, record, context.shader_hints, has_casts, with_raw_attachment, mem);
+        vk::Pipeline result = compile_pipeline(type, render_pass, vertex_program, fragment_program_view, record, context.shader_hints, has_casts, has_surface_filter, with_raw_attachment, mem);
 
         if (result) {
             const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
