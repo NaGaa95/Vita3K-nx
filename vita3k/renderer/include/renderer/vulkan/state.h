@@ -139,6 +139,8 @@ struct VKState : public renderer::State {
 
     // only used when memory mapping is enabled
     std::map<Address, MappedMemory, std::greater<Address>> mapped_memories;
+    // the wait thread looks mappings up while the render thread adds and removes them
+    std::mutex mapped_memories_mutex;
     // used with double buffer memory trapping
     BufferTrapping buffer_trapping;
     // modify the behavior of trapping on vertex buffers if there are shader stores
@@ -181,6 +183,8 @@ struct VKState : public renderer::State {
     vk::Result submit_and_present_general(const vk::SubmitInfo &submit_info,
         vk::Fence fence, const vk::PresentInfoKHR &present_info, const vk::PresentInfoKHR *extra_present = nullptr);
     void wait_device_idle();
+    // wait until the wait thread has handled everything queued so far
+    void drain_request_queue(bool wait_for_gpu);
     OneTimeCommand create_one_time_command();
     void submit_one_time_command(OneTimeCommand command,
         const char *stage = "one-time command submission");

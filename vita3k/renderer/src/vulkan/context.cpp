@@ -141,9 +141,12 @@ void VKState::wait_thread_function(const MemState &mem) {
                                LOG_ERROR("Invalid surface readback range");
                                return;
                            }
-                           auto mem_it = mapped_memories.lower_bound(request.location);
-                           if (mem_it == mapped_memories.end()
-                               || !renderer::texture::readback_range_fits(mem_it->first, mem_it->second.size, request.location, request.size)) {
+                           // the mapping itself stays until this queue was drained
+                           std::unique_lock<std::mutex> mappings_lock(mapped_memories_mutex);
+                           const auto mem_it = mapped_memories.lower_bound(request.location);
+                           const bool is_mapped = mem_it != mapped_memories.end();
+                           mappings_lock.unlock();
+                           if (!is_mapped || !renderer::texture::readback_range_fits(mem_it->first, mem_it->second.size, request.location, request.size)) {
                                LOG_ERROR("Surface readback range is not fully mapped");
                                return;
                            }

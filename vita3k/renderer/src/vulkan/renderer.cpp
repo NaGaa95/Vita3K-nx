@@ -44,6 +44,7 @@
 #include <overlay/display_manager.h>
 
 #include <algorithm>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -509,6 +510,25 @@ void VKState::wait_device_idle() {
     } catch (const vk::SystemError &error) {
         LOG_ERROR("Vulkan device wait failed: {}", error.what());
         device_lost.store(true, std::memory_order_release);
+    }
+}
+
+void VKState::drain_request_queue(const bool wait_for_gpu) {
+    if (!gpu_request_wait_thread.joinable())
+        return;
+
+    // The callback may outlive this wait if rendering aborts.
+    const auto promise = std::make_shared<std::promise<void>>();
+    auto callback = std::make_unique<CallbackRequestFunction>([promise]() { promise->set_value(); });
+    if (!request_queue.push(CallbackRequest{ callback.get(), wait_for_gpu }))
+        return;
+    callback.release();
+
+    // The wait thread can stop at any time.
+    const auto future = promise->get_future();
+    while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+        if (render_abort.load(std::memory_order_relaxed) || request_queue.is_aborted())
+            break;
     }
 }
 
@@ -1730,6 +1750,11 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         return static_cast<uint32_t>(mapped_memory_type);
     };
 
+    const auto add_mapping = [&](MappedMemory &&mapping) -> MappedMemory & {
+        const std::lock_guard<std::mutex> lock(mapped_memories_mutex);
+        return mapped_memories.insert_or_assign(address.address(), std::move(mapping)).first->second;
+    };
+
     switch (mapping_method) {
     case MappingMethod::NativeBuffer: {
 #ifdef __ANDROID__
@@ -1810,7 +1835,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         const uintptr_t buffer_address = device.getBufferAddress(address_info);
 
         add_external_mapping(mem, address.address(), size, reinterpret_cast<uint8_t *>(mapped_location));
-        mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, buffer }, mapped_buffer, size, buffer_address };
+        add_mapping({ address.address(), ExternalBuffer{ device_memory, buffer }, mapped_buffer, size, buffer_address });
 #else
         LOG_CRITICAL("Native buffer is only supported on Android!\n");
 #endif
@@ -1838,7 +1863,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         const vk::Buffer mapped_buffer = buffer.buffer;
 
         add_external_mapping(mem, address.address(), size, mapped_start);
-        mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address, static_cast<uint32_t>(buffer_offset) };
+        add_mapping({ address.address(), std::move(buffer), mapped_buffer, size, buffer_address, static_cast<uint32_t>(buffer_offset) });
         break;
     }
 
@@ -1926,7 +1951,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
             };
             const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
 
-            mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, host_address }, mapped_buffer, size, buffer_address };
+            add_mapping({ address.address(), ExternalBuffer{ device_memory, host_address }, mapped_buffer, size, buffer_address });
 #ifdef __SWITCH__
             static std::atomic_flag logged_import;
             if (!logged_import.test_and_set()) {
@@ -1986,9 +2011,8 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         };
         const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
         const vk::Buffer mapped_buffer = buffer.buffer;
-        mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
+        [[maybe_unused]] MappedMemory &mapping = add_mapping({ address.address(), std::move(buffer), mapped_buffer, size, buffer_address });
 #ifdef __SWITCH__
-        MappedMemory &mapping = mapped_memories.at(address.address());
         const size_t hash_block_count = (size + SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE - 1) / SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
         mapping.cpu_block_hashes.resize(hash_block_count);
         mapping.cpu_block_hash_valid.resize((hash_block_count + 63) / 64);
@@ -2016,6 +2040,8 @@ void VKState::unmap_memory(MemState &mem, Ptr<void> address) {
 
     // we need to wait in case the buffer is being used
     wait_device_idle();
+    // the wait thread can still have something to copy from it to the memory of the game
+    drain_request_queue(false);
 
     switch (mapping_method) {
     case MappingMethod::ExernalHost:
@@ -2065,6 +2091,8 @@ void VKState::unmap_memory(MemState &mem, Ptr<void> address) {
         LOG_CRITICAL("Mapping method not handled, report it to the devs!");
         break;
     }
+
+    const std::lock_guard<std::mutex> lock(mapped_memories_mutex);
     mapped_memories.erase(ite);
 }
 
