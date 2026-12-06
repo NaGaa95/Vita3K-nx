@@ -95,6 +95,7 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
 
     emuenv.ime.event_id = SCE_IME_EVENT_OPEN;
     emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
+    emuenv.ime.open_event_pending = true;
     emuenv.ime.state = true;
 
 #if defined(__ANDROID__) || defined(__SWITCH__)
@@ -190,11 +191,16 @@ EXPORT(SceInt32, sceImeUpdate) {
     uint32_t max_length = 0;
     {
         std::lock_guard lock(emuenv.ime.mutex);
-        if (emuenv.ime.event_id == SCE_IME_EVENT_OPEN)
+        if (emuenv.ime.open_event_pending) {
+            event_id = SCE_IME_EVENT_OPEN;
+            emuenv.ime.open_event_pending = false;
+        } else if (emuenv.ime.event_id == SCE_IME_EVENT_OPEN) {
             return 0;
-        event_id = emuenv.ime.event_id;
-        emuenv.ime.event_id = emuenv.ime.queued_event_id;
-        emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
+        } else {
+            event_id = emuenv.ime.event_id;
+            emuenv.ime.event_id = emuenv.ime.queued_event_id;
+            emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
+        }
         text = emuenv.ime.edit_text;
         rect = emuenv.ime.preedit_rect;
         str = emuenv.ime.str;
@@ -216,6 +222,8 @@ EXPORT(SceInt32, sceImeUpdate) {
     memset(e, 0, sizeof(*e));
     e->id = event_id;
     switch (event_id) {
+    case SCE_IME_EVENT_OPEN:
+        break;
     case SCE_IME_EVENT_UPDATE_CARET:
         e->param.caretIndex = caret;
         break;

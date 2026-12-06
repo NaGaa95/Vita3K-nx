@@ -52,6 +52,7 @@ struct Ime {
     uint32_t caretIndex = 0;
     uint32_t event_id = SCE_IME_EVENT_OPEN;
     uint32_t queued_event_id = SCE_IME_EVENT_OPEN;
+    bool open_event_pending = false; // the next sceImeUpdate tells the game that the IME opened
     SceImeRect preedit_rect{}; // from sceImeSetPreeditGeometry, for its CHANGE_SIZE event
 
     // An event for the next sceImeUpdate to deliver (OPEN means none): the second
@@ -73,6 +74,7 @@ struct Ime {
         caretIndex = 0;
         event_id = SCE_IME_EVENT_OPEN;
         queued_event_id = SCE_IME_EVENT_OPEN;
+        open_event_pending = false;
         preedit_rect = {};
     }
 };
