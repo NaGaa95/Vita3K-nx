@@ -369,15 +369,19 @@ EXPORT(SceUInt32, sceNgsRackInit, ngs::System *system, SceNgsBufferInfo *info, c
     if (!emuenv.cfg.current_config.ngs_enable) {
         return 0;
     }
-    if (!info || !system || !description || !description->definition || !rack) {
+    if (!info || !system || !description || !description->definition || !rack
+        || description->voice_count < 0 || description->patches_per_output < 0) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
     }
 
-    if (!ngs::init_rack(emuenv.ngs, emuenv.mem, system, info, description)) {
-        return RET_ERROR(SCE_NGS_ERROR);
-    }
+    const uint32_t required_size = ngs::Rack::get_required_memspace_size(emuenv.mem, description);
+    if (info->size < required_size)
+        LOG_WARN_ONCE("The game gives {} bytes to a rack that needs {}", info->size, required_size);
 
-    *rack = info->data.cast<ngs::Rack>();
+    *rack = ngs::init_rack(emuenv.mem, system, description);
+    if (!*rack)
+        return RET_ERROR(SCE_NGS_ERROR);
+
     return SCE_NGS_OK;
 }
 
@@ -439,11 +443,13 @@ EXPORT(SceUInt32, sceNgsSystemInit, Ptr<void> memspace, const uint32_t memspace_
         return 0;
     }
 
-    if (!ngs::init_system(emuenv.ngs, emuenv.mem, params, memspace, memspace_size)) {
-        return RET_ERROR(SCE_NGS_ERROR); // TODO: Better error code
-    }
+    if (!params || !system)
+        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
-    *system = memspace.cast<ngs::System>();
+    *system = ngs::init_system(emuenv.ngs, emuenv.mem, params);
+    if (!*system)
+        return RET_ERROR(SCE_NGS_ERROR); // TODO: Better error code
+
     return SCE_NGS_OK;
 }
 
@@ -495,6 +501,9 @@ EXPORT(SceUInt32, sceNgsSystemUpdate, ngs::System *system) {
     if (!emuenv.cfg.current_config.ngs_enable) {
         return 0;
     }
+
+    if (!system)
+        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     system->voice_scheduler().update(emuenv.kernel, emuenv.mem, thread_id);
 

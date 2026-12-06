@@ -345,7 +345,7 @@ struct Rack : public MempoolObject {
     explicit Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size);
 
     SceNgsCallbackInfo release_callback_info(const MemState &mem) const;
-    static uint32_t get_required_memspace_size(MemState &mem, SceNgsRackDescription *description);
+    static uint32_t get_required_memspace_size(const MemState &mem, const SceNgsRackDescription *description);
 };
 
 struct System : public MempoolObject {
@@ -366,10 +366,11 @@ bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue, 
     const VoiceProduct &data_to_deliver);
 bool deliver_data_to_master(const MemState &mem, Voice *master, Voice *source, const VoiceProduct &data_to_deliver);
 
-bool init_system(State &ngs, const MemState &mem, SceNgsSystemInitParams *parameters, Ptr<void> memspace, const uint32_t memspace_size);
-void release_system(State &ngs, const MemState &mem, System *system);
-bool init_rack(State &ngs, const MemState &mem, System *system, SceNgsBufferInfo *init_info, const SceNgsRackDescription *description);
-void release_rack(State &ngs, const MemState &mem, System *system, Rack *rack);
+// Systems and racks are made in memory of their own: games give buffers too small for their racks, or overlapping ones.
+Ptr<System> init_system(State &ngs, MemState &mem, const SceNgsSystemInitParams *parameters);
+void release_system(State &ngs, MemState &mem, System *system);
+Ptr<Rack> init_rack(MemState &mem, System *system, const SceNgsRackDescription *description);
+void release_rack(State &ngs, MemState &mem, System *system, Rack *rack);
 void invoke_callback(KernelState &kernel, const MemState &mem, SceUID thread_id, Ptr<void> callback, const SceNgsCallbackInfo &info);
 
 void voice_definition_init(State &ngs, MemState &mem);
