@@ -23,6 +23,7 @@
 #include <gxm/functions.h>
 #include <mem/ptr.h>
 #include <util/align.h>
+#include <util/change_hash.h>
 #include <util/log.h>
 #ifdef __SWITCH__
 #endif
@@ -62,7 +63,7 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, 
     }
 
     if (data.address()) {
-        data_hash = hash_data(data.get(mem), texture_size);
+        data_hash = change_hash(data.get(mem), texture_size);
     }
 
     switch (base_format) {

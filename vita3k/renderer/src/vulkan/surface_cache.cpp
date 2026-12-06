@@ -35,13 +35,9 @@
 
 #include <array>
 #include <util/align.h>
+#include <util/change_hash.h>
 #include <util/log.h>
 #include <util/vector_utils.h>
-
-#ifdef __SWITCH__
-#define XXH_INLINE_ALL
-#include <xxhash.h>
-#endif
 
 extern "C" {
 #include <libswscale/swscale.h>
@@ -155,7 +151,7 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
     const uint8_t *bytes = info.data.cast<const uint8_t>().get(mem);
     if (!bytes || info.total_bytes == 0)
         return 0;
-    return XXH3_64bits(bytes, info.total_bytes);
+    return change_hash(bytes, info.total_bytes);
 }
 #endif
 static vk::ImageView retrieve_surface_gamma_view(vk::Device device, ColorSurfaceCacheInfo &surface) {

@@ -36,6 +36,7 @@
 #include <shader/spirv_recompiler.h>
 #include <util/align.h>
 #include <util/android_driver.h>
+#include <util/change_hash.h>
 #include <util/log.h>
 #include <util/warning.h>
 #include <vkutil/vkutil.h>
@@ -61,7 +62,6 @@
 // links the lite Vulkan instance runtime, which assumes that Gallium already
 // owns the GLSL type singleton. Native Vita3K does not have that owner.
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
-#include <xxhash.h>
 // libnx cache maintenance, declared directly to keep <switch.h> macros out.
 extern "C" {
 void armDCacheClean(void *addr, size_t size);
@@ -2473,7 +2473,7 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
                 const void *const guest_block = Ptr<const void>(mem_it->first + block_offset).get(mem);
                 if (guest_block) {
                     const uint32_t block_size = std::min<uint32_t>(SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE, mapping.size - block_offset);
-                    const uint64_t hash = XXH3_64bits(guest_block, block_size);
+                    const uint64_t hash = change_hash(guest_block, block_size);
                     changed = !valid || mapping.cpu_block_hashes[block] != hash;
                     if (changed) {
                         if (!change_counted) {
