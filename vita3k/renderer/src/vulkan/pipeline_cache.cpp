@@ -504,10 +504,25 @@ void PipelineCache::save_pipeline_cache_async() {
     {
         const std::lock_guard<std::mutex> lock(save_mutex);
         save_request = std::move(keys);
-        save_stop = false;
+        start_background_save();
     }
-    if (!save_thread.joinable())
+    save_cv.notify_one();
+}
+
+void PipelineCache::start_background_save() {
+    if (!save_stop && !save_thread.joinable())
         save_thread = std::thread([this] { saver_thread(); });
+}
+
+void PipelineCache::queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv) {
+    {
+        const std::lock_guard<std::mutex> lock(save_mutex);
+        pending_spirv_size += spirv.size() * sizeof(uint32_t);
+        pending_shaders.emplace_back(std::move(path), std::move(spirv));
+        start_background_save();
+        if (pending_spirv_size < max_pending_spirv_size)
+            return;
+    }
     save_cv.notify_one();
 }
 
@@ -517,32 +532,39 @@ void PipelineCache::saver_thread() {
 #endif
     std::unique_lock<std::mutex> lock(save_mutex);
     while (true) {
-        save_cv.wait(lock, [this] { return save_stop || save_request.has_value(); });
-        if (!save_request) {
+        save_cv.wait(lock, [this] { return save_stop || save_request.has_value() || pending_spirv_size >= max_pending_spirv_size; });
+        if (!save_request && pending_shaders.empty()) {
             if (save_stop)
                 return;
             continue;
         }
-        const std::vector<uint64_t> keys = std::move(*save_request);
-        save_request.reset();
+        const auto shaders_to_write = std::exchange(pending_shaders, {});
+        pending_spirv_size = 0;
+        const auto keys = std::exchange(save_request, std::nullopt);
         lock.unlock();
-        write_pipeline_cache(keys);
+        for (const auto &[path, spirv] : shaders_to_write)
+            renderer::save_shader_spirv(path, spirv);
+        if (keys)
+            write_pipeline_cache(*keys);
+        else
+            switch_commit_storage();
         lock.lock();
     }
 }
 
 void PipelineCache::stop_background_save() {
-    if (!save_thread.joinable())
-        return;
+    std::thread stopped_thread;
     {
         const std::lock_guard<std::mutex> lock(save_mutex);
+        if (!save_thread.joinable())
+            return;
         save_stop = true;
+        stopped_thread = std::move(save_thread);
     }
     save_cv.notify_one();
-    save_thread.join();
-    save_thread = std::thread();
+    // it writes what is left first
+    stopped_thread.join();
     const std::lock_guard<std::mutex> lock(save_mutex);
-    save_request.reset();
     save_stop = false;
 }
 
@@ -728,10 +750,8 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
             auto features = state.features;
             if (masked_fetch)
                 features.direct_fragcolor = true;
-            // Only listed shaders are read from disk, but every new translation is written at once, so
-            // the next run reads it instead of translating it again.
             source = load_spirv_shader(*program, hash, features, true, *hints, maskupdate, state.shaders_path, state.shaders_log_path,
-                masked_fetch ? shader_version + "-masked-fetch1" : shader_version, !masked_fetch, state.shader_debug_dump, false);
+                masked_fetch ? shader_version + "-masked-fetch1" : shader_version, false, state.shader_debug_dump, false);
         }
 
         if (!source.empty()) {
@@ -743,6 +763,9 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
         }
         if (program && !module)
             throw std::runtime_error("Shader translation produced no module");
+        // the next run then reads it instead of translating it again
+        if (needs_translation && !masked_fetch)
+            queue_shader_write(shader_path, std::move(source));
 
         {
             std::lock_guard lock(shaders_mutex);

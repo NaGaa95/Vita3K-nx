@@ -393,6 +393,11 @@ std::vector<uint32_t> load_spirv_shader(const SceGxmProgram &program, const Sha2
     return load_shader_generic(target, program, hash, features, hints, maskupdate, shader_cache_path, shader_log_path, shader_type_str, shader_version, shader_cache, shader_debug_dump, lookup_cache).spirv;
 }
 
+void save_shader_spirv(const fs::path &shader_path, const std::vector<uint32_t> &spirv) {
+    if (create_directories_noexcept(shader_path.parent_path()))
+        save_shader_data(shader_path, spirv.data(), sizeof(uint32_t) * spirv.size());
+}
+
 std::string pre_load_shader_glsl(const fs::path &shader_path) {
     return load_shader_generic<std::string>(shader_path);
 }

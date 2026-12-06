@@ -21,6 +21,7 @@
 
 #include <blockingconcurrentqueue.h>
 #include <util/containers.h>
+#include <util/fs.h>
 #include <vkutil/vkutil.h>
 
 #include <array>
@@ -32,6 +33,7 @@
 #include <memory>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 struct SceGxmProgram;
@@ -131,12 +133,20 @@ private:
     void write_pipeline_cache(const std::vector<uint64_t> &keys);
     std::vector<uint64_t> pipeline_keys() const;
     void saver_thread();
+    void start_background_save(); // save_mutex must be held
     void stop_background_save();
     std::thread save_thread;
     std::mutex save_mutex;
     std::condition_variable save_cv;
     std::optional<std::vector<uint64_t>> save_request;
     bool save_stop = false;
+
+    // Translations to write along with the pipeline cache, once the compiling calms down: writing
+    // each from its compile thread slowed the compiling and the game's own reads from the SD card.
+    static constexpr size_t max_pending_spirv_size = 8 * 1024 * 1024;
+    void queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv);
+    std::vector<std::pair<fs::path, std::vector<uint32_t>>> pending_shaders;
+    size_t pending_spirv_size = 0;
 
     vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, bool has_casts, bool has_surface_filter, bool with_raw_attachment, MemState &mem, bool cache_only = false);
 
