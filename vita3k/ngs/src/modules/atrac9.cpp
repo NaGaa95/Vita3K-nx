@@ -132,6 +132,8 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
     uint8_t *input = bufparam.buffer.cast<uint8_t>().get(mem) + state->current_byte_position_in_buffer;
 
     const uint32_t superframe_size = runtime->decoder->get(DecoderQuery::AT9_SUPERFRAME_SIZE);
+    if (superframe_size == 0)
+        return false;
     uint32_t frame_bytes_gotten = bufparam.bytes_count - state->current_byte_position_in_buffer;
     if (frame_bytes_gotten < superframe_size || !logical->superframe_staging.empty()) {
         // the superframe overlaps two buffers...
@@ -324,6 +326,9 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
         }
         // Wait for publication without wrapping an empty buffer or ending its chain.
         if (!current_bufparam.buffer || current_bufparam.bytes_count <= 0)
+            break;
+        // Without a valid configuration no data is ever decoded.
+        if ((params->config_data & 0xFF) != 0xFE)
             break;
         const bool more_data = decode_more_data(kern, mem, thread_id, data, params, state, logical, runtime, scheduler_lock, voice_lock);
         if (data.parent->state_generation != generation || data.parent->is_paused)
