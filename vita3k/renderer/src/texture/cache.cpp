@@ -571,6 +571,7 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             convert_U8U3U3U2_to_U8U8U8U8(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
             pixels = texture_data_decompressed.data();
             upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+            bytes_per_pixel = 4;
             bpp = 32;
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
