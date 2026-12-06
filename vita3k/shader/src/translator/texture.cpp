@@ -606,6 +606,12 @@ bool USSETranslatorVisitor::smp(
 
     spv::Id image_sampler = sampler ? m_b.createLoad(sampler->id, spv::NoPrecision) : spv::NoResult;
 
+    const auto store_sample = [&](spv::Id value, Imm4 dest_mask) {
+        m_store_from_sample = true;
+        store(inst.opr.dest, value, dest_mask);
+        m_store_from_sample = false;
+    };
+
     if (sb_mode == 2) {
         if (lod_mode != 0)
             LOG_WARN("SMP info with non-zero lod mode is not implemented");
@@ -633,7 +639,7 @@ bool USSETranslatorVisitor::smp(
 
         const spv::Id result = m_b.createCompositeConstruct(v4u32, { u, v, tri_frac, lod_level });
         inst.opr.dest.type = DataType::UINT8;
-        store(inst.opr.dest, result, 0b1111);
+        store_sample(result, 0b1111);
     } else {
         // Either LOD number or ddx
         spv::Id extra1 = spv::NoResult;
@@ -711,7 +717,7 @@ bool USSETranslatorVisitor::smp(
                     { smp->is_cube ? coords : coords_2d, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode,
                     smp->is_cube ? extra1 : dx_2d, smp->is_cube ? extra2 : dy_2d);
                 const Imm4 dest_mask = (1U << smp->component_count) - 1;
-                store(inst.opr.dest, result, dest_mask);
+                store_sample(result, dest_mask);
 
                 m_b.addSwitchBreak(true);
             }
@@ -719,7 +725,7 @@ bool USSETranslatorVisitor::smp(
         } else if (sb_mode == 0) {
             spv::Id result = do_fetch_texture(image_sampler, sampler->index, dim, { coords, static_cast<int>(DataType::F32) }, inst.opr.dest.type, lod_mode, extra1, extra2);
             const Imm4 dest_mask = (1U << sampler->component_count) - 1;
-            store(inst.opr.dest, result, dest_mask);
+            store_sample(result, dest_mask);
         } else {
             // sb_mode = 1 or 3 : gather 4 (+ uv if sb_mode = 3)
             // first gather all components
@@ -731,7 +737,7 @@ bool USSETranslatorVisitor::smp(
 
             if (sampler->component_count == 1) {
                 // easy, no need to do all this reordering
-                store(inst.opr.dest, g4_comps[0], 0b1111);
+                store_sample(g4_comps[0], 0b1111);
                 inst.opr.dest.num += get_data_type_size(inst.opr.dest.type);
             } else {
                 if (sampler->component_count == 3)
@@ -751,7 +757,7 @@ bool USSETranslatorVisitor::smp(
                 for (size_t idx = 0; idx < comps_alone.size(); idx += 4) {
                     // pack them by 4 so each pack size is a multiple of 32 bits
                     const spv::Id comp_packed = m_b.createCompositeConstruct(m_b.getTypeId(g4_comps[0]), { comps_alone[idx], comps_alone[idx + 1], comps_alone[idx + 2], comps_alone[idx + 3] });
-                    store(inst.opr.dest, comp_packed, 0b1111);
+                    store_sample(comp_packed, 0b1111);
 
                     inst.opr.dest.num += get_data_type_size(inst.opr.dest.type);
                 }
@@ -786,7 +792,7 @@ bool USSETranslatorVisitor::smp(
 
                 // bilinear coeffs are stored as float16
                 inst.opr.dest.type = DataType::F16;
-                store(inst.opr.dest, coeffs, 0b1111);
+                store_sample(coeffs, 0b1111);
             }
         }
     }

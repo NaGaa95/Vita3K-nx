@@ -74,8 +74,13 @@ void USSETranslatorVisitor::store(Operand dest, spv::Id source, std::uint8_t des
         for (int i = 0; i < 4; i++) {
             if (!(dest_mask & (1 << i)))
                 continue;
-            const uint32_t word = (dest.num + shift_offset + (i * type_size) / 4) & 0xFFFFFF;
-            m_vpck_written_bytes.erase((static_cast<uint32_t>(dest.bank) << 24) | word);
+            const uint32_t byte_offset = i * type_size;
+            const uint32_t key = (static_cast<uint32_t>(dest.bank) << 24) | ((dest.num + shift_offset + byte_offset / 4) & 0xFFFFFF);
+            // A later partial VPCK must keep what was sampled or stored as integers next to its lanes.
+            if (m_store_from_sample || is_integer_data_type(dest.type))
+                m_vpck_written_bytes[key] |= static_cast<uint8_t>(((type_size >= 4) ? 0xFu : ((1u << type_size) - 1)) << (byte_offset % 4));
+            else
+                m_vpck_written_bytes.erase(key);
         }
     }
     if (dest.bank == RegisterBank::OUTPUT && dest.num + shift_offset == 0 && !m_second_program) {
