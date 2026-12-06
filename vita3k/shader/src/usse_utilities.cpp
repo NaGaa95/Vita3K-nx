@@ -1812,7 +1812,14 @@ spv::Id convert_to_int(spv::Builder &b, const SpirvUtilFunctions &utils, spv::Id
         if (lo != hi) {
             const auto lower = create_constant_vector_or_scalar(b, b.makeFloatConstant(lo), comp_count);
             const auto upper = create_constant_vector_or_scalar(b, b.makeFloatConstant(hi), comp_count);
+            const spv::Id value = opr;
             opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450FClamp, { opr, lower, upper });
+            if (!is_uint) {
+                // The clamp turns NaN into the lower bound, it converts to 0.
+                const spv::Id is_nan = b.createUnaryOp(spv::OpIsNan, make_vector_or_scalar_type(b, b.makeBoolType(), comp_count), value);
+                const spv::Id zero = create_constant_vector_or_scalar(b, b.makeFloatConstant(0.0f), comp_count);
+                opr = b.createTriOp(spv::OpSelect, opr_type, is_nan, zero, opr);
+            }
         }
     }
 
