@@ -177,7 +177,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                        [&](PostSurfaceSyncRequest &request) {
                            wait_for_fences();
 
-                           surface_cache.perform_post_surface_sync(mem, request.cache_info);
+                           surface_cache.perform_post_surface_sync(mem, request);
                        },
                        [&](SyncSignalRequest &request) {
                            wait_for_fences();
@@ -789,13 +789,8 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             flush_external_write_dst(range.location, range.size);
     }
     if (surface_info && surface_info->need_buffer_sync) {
-        const renderer::texture::ReadbackRows rows{
-            surface_info->stride_bytes,
-            uint32_t(surface_info->original_width) * (gxm::bits_per_pixel(surface_info->format) / 8),
-            surface_info->original_height
-        };
-        if (const auto size = rows.span_size())
-            flush_external_write_dst(surface_info->data.address(), *size);
+        if (const auto range = surface_info->get_synced_range())
+            flush_external_write_dst(range->location, range->size);
     }
 #endif
 
@@ -841,18 +836,13 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 
             // we must sync the two buffers
             if (surface_info && surface_info->need_buffer_sync) {
-                const renderer::texture::ReadbackRows rows{
-                    surface_info->stride_bytes,
-                    uint32_t(surface_info->original_width) * (gxm::bits_per_pixel(surface_info->format) / 8),
-                    surface_info->original_height
-                };
-                if (const auto size = rows.span_size())
-                    state.request_queue.push(BufferSyncRequest{ surface_info->data.address(), *size, rows });
+                if (const auto range = surface_info->get_synced_range())
+                    state.request_queue.push(*range);
             }
         }
 
         if (surface_info && surface_info->need_post_surface_sync) {
-            state.request_queue.push(PostSurfaceSyncRequest{ surface_info });
+            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
         }
 
         if (notif1.address || notif2.address) {

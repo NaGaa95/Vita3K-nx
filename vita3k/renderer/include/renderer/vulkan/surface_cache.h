@@ -23,12 +23,15 @@
 #include <util/containers.h>
 #include <vkutil/objects.h>
 
+#include <mutex>
 #include <optional>
 
 struct SwsContext;
 
 namespace renderer::vulkan {
 
+struct BufferSyncRequest;
+struct PostSurfaceSyncRequest;
 struct VKRenderTarget;
 struct VKState;
 struct Viewport;
@@ -97,6 +100,10 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // keeps this bigger entry, and write-back must not run past the bound surface.
     uint16_t bound_width = 0;
     uint16_t bound_height = 0;
+    // The part its last write-back copied, the only one to copy on to guest memory and to convert.
+    vk::Rect2D synced_rect;
+    // Raised when the surface is destroyed, which drops the conversions still queued for it.
+    uint32_t generation = 0;
     int32_t written_x0 = INT32_MAX;
     int32_t written_y0 = INT32_MAX;
     int32_t written_x1 = 0;
@@ -174,6 +181,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
 
     ColorSurfaceCacheInfo() = default;
     ~ColorSurfaceCacheInfo();
+
+    std::optional<BufferSyncRequest> get_synced_range() const;
 };
 
 struct DepthSurfaceView {
@@ -268,6 +277,9 @@ private:
     vk::Image transfer_source_image = nullptr;
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
+
+    // held by the wait thread while it converts a surface
+    std::mutex post_sync_mutex;
 
     VKRenderTarget *target = nullptr;
     ColorSurfaceCacheInfo *last_written_surface = nullptr;
@@ -368,10 +380,7 @@ public:
     ColorSurfaceCacheInfo *perform_surface_sync();
 
     // Called after the render has been done
-    void perform_post_surface_sync(const MemState &mem, ColorSurfaceCacheInfo *surface);
-#ifdef __SWITCH__
-    void perform_post_surface_sync_impl(const MemState &mem, ColorSurfaceCacheInfo *surface);
-#endif
+    void perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request);
 
     // destroy all framebuffers associated with render_target
     // (meaning their color or depth-stencil surface is not backed by memory)

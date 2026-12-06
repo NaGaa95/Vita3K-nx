@@ -235,7 +235,12 @@ struct SyncSignalRequest {
 struct ColorSurfaceCacheInfo;
 
 struct PostSurfaceSyncRequest {
+    explicit PostSurfaceSyncRequest(ColorSurfaceCacheInfo &surface);
+
     ColorSurfaceCacheInfo *cache_info;
+    // the surface can be destroyed or bound again before the conversion
+    uint32_t generation;
+    vk::Rect2D rect;
 };
 
 using CallbackRequestFunction = std::function<void()>;
