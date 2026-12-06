@@ -21,6 +21,7 @@
 
 #include <io/vfs.h>
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <string>
@@ -94,6 +95,10 @@ struct SavedataState {
     std::string list_title;
     uint32_t selected_save = 0;
     bool draw_info_window = false;
+
+    // sceSaveDataDialogFinish was called, the dialog finishes once it closed
+    bool finishing = false;
+    std::chrono::steady_clock::time_point finish_time;
 };
 
 struct NetcheckState {
@@ -113,6 +118,15 @@ struct DialogState {
     NetcheckState netcheck;
     TrophyState trophy;
     SavedataState savedata;
+
+    // Finishes the save data dialog once it had the time to close
+    void update_savedata_close() {
+        const std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (savedata.finishing && std::chrono::steady_clock::now() >= savedata.finish_time) {
+            savedata.finishing = false;
+            status = SCE_COMMON_DIALOG_STATUS_FINISHED;
+        }
+    }
 
     void deinit() {
         std::lock_guard<std::recursive_mutex> lock(mutex);

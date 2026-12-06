@@ -925,6 +925,7 @@ EXPORT(int, sceSaveDataDialogAbort) {
     }
 
     std::lock_guard<std::recursive_mutex> lock(emuenv.common_dialog.mutex);
+    emuenv.common_dialog.savedata.finishing = false;
     emuenv.common_dialog.savedata.bar_percent = 0;
     emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
     emuenv.common_dialog.savedata.button_id = SCE_SAVEDATA_DIALOG_BUTTON_ID_INVALID;
@@ -1299,12 +1300,15 @@ EXPORT(int, sceSaveDataDialogFinish, const SceSaveDataDialogFinishParam *finishP
     std::lock_guard<std::recursive_mutex> lock(emuenv.common_dialog.mutex);
     emuenv.common_dialog.savedata.bar_percent = 0;
     emuenv.common_dialog.substatus = SCE_COMMON_DIALOG_STATUS_RUNNING;
-    emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
+    // The dialog takes time to close. Some games need sceSaveDataDialogTerm to fail right after this call.
+    emuenv.common_dialog.savedata.finishing = true;
+    emuenv.common_dialog.savedata.finish_time = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
     return 0;
 }
 
 EXPORT(SceInt32, sceSaveDataDialogGetResult, SceSaveDataDialogResult *result) {
     TRACY_FUNC(sceSaveDataDialogGetResult, result);
+    emuenv.common_dialog.update_savedata_close();
     if (emuenv.common_dialog.type != SAVEDATA_DIALOG)
         return RET_ERROR(SCE_COMMON_DIALOG_ERROR_NOT_FINISHED);
 
@@ -1343,6 +1347,7 @@ EXPORT(SceInt32, sceSaveDataDialogGetResult, SceSaveDataDialogResult *result) {
 
 EXPORT(int, sceSaveDataDialogGetStatus) {
     TRACY_FUNC(sceSaveDataDialogGetStatus);
+    emuenv.common_dialog.update_savedata_close();
     if (emuenv.common_dialog.type != SAVEDATA_DIALOG)
         return SCE_COMMON_DIALOG_STATUS_NONE;
 
@@ -1351,6 +1356,7 @@ EXPORT(int, sceSaveDataDialogGetStatus) {
 
 EXPORT(int, sceSaveDataDialogGetSubStatus) {
     TRACY_FUNC(sceSaveDataDialogGetSubStatus);
+    emuenv.common_dialog.update_savedata_close();
     if (emuenv.common_dialog.type != SAVEDATA_DIALOG || emuenv.common_dialog.status != SCE_COMMON_DIALOG_STATUS_RUNNING) {
         return SCE_COMMON_DIALOG_STATUS_NONE;
     }
@@ -1559,6 +1565,8 @@ EXPORT(int, sceSaveDataDialogSubClose) {
     }
 
     std::lock_guard<std::recursive_mutex> lock(emuenv.common_dialog.mutex);
+    if (emuenv.common_dialog.savedata.finishing)
+        return 0;
     emuenv.common_dialog.substatus = SCE_COMMON_DIALOG_STATUS_FINISHED;
     emuenv.common_dialog.result = SCE_COMMON_DIALOG_RESULT_OK;
     emuenv.common_dialog.savedata.button_id = SCE_SAVEDATA_DIALOG_BUTTON_ID_INVALID;
@@ -1567,6 +1575,7 @@ EXPORT(int, sceSaveDataDialogSubClose) {
 
 EXPORT(int, sceSaveDataDialogTerm) {
     TRACY_FUNC(sceSaveDataDialogTerm);
+    emuenv.common_dialog.update_savedata_close();
     if (emuenv.common_dialog.type != SAVEDATA_DIALOG) {
         return RET_ERROR(SCE_COMMON_DIALOG_ERROR_NOT_IN_USE);
     }

@@ -179,6 +179,7 @@ bool common_dialog_overlay::poll_dialog(DialogState &dialog, int date_format, in
     m_sys_button = sys_button;
 
     std::lock_guard<std::recursive_mutex> lock(dialog.mutex);
+    dialog.update_savedata_close();
 
     if (m_dismissing) {
         if (!m_dismiss_fade_anim.active && !m_dismiss_scale_anim.active) {
@@ -199,7 +200,8 @@ bool common_dialog_overlay::poll_dialog(DialogState &dialog, int date_format, in
         return m_dismissing || visible; // keep active until dismiss completes
     }
 
-    if (dialog.status != SCE_COMMON_DIALOG_STATUS_RUNNING) {
+    const bool closing = dialog.type == SAVEDATA_DIALOG && dialog.savedata.finishing;
+    if (dialog.status != SCE_COMMON_DIALOG_STATUS_RUNNING || closing) {
         if (m_active_type != 0) {
             const bool is_card_dialog = (m_active_type == MESSAGE_DIALOG
                 || (m_active_type == SAVEDATA_DIALOG && !m_savedata_list_mode && !m_savedata_info_mode));
@@ -1513,6 +1515,8 @@ void common_dialog_overlay::on_button_pressed(pad_button button_press, bool is_a
         handle_message_input(button_press, *m_dialog);
         break;
     case SAVEDATA_DIALOG:
+        if (m_dialog->savedata.finishing)
+            break;
         if (m_savedata_info_mode)
             handle_savedata_info_input(button_press, *m_dialog);
         else if (m_savedata_list_mode)
