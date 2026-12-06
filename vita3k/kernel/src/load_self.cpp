@@ -461,6 +461,18 @@ static bool is_parameter_nid(uint32_t nid) {
     return nid == NID_PROCESS_PARAM || nid == NID_MODULE_INFO || nid == NID_SYSLYB || nid == NID_MODULE_START_THREAD_PARAM || nid == NID_MODULE_STOP_THREAD_PARAM;
 }
 
+// Drops the compiled code of rewritten words, those near each other at once
+static void invalidate_words(KernelState &kernel, std::vector<Address> &words) {
+    std::ranges::sort(words);
+    for (size_t first = 0; first < words.size();) {
+        size_t last = first;
+        while (last + 1 < words.size() && words[last + 1] - words[last] <= KiB(1))
+            last++;
+        kernel.invalidate_jit_cache(words[first], words[last] + sizeof(uint32_t) - words[first]);
+        first = last + 1;
+    }
+}
+
 // Relocates the references of every module that imports a variable to a new address
 static void relocate_var_imports(KernelState &kernel, MemState &mem, uint32_t nid, Address address) {
     auto range = kernel.var_binding_infos.equal_range(nid);
@@ -477,11 +489,13 @@ static void relocate_var_imports(KernelState &kernel, MemState &mem, uint32_t ni
             }
         }
 
-        // Variables are taken as never imported into executable code, so no JIT cache is invalidated
         if (!seg.empty()) {
-            if (!relocate(var_binding_info.entries, var_binding_info.size, seg, mem, true, address)) {
+            std::vector<Address> patched;
+            if (!relocate(var_binding_info.entries, var_binding_info.size, seg, mem, true, address, &patched)) {
                 LOG_ERROR("Failed to relocate late binding info");
             }
+            // The address is often part of instructions that can have run already
+            invalidate_words(kernel, patched);
         }
     }
 }
