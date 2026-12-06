@@ -21,6 +21,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <mem/functions.h>
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
 #include <renderer/functions.h>
@@ -304,7 +305,14 @@ COMMAND(handle_transfer_downscale) {
     dst->address = (dst->address.cast<uint8_t>() + dst->y * dst->stride + dst->x * pixel_bytes).cast<void>();
 
     // only rgb formats are supported by the PS Vita for downscaling
-    vulkan::CallbackRequestFunction downscale_operation = [&mem, src, dst]() {
+    vulkan::CallbackRequestFunction downscale_operation = [&mem, src, dst, pixel_bytes]() {
+        const uint64_t src_size = transfer_region_bytes(*src, pixel_bytes);
+        if (!is_valid_addr_range_size(mem, src->address.address(), src_size)
+            || !is_valid_addr_range_size(mem, dst->address.address(), transfer_region_bytes(*dst, pixel_bytes))) {
+            LOG_WARN_ONCE("Skipping a downscale outside of valid memory");
+            return;
+        }
+
         AVPixelFormat pixel_fmt = AV_PIX_FMT_NONE;
         switch (src->format) {
         case SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR:
@@ -324,12 +332,26 @@ COMMAND(handle_transfer_downscale) {
         uint8_t *dst_ptr = dst->address.cast<uint8_t>().get(mem);
 
         if (pixel_fmt != AV_PIX_FMT_NONE && src->stride > 0 && dst->stride > 0) {
+            // ffmpeg reads a little past the last row, which can be the end of the mapped memory
+            constexpr uint32_t overread = 64;
+            std::vector<uint8_t> padded_src;
+            const Ptr<uint8_t> last_read(static_cast<Address>(src->address.address() + src_size + overread - 1));
+            if (!last_read.valid(mem) || last_read.get(mem) != src_ptr + src_size + overread - 1) {
+                padded_src.resize(src_size + overread);
+                memcpy(padded_src.data(), src_ptr, src_size);
+                src_ptr = padded_src.data();
+            }
+
             // use ffmpeg with the avg filter
             SwsContext *ctx = sws_getContext(src->width, src->height, pixel_fmt, dst->width, dst->height, pixel_fmt, SWS_AREA, nullptr, nullptr, nullptr);
             if (ctx == nullptr) {
                 LOG_ERROR("Failed to get ffmpeg context for format 0x{:0X}", fmt::underlying(src->format));
             } else {
-                sws_scale(ctx, &src_ptr, &src->stride, 0, src->height, &dst_ptr, &dst->stride);
+                const uint8_t *const src_planes[4] = { src_ptr };
+                uint8_t *const dst_planes[4] = { dst_ptr };
+                const int src_strides[4] = { src->stride };
+                const int dst_strides[4] = { dst->stride };
+                sws_scale(ctx, src_planes, src_strides, 0, src->height, dst_planes, dst_strides);
                 sws_freeContext(ctx);
             }
 
