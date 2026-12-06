@@ -944,8 +944,12 @@ static bool display_queue_flip(EmuEnvState &emuenv, ThreadState &thread) {
     return true;
 }
 
+static constexpr std::uint32_t SCE_GXM_DEFERRED_CONTEXT_MINIMUM_BUFFER_SIZE = 1024;
+
 static Ptr<void> gxmRunDeferredMemoryCallback(KernelState &kernel, const MemState &mem, std::mutex &global_lock, std::uint32_t &return_size, Ptr<SceGxmDeferredContextCallback> callback, Ptr<void> userdata,
     const std::uint32_t size, const SceUID thread_id) {
+    // Leave room to align what is needed
+    const std::uint32_t min_size = std::max(SCE_GXM_DEFERRED_CONTEXT_MINIMUM_BUFFER_SIZE, size + 4);
     const std::lock_guard<std::mutex> guard(global_lock);
     // A context without the callback gets no memory
     if (!callback) {
@@ -955,13 +959,14 @@ static Ptr<void> gxmRunDeferredMemoryCallback(KernelState &kernel, const MemStat
 
     const ThreadStateRef thread = kernel.get_thread(thread_id);
     const Address final_size_addr = thread->cpu->stack_alloc(4);
+    *Ptr<std::uint32_t>(final_size_addr).get(mem) = 0;
 
-    const std::optional<uint32_t> result = thread->call_guest(callback.address(), { userdata.address(), size, final_size_addr });
+    const std::optional<uint32_t> result = thread->call_guest(callback.address(), { userdata.address(), min_size, final_size_addr });
     const std::uint32_t final_size = *Ptr<std::uint32_t>(final_size_addr).get(mem);
     thread->cpu->stack_free(4);
 
-    // A call the thread's or the app's end cut short gives no memory
-    if (!result) {
+    // A call the thread's or the app's end cut short gives no memory, and too little is no use
+    if (!result || !*result || final_size < min_size) {
         return_size = 0;
         return Ptr<void>();
     }
@@ -1140,10 +1145,9 @@ struct SceGxmContext {
                 state.vdm_buffer_size = 0;
             }
         } else {
-            constexpr uint32_t DEFAULT_SIZE = 1024;
-
+            // room for one entry at least
             Ptr<void> space = gxmRunDeferredMemoryCallback(kern, mem, callback_lock, actual_size, state.vdm_memory_callback,
-                state.memory_callback_userdata, DEFAULT_SIZE, thread_id);
+                state.memory_callback_userdata, 4, thread_id);
 
             if (!space) {
                 LOG_ERROR("VDM callback runs out of memory!");
@@ -1532,8 +1536,6 @@ static const uint8_t mask_gxp[] = {
 };
 // clang-format on
 
-static constexpr std::uint32_t DEFAULT_RING_SIZE = 4096;
-
 static VertexCacheHash hash_data(const void *data, size_t size) {
     auto hash = XXH3_64bits(data, size);
     return static_cast<VertexCacheHash>(hash);
@@ -1724,26 +1726,6 @@ EXPORT(int, sceGxmBeginCommandList, SceGxmContext *deferredContext) {
 
     // in case the same vdm buffer was used for two consecutive command lists
     deferredContext->alloc_space_start = deferredContext->alloc_space;
-
-    if (!deferredContext->state.vertex_ring_buffer) {
-        deferredContext->state.vertex_ring_buffer = gxmRunDeferredMemoryCallback(emuenv.kernel, emuenv.mem, emuenv.gxm.callback_lock, deferredContext->state.vertex_ring_buffer_size,
-            deferredContext->state.vertex_memory_callback, deferredContext->state.memory_callback_userdata, DEFAULT_RING_SIZE, thread_id);
-
-        if (!deferredContext->state.vertex_ring_buffer) {
-            return RET_ERROR(SCE_GXM_ERROR_RESERVE_FAILED);
-        }
-        deferredContext->state.vertex_ring_buffer_used = 0;
-    }
-
-    if (!deferredContext->state.fragment_ring_buffer) {
-        deferredContext->state.fragment_ring_buffer = gxmRunDeferredMemoryCallback(emuenv.kernel, emuenv.mem, emuenv.gxm.callback_lock, deferredContext->state.fragment_ring_buffer_size,
-            deferredContext->state.fragment_memory_callback, deferredContext->state.memory_callback_userdata, DEFAULT_RING_SIZE, thread_id);
-
-        if (!deferredContext->state.fragment_ring_buffer) {
-            return RET_ERROR(SCE_GXM_ERROR_RESERVE_FAILED);
-        }
-        deferredContext->state.fragment_ring_buffer_used = 0;
-    }
 
     // Set command allocate functions
     KernelState *kernel = &emuenv.kernel;
@@ -4048,14 +4030,15 @@ EXPORT(int, sceGxmReserveFragmentDefaultUniformBuffer, SceGxmContext *context, P
     if (next_used > context->state.fragment_ring_buffer_size) {
         if (context->state.type != SCE_GXM_CONTEXT_TYPE_IMMEDIATE) {
             context->state.fragment_ring_buffer = gxmRunDeferredMemoryCallback(emuenv.kernel, emuenv.mem, emuenv.gxm.callback_lock, context->state.fragment_ring_buffer_size,
-                context->state.fragment_memory_callback, context->state.memory_callback_userdata, DEFAULT_RING_SIZE, thread_id);
+                context->state.fragment_memory_callback, context->state.memory_callback_userdata, static_cast<uint32_t>(size), thread_id);
 
             if (!context->state.fragment_ring_buffer) {
                 return RET_ERROR(SCE_GXM_ERROR_RESERVE_FAILED);
             }
         }
 
-        context->state.fragment_ring_buffer_used = 0;
+        const Address ring_start = context->state.fragment_ring_buffer.address();
+        context->state.fragment_ring_buffer_used = align(ring_start, 4) - ring_start;
     }
 
     *uniformBuffer = context->state.fragment_ring_buffer.cast<uint8_t>() + static_cast<int32_t>(context->state.fragment_ring_buffer_used);
@@ -4093,14 +4076,15 @@ EXPORT(int, sceGxmReserveVertexDefaultUniformBuffer, SceGxmContext *context, Ptr
     if (next_used > context->state.vertex_ring_buffer_size) {
         if (context->state.type != SCE_GXM_CONTEXT_TYPE_IMMEDIATE) {
             context->state.vertex_ring_buffer = gxmRunDeferredMemoryCallback(emuenv.kernel, emuenv.mem, emuenv.gxm.callback_lock, context->state.vertex_ring_buffer_size,
-                context->state.vertex_memory_callback, context->state.memory_callback_userdata, DEFAULT_RING_SIZE, thread_id);
+                context->state.vertex_memory_callback, context->state.memory_callback_userdata, static_cast<uint32_t>(size), thread_id);
 
             if (!context->state.vertex_ring_buffer) {
                 return RET_ERROR(SCE_GXM_ERROR_RESERVE_FAILED);
             }
         }
 
-        context->state.vertex_ring_buffer_used = 0;
+        const Address ring_start = context->state.vertex_ring_buffer.address();
+        context->state.vertex_ring_buffer_used = align(ring_start, 4) - ring_start;
     }
 
     *uniformBuffer = context->state.vertex_ring_buffer.cast<uint8_t>() + static_cast<int32_t>(context->state.vertex_ring_buffer_used);
@@ -4239,8 +4223,6 @@ EXPORT(void, sceGxmSetCullMode, SceGxmContext *context, SceGxmCullMode mode) {
             renderer::set_cull_mode(*emuenv.renderer, context->renderer.get(), mode);
     }
 }
-
-static constexpr std::uint32_t SCE_GXM_DEFERRED_CONTEXT_MINIMUM_BUFFER_SIZE = 1024;
 
 EXPORT(int, sceGxmSetDeferredContextFragmentBuffer, SceGxmContext *deferredContext, Ptr<void> mem, uint32_t size) {
     TRACY_FUNC(sceGxmSetDeferredContextFragmentBuffer, deferredContext, mem, size);
