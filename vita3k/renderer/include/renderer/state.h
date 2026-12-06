@@ -105,6 +105,9 @@ struct State {
     bool fullscreen_hd_res_pixel_perfect;
     bool fullscreen = false;
 
+    // The rectangle a frame of the given aspect fills in a drawable of width by height
+    DisplayRect display_rect(float aspect, uint32_t width, uint32_t height) const;
+
     Context *context;
 
     GXPPtrMap gxp_ptr_map;
@@ -131,15 +134,22 @@ struct State {
     std::atomic<float> fsr_sharpness{ 0.2f };
 
     std::unique_ptr<std::thread> render_thread;
+    // Set by the render loop itself, so that other threads can tell whether they are on it without
+    // reading render_thread, which is assigned after the loop starts
+    std::atomic<std::thread::id> render_thread_id{};
     std::atomic<bool> render_abort{ false };
     // Set when the Vulkan device is lost (GPU fault). No further frame can
     // be produced; the frontend closes the session cleanly instead of letting
     // the failed submit unwind into std::terminate.
     std::atomic<bool> device_lost{ false };
+    // work that needs the render thread's GL context, requested from other threads
+    std::mutex render_tasks_mutex;
+    std::vector<std::function<void()>> render_tasks;
+    // lets the batch loop hand over to the render loop, which runs the tasks
+    std::atomic<bool> render_tasks_pending{ false };
 
     std::vector<ShadersHash> precompile_queue;
     bool precompile_requested = false;
-    std::atomic<bool> precompile_complete{ false };
     int precompile_progress = 0;
     int precompile_total = 0;
     std::string precompile_bg_path;

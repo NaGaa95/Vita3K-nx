@@ -277,6 +277,7 @@ bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, cons
         state = std::make_unique<gl::GLState>();
         state->frame = &frame;
         state->init_paths(root_paths);
+        state->sys_lang = config.current_config.sys_lang;
         if (!gl::create(state, config))
             return false;
         break;
@@ -285,6 +286,7 @@ bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, cons
         state = std::make_unique<vulkan::VKState>(config.current_config.gpu_idx);
         state->frame = &frame;
         state->init_paths(root_paths);
+        state->sys_lang = config.current_config.sys_lang;
         if (!vulkan::create(state, config))
             return false;
         break;

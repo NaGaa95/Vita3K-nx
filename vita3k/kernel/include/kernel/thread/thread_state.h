@@ -112,7 +112,7 @@ private:
 
 public:
     // The thread's place in the queue of the object it waits on
-    IntrusiveLink<ThreadState> wait_link;
+    WaitNode wait_node{ *this };
 
     // Fixed when the thread is created
     const SceUID id;
@@ -136,8 +136,6 @@ public:
     // The thread's current wait, guarded by the lock of the object it waits on
     // What it asked for, which the wakers read. Only queueing the thread sets it.
     const WaitRequest &wait_request() const { return request; }
-    // Its priority when it was queued or last requeued
-    int queued_priority = 0;
 
     // The NID of the import the thread is in, 0 while it runs guest code
     std::atomic<uint32_t> current_import_nid{ 0 };
@@ -283,6 +281,8 @@ private:
     friend class Waitable;
     friend class RegisterCallback;
     friend class Mutex;
+    friend class Event;
+    friend struct MultipleEventWait;
 
     WaitRequest request;
 
@@ -472,9 +472,10 @@ private:
 };
 
 ThreadState *Waitable::find_waiter(std::predicate<ThreadState &> auto pick) {
-    for (ThreadState &thread : waiters) {
-        if (pick(thread))
-            return &thread;
+    // The entries of multiple event waits are no thread's own wait
+    for (WaitNode &node : waiters) {
+        if (!node.multiple && pick(node.thread))
+            return &node.thread;
     }
     return nullptr;
 }
@@ -482,10 +483,10 @@ ThreadState *Waitable::find_waiter(std::predicate<ThreadState &> auto pick) {
 std::size_t Waitable::wake_all_if(std::predicate<ThreadState &> auto pick, SceInt32 result) {
     std::size_t woken = 0;
     for (auto it = waiters.begin(); it != waiters.end();) {
-        ThreadState &thread = *it++;
-        if (!pick(thread))
+        WaitNode &node = *it++;
+        if (node.multiple || !pick(node.thread))
             continue;
-        wake_waiter(thread, result);
+        wake_waiter(node.thread, result);
         ++woken;
     }
     return woken;

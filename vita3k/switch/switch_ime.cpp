@@ -159,8 +159,8 @@ bool process_pending_request(EmuEnvState &emuenv) {
             std::lock_guard<std::mutex> lock(emuenv.ime.mutex);
             if (emuenv.ime.state) {
                 replace_ime_text(emuenv.ime, std::move(text), snapshot.max_length);
-                emuenv.ime.event_id = SCE_IME_EVENT_UPDATE_TEXT;
-                emuenv.ime.queued_event_id = SCE_IME_EVENT_PRESS_ENTER;
+                emuenv.ime.events.push_back(SCE_IME_EVENT_UPDATE_TEXT);
+                emuenv.ime.events.push_back(SCE_IME_EVENT_PRESS_ENTER);
             }
         }
     } else if (snapshot.dialog) {
@@ -171,8 +171,7 @@ bool process_pending_request(EmuEnvState &emuenv) {
     } else {
         std::lock_guard<std::mutex> lock(emuenv.ime.mutex);
         if (emuenv.ime.state) {
-            emuenv.ime.event_id = SCE_IME_EVENT_PRESS_CLOSE;
-            emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
+            emuenv.ime.events.push_back(SCE_IME_EVENT_PRESS_CLOSE);
         }
     }
 

@@ -215,6 +215,10 @@ static size_t process_batches_until_display(renderer::State &state, const Featur
         if (state.async_flip_requested.load(std::memory_order_relaxed))
             return batches_processed;
 
+        // a request of another thread, such as a screenshot, waits for the render loop
+        if (state.render_tasks_pending.load(std::memory_order_relaxed))
+            return batches_processed;
+
         if (state.has_pending_readbacks()) {
             state.complete_readbacks(mem, false);
             // nothing else to do, so waiting for the GPU costs nothing
@@ -284,10 +288,28 @@ void reset_command_list(CommandList &command_list) {
     command_list.last = nullptr;
 }
 
+// Requests of other threads that need the GL context of the render thread, such as screenshots
+static void run_render_tasks(renderer::State &state) {
+    std::vector<std::function<void()>> tasks;
+    {
+        std::lock_guard<std::mutex> guard(state.render_tasks_mutex);
+        tasks.swap(state.render_tasks);
+        state.render_tasks_pending = false;
+    }
+    for (auto &task : tasks)
+        task();
+}
+
 static void render_loop(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
     // Rendering is sustained work, so use core 3's preemptive priority rather
     // than the higher priorities reserved for short hardware helper threads.
     switch_pin_to_hardware_priority("render thread", 63);
+    state.render_thread_id = std::this_thread::get_id();
+    // the loop has several ways out
+    struct ClearThreadId {
+        renderer::State &state;
+        ~ClearThreadId() { state.render_thread_id = std::thread::id(); }
+    } clear_thread_id{ state };
 
     if (state.precompile_requested) {
         // Compiling the shader cache is CPU bound and only ever draws a progress
@@ -314,6 +336,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
 
             state.precompile_shader(state.precompile_queue[i]);
             state.precompile_progress = i + 1;
+            run_render_tasks(state);
 
             if (progress_overlay) {
                 progress_overlay->set_progress(i + 1, total);
@@ -333,8 +356,6 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             state.render_frame(display, gxm, mem);
             state.swap_window();
         }
-
-        state.precompile_complete.store(true, std::memory_order_release);
     }
 
     if (!state.precompile_requested
@@ -375,6 +396,8 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
 
             if (state.render_abort.load(std::memory_order_relaxed))
                 break;
+
+            run_render_tasks(state);
 
             if (state.overlay_manager) {
                 auto precompile = state.overlay_manager->get<overlay::shader_precompile_progress>();
@@ -468,6 +491,7 @@ void stop_render_thread(State &state) {
     if (state.render_thread && state.render_thread->joinable())
         state.render_thread->join();
     state.render_thread.reset();
+    state.render_thread_id = std::thread::id();
 
     // lists that were never processed still own the payloads of their commands
     auto pending = state.command_buffer_queue.take_all();

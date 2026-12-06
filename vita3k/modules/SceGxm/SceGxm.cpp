@@ -1724,6 +1724,10 @@ EXPORT(int, sceGxmBeginCommandList, SceGxmContext *deferredContext) {
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_COMMAND_LIST);
     }
 
+    // Completed lists still reference their uniform ranges. Keep allocating after
+    // them until the caller binds a new buffer or a memory callback replaces it.
+    // Rewinding here lets a later list overwrite uniforms before it is rendered.
+
     // a previous call may have failed after allocating the list
     delete deferredContext->curr_command_list;
     deferredContext->curr_command_list = new SceGxmCommandList();
@@ -2449,7 +2453,6 @@ EXPORT(int, sceGxmDisplayQueueAddEntry, Ptr<SceGxmSyncObject> oldBuffer, Ptr<Sce
     oldBufferSync->last_display = ++oldBufferSync->timestamp_ahead;
     if (oldBufferSync != newBufferSync)
         newBufferSync->last_display = ++newBufferSync->timestamp_ahead;
-    emuenv.gxm.last_display_global = emuenv.gxm.global_timestamp.fetch_add(1, std::memory_order_relaxed);
 
     memcpy(Ptr<uint8_t>(entry.callback_data).get(emuenv.mem), callbackData.get(emuenv.mem), queue.callback_data_size);
     queue.write_index++;
@@ -2941,7 +2944,6 @@ EXPORT(int, sceGxmEndScene, SceGxmContext *context, SceGxmNotification *vertexNo
     if (context->state.fragment_sync_object) {
         SceGxmSyncObject *sync = context->state.fragment_sync_object.get(mem);
         uint32_t cmd_timestamp = ++sync->timestamp_ahead;
-        sync->last_operation_global = emuenv.gxm.global_timestamp.fetch_add(1, std::memory_order_relaxed);
 
         renderer::add_command(context->renderer.get(), renderer::CommandOpcode::SignalSyncObject,
             nullptr, context->state.fragment_sync_object, cmd_timestamp);
@@ -3213,23 +3215,29 @@ static int display_queue_create(EmuEnvState &emuenv, SceUID thread_id, uint32_t 
     return 0;
 }
 
-// Lets the display queue thread flip what is left, waits for its end and frees the queue
-static void display_queue_destroy(EmuEnvState &emuenv, SceUID thread_id) {
+// Lets the display queue thread flip what is left, waits for its end and frees the queue. Returns the
+// error of the wait, and the queue stays if the wait fails.
+static int display_queue_destroy(EmuEnvState &emuenv, SceUID thread_id) {
     DisplayQueue &queue = emuenv.gxm.display_queue;
     queue.exit = true;
     set_event_flag(emuenv.kernel, queue.ready_event, 1);
     // A caller that ends before the thread leaves the queue to the thread
     const ThreadStateRef worker = emuenv.kernel.get_thread(queue.thread);
-    if (worker && worker->wait_for_thread_end(*emuenv.kernel.get_thread(thread_id), nullptr, nullptr, false) != SCE_KERNEL_OK)
-        return;
+    if (worker) {
+        if (const int err = worker->wait_for_thread_end(*emuenv.kernel.get_thread(thread_id), nullptr, nullptr, false))
+            return err;
+    }
     emuenv.kernel.objects.remove<EventFlag>(queue.complete_event, thread_id);
     emuenv.kernel.objects.remove<EventFlag>(queue.ready_event, thread_id);
     free(emuenv.mem, queue.callback_data);
     queue.thread = 0;
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceGxmInitialize, const SceGxmInitializeParams *params) {
     TRACY_FUNC(sceGxmInitialize, params);
+    if (emuenv.gxm.initialized)
+        return RET_ERROR(SCE_GXM_ERROR_ALREADY_INITIALIZED);
     if (!params) {
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
     }
@@ -3247,14 +3255,29 @@ EXPORT(int, sceGxmInitialize, const SceGxmInitializeParams *params) {
         return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
     }
 
+    // Set before the display queue thread starts, so a second initialize meanwhile is refused
+    emuenv.gxm.initialized = true;
     emuenv.gxm.params = *params;
+    // The region is allocated once and kept after a terminate, so a notification write the renderer
+    // still has queued never lands in freed memory
+    if (!emuenv.gxm.notification_region)
+        emuenv.gxm.notification_region = Ptr<uint32_t>(alloc(emuenv.mem, MiB(1), "SceGxmNotificationRegion"));
+    if (!emuenv.gxm.notification_region) {
+        emuenv.gxm.initialized = false;
+        return RET_ERROR(SCE_GXM_ERROR_OUT_OF_MEMORY);
+    }
+    {
+        // Under the lock the renderer writes notifications with
+        const std::lock_guard<std::mutex> lock(emuenv.renderer->notification_mutex);
+        memset(emuenv.gxm.notification_region.get(emuenv.mem), 0, MiB(1));
+    }
     // Without a callback there is no display queue
     if (params->displayQueueCallback) {
-        if (const int error = display_queue_create(emuenv, thread_id, params->displayQueueMaxPendingCount, params->displayQueueCallback.address(), params->displayQueueCallbackDataSize))
+        if (const int error = display_queue_create(emuenv, thread_id, params->displayQueueMaxPendingCount, params->displayQueueCallback.address(), params->displayQueueCallbackDataSize)) {
+            emuenv.gxm.initialized = false;
             return RET_ERROR(error);
+        }
     }
-    emuenv.gxm.notification_region = Ptr<uint32_t>(alloc(emuenv.mem, MiB(1), "SceGxmNotificationRegion"));
-    memset(emuenv.gxm.notification_region.get(emuenv.mem), 0, MiB(1));
     return 0;
 }
 
@@ -5341,12 +5364,18 @@ EXPORT(int, sceGxmSyncObjectDestroy, Ptr<SceGxmSyncObject> syncObject) {
 
 EXPORT(int, sceGxmTerminate) {
     TRACY_FUNC(sceGxmTerminate);
+    if (!emuenv.gxm.initialized)
+        return RET_ERROR(SCE_GXM_ERROR_UNINITIALIZED);
+    // A terminate stopped while the queue thread ends leaves libgxm initialized, so the queue isn't
+    // reset while its thread still runs
     if (emuenv.gxm.display_queue.thread) {
         guest_sched_release_for_block();
-        display_queue_destroy(emuenv, thread_id);
+        if (const int err = display_queue_destroy(emuenv, thread_id))
+            return err;
     }
     gxm::destroy_all_contexts(emuenv, false);
     gxm::destroy_all_render_targets(emuenv, false);
+    emuenv.gxm.initialized = false;
     return 0;
 }
 
@@ -5979,7 +6008,6 @@ EXPORT(int, sceGxmTransferCopy, uint32_t width, uint32_t height, uint32_t colorK
             syncObject, sync->last_display.load());
 
         cmd_timestamp = ++sync->timestamp_ahead;
-        sync->last_operation_global = emuenv.gxm.global_timestamp.fetch_add(1, std::memory_order_relaxed);
     }
 
     // needed, otherwise the command is not big enough
@@ -6041,7 +6069,6 @@ EXPORT(int, sceGxmTransferDownscale, SceGxmTransferFormat srcFormat, Ptr<void> s
             syncObject, sync->last_display.load());
 
         cmd_timestamp = ++sync->timestamp_ahead;
-        sync->last_operation_global = emuenv.gxm.global_timestamp.fetch_add(1, std::memory_order_relaxed);
     }
 
     SceGxmTransferImage *src = new SceGxmTransferImage;
@@ -6096,7 +6123,6 @@ EXPORT(int, sceGxmTransferFill, uint32_t fillColor, SceGxmTransferFormat destFor
             syncObject, sync->last_display.load());
 
         cmd_timestamp = ++sync->timestamp_ahead;
-        sync->last_operation_global = emuenv.gxm.global_timestamp.fetch_add(1, std::memory_order_relaxed);
     }
 
     SceGxmTransferImage *dest = new SceGxmTransferImage;

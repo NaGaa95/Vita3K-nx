@@ -56,8 +56,6 @@ struct DisplayState {
 
     std::unique_ptr<std::thread> vblank_thread;
     std::atomic<bool> abort{ false };
-    std::atomic<bool> imgui_render{ true };
-    std::atomic<bool> fullscreen{ false };
     std::atomic<std::uint64_t> vblank_count{ 0 };
     // The UID of the kernel's event pulsed at each vblank, which the display waits wait on and the
     // vblank start callbacks are registered to
@@ -70,6 +68,8 @@ struct DisplayState {
     std::atomic<int> host_refresh_rate{ 60 };
     // the rate the vblank thread is running at right now, in Hz
     std::atomic<int> active_vblank_rate{ 60 };
+    // The vblank the last set framebuffer is shown from, the current one for an immediate set and the
+    // next one for a set for the next frame
     std::atomic<uint64_t> last_setframe_vblank_count = 0;
 
     void deinit(KernelState &kernel);

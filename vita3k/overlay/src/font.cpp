@@ -22,6 +22,7 @@
 
 #include <util/fs.h>
 #include <util/log.h>
+#include <util/system.h>
 
 #define STB_RECT_PACK_IMPLEMENTATION
 #include <stb_rect_pack.h>
@@ -195,12 +196,19 @@ glyph_load_setup font::get_glyph_files(language_class class_) const {
         result.font_names.clear();
 
         // Vita firmware fonts first
+        // When the system language is Chinese, the Chinese fonts should be loaded before the Japanese fonts
+        // So that the CJK characters can be displayed in Chinese glyphs
+        const auto sys_lang = static_cast<SceSystemParamLang>(fontmgr::get_system_lang());
+        const bool is_chinese = (sys_lang == SCE_SYSTEM_PARAM_LANG_CHINESE_T) || (sys_lang == SCE_SYSTEM_PARAM_LANG_CHINESE_S);
         if (bold) {
             result.font_names.emplace_back("jpn2.pvf");
-            result.font_names.emplace_back("cn1.pvf");
         }
         result.font_names.emplace_back("jpn0.pvf");
-        result.font_names.emplace_back("cn0.pvf");
+        if (is_chinese) {
+            result.font_names.emplace(result.font_names.begin(), "cn0.pvf");
+        } else {
+            result.font_names.emplace_back("cn0.pvf");
+        }
 
         // Known system fonts
         result.font_names.emplace_back("Yu Gothic.ttf");

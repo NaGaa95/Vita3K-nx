@@ -144,6 +144,12 @@ GLenum GLTextureCache::linear_to_srgb(const GLenum format) const {
         break;
     case GL_COMPRESSED_RGB8_ETC2:
         return GL_COMPRESSED_SRGB8_ETC2;
+#define ASTC_FMT(b_x, b_y)                      \
+    case GL_COMPRESSED_RGBA_ASTC_##b_x##x##b_y: \
+        return GL_COMPRESSED_SRGB8_ALPHA8_ASTC_##b_x##x##b_y;
+
+#include "../texture/astc_formats.inc"
+#undef ASTC_FMT
     default:
         // the formats with an sRGB version in core OpenGL or in the S3TC, BPTC and ASTC extensions
         if (const GLenum srgb = texture::linear_to_srgb(format); srgb != format)

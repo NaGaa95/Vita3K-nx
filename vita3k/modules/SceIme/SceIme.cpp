@@ -45,8 +45,10 @@ EXPORT(void, SceImeEventHandler, Ptr<void> arg, const SceImeEvent *e) {
 EXPORT(SceInt32, sceImeClose) {
     TRACY_FUNC(sceImeClose);
     emuenv.ime.state = false;
-    emuenv.ime.event_id = SCE_IME_EVENT_OPEN;
-    emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
+    {
+        std::lock_guard lock(emuenv.ime.mutex);
+        emuenv.ime.events.clear();
+    }
 
     if (emuenv.ime.param.inputTextBuffer.address())
         free(emuenv.mem, emuenv.ime.param.inputTextBuffer.address());
@@ -93,9 +95,8 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     else
         emuenv.ime.caps_level = 1;
 
-    emuenv.ime.event_id = SCE_IME_EVENT_OPEN;
-    emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
-    emuenv.ime.open_event_pending = true;
+    emuenv.ime.events.clear();
+    emuenv.ime.events.push_back(SCE_IME_EVENT_OPEN);
     emuenv.ime.state = true;
 
 #if defined(__ANDROID__) || defined(__SWITCH__)
@@ -122,7 +123,7 @@ EXPORT(SceInt32, sceImeSetCaret, const SceImeCaret *caret) {
     std::lock_guard lock(emuenv.ime.mutex);
     emuenv.ime.caretIndex = caret->index;
     emuenv.ime.edit_text.caretIndex = caret->index;
-    emuenv.ime.queue_event(SCE_IME_EVENT_UPDATE_CARET);
+    emuenv.ime.events.push_back(SCE_IME_EVENT_UPDATE_CARET);
 
     return 0;
 }
@@ -138,7 +139,7 @@ EXPORT(SceInt32, sceImeSetPreeditGeometry, const SceImePreeditGeometry *preedit)
     emuenv.ime.preedit_rect.x = preedit->x;
     emuenv.ime.preedit_rect.y = preedit->y;
     emuenv.ime.preedit_rect.height = preedit->height;
-    emuenv.ime.queue_event(SCE_IME_EVENT_CHANGE_SIZE);
+    emuenv.ime.events.push_back(SCE_IME_EVENT_CHANGE_SIZE);
 
     return 0;
 }
@@ -171,7 +172,7 @@ EXPORT(SceInt32, sceImeSetText, const SceWChar16 *text, SceUInt32 length) {
     emuenv.ime.edit_text.preeditLength = 0;
     emuenv.ime.edit_text.editIndex = 0;
     emuenv.ime.edit_text.editLengthChange = 0;
-    emuenv.ime.queue_event(SCE_IME_EVENT_UPDATE_TEXT);
+    emuenv.ime.events.push_back(SCE_IME_EVENT_UPDATE_TEXT);
 
     return 0;
 }
@@ -183,7 +184,7 @@ EXPORT(SceInt32, sceImeUpdate) {
 
     // Copied under the lock, which is released before the game's handler runs:
     // the handler may call the setters above, which take it.
-    uint32_t event_id;
+    std::deque<ImeEvent> events;
     SceImeEditText text{};
     SceImeRect rect{};
     std::u16string str;
@@ -191,16 +192,9 @@ EXPORT(SceInt32, sceImeUpdate) {
     uint32_t max_length = 0;
     {
         std::lock_guard lock(emuenv.ime.mutex);
-        if (emuenv.ime.open_event_pending) {
-            event_id = SCE_IME_EVENT_OPEN;
-            emuenv.ime.open_event_pending = false;
-        } else if (emuenv.ime.event_id == SCE_IME_EVENT_OPEN) {
+        if (emuenv.ime.events.empty())
             return 0;
-        } else {
-            event_id = emuenv.ime.event_id;
-            emuenv.ime.event_id = emuenv.ime.queued_event_id;
-            emuenv.ime.queued_event_id = SCE_IME_EVENT_OPEN;
-        }
+        events.swap(emuenv.ime.events);
         text = emuenv.ime.edit_text;
         rect = emuenv.ime.preedit_rect;
         str = emuenv.ime.str;
@@ -215,27 +209,27 @@ EXPORT(SceInt32, sceImeUpdate) {
         game_text[count] = 0;
     }
 
-    Ptr<SceImeEvent> event = Ptr<SceImeEvent>(alloc(emuenv.mem, sizeof(SceImeEvent), "ime_event"));
-    SceImeEvent *e = event.get(emuenv.mem);
-    if (!e)
-        return RET_ERROR(SCE_IME_ERROR_NO_MEMORY);
-    memset(e, 0, sizeof(*e));
-    e->id = event_id;
-    switch (event_id) {
-    case SCE_IME_EVENT_OPEN:
-        break;
-    case SCE_IME_EVENT_UPDATE_CARET:
-        e->param.caretIndex = caret;
-        break;
-    case SCE_IME_EVENT_CHANGE_SIZE:
-        e->param.rect = rect;
-        break;
-    default:
-        e->param.text = text;
-        break;
+    for (const ImeEvent id : events) {
+        SceImeEvent e{};
+        e.id = id;
+        switch (id) {
+        case SCE_IME_EVENT_OPEN:
+            break;
+        case SCE_IME_EVENT_UPDATE_CARET:
+            e.param.caretIndex = caret;
+            break;
+        case SCE_IME_EVENT_CHANGE_SIZE:
+            e.param.rect = rect;
+            break;
+        default:
+            e.param.text = text;
+            break;
+        }
+        CALL_EXPORT(SceImeEventHandler, emuenv.ime.param.arg, &e);
+        // the handler can close the IME
+        if (!emuenv.ime.state)
+            break;
     }
-    CALL_EXPORT(SceImeEventHandler, emuenv.ime.param.arg, e);
-    free(emuenv.mem, event.address());
 
     return 0;
 }
