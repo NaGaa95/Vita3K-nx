@@ -74,7 +74,6 @@ void PlayerModule::on_state_change(const MemState &mem, ModuleData &data, const 
 }
 
 void PlayerModule::on_param_change(const MemState &mem, ModuleData &data) {
-    PlayerLogicalState *logical = data.get_logical_state<PlayerLogicalState>();
     const SceNgsPlayerParams *old_params = reinterpret_cast<SceNgsPlayerParams *>(data.last_info.data());
     SceNgsPlayerParams *new_params = static_cast<SceNgsPlayerParams *>(data.info.data.get(mem));
 
@@ -97,14 +96,6 @@ void PlayerModule::on_param_change(const MemState &mem, ModuleData &data) {
         if (is_invalid_playback_value(new_params->playback_frequency, 192000.f)) {
             new_params->playback_frequency = 48000.f;
         }
-    }
-
-    // if playback scaling changed, reset the rate resampler
-    if (old_params->playback_frequency != new_params->playback_frequency || old_params->playback_scalar != new_params->playback_scalar) {
-        ADPCMHistory hist_empty{};
-        std::fill_n(logical->adpcm_history, SCE_NGS_PLAYER_MAX_PCM_CHANNELS, hist_empty);
-
-        logical->rate_resampler.reset();
     }
 }
 
