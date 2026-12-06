@@ -212,6 +212,7 @@ EXPORT(int, sceMotionResetExt) {
 
 EXPORT(int, sceMotionRotateYaw, const float radians) {
     TRACY_FUNC(sceMotionRotateYaw, radians);
+    std::lock_guard<std::mutex> guard(emuenv.motion.mutex);
     emuenv.motion.motion_data.RotateYaw(radians);
     return SCE_MOTION_OK;
 }
