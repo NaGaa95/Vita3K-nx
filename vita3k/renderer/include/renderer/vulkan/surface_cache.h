@@ -204,7 +204,9 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     int32_t memory_height;
     // stride in samples
     uint32_t stride_samples;
-    SceGxmMultisampleMode multisample_mode;
+    // samples in memory for each texel of the image
+    uint32_t samples_per_texel_x = 1;
+    uint32_t samples_per_texel_y = 1;
 
     bool depth_content_stored = true;
     Address last_scene_color_addr = 0;

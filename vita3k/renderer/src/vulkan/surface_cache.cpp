@@ -1553,11 +1553,17 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
 
     const SurfaceTiling tiling = (depth_stencil->get_type() == SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR) ? SurfaceTiling::Linear : SurfaceTiling::Tiled;
 
-    // check if MSAA is used, the depth buffer is never downscaled
-    if (target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
-        memory_height *= 2;
-    if (target->multisample_mode == SCE_GXM_MULTISAMPLE_4X)
-        memory_width *= 2;
+    // the depth buffer is never downscaled, and without downscaling the target already has the size in samples
+    uint32_t samples_per_texel_x = 1;
+    uint32_t samples_per_texel_y = 1;
+    if (static_cast<VKContext *>(state.context)->record.color_surface.downscale) {
+        if (target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
+            samples_per_texel_y = 2;
+        if (target->multisample_mode == SCE_GXM_MULTISAMPLE_4X)
+            samples_per_texel_x = 2;
+    }
+    memory_width *= samples_per_texel_x;
+    memory_height *= samples_per_texel_y;
 
     const bool is_stencil_only = depth_stencil->depth_data.address() == 0;
     DepthStencilSurfaceCacheInfo *cached_info = nullptr;
@@ -1680,7 +1686,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     cached_info->surface = *depth_stencil;
     cached_info->memory_width = memory_width;
     cached_info->memory_height = memory_height;
-    cached_info->multisample_mode = target->multisample_mode;
+    cached_info->samples_per_texel_x = samples_per_texel_x;
+    cached_info->samples_per_texel_y = samples_per_texel_y;
     cached_info->stride_samples = depth_stencil->get_stride();
     cached_info->tiling = tiling;
     cached_info->depth_content_stored = true;
@@ -1907,10 +1914,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
     ds_surface_queue.set_as_mru(found_info);
 
     // take MSAA into account
-    if (cached_info.multisample_mode != SCE_GXM_MULTISAMPLE_NONE)
-        height /= 2;
-    if (cached_info.multisample_mode == SCE_GXM_MULTISAMPLE_4X)
-        width /= 2;
+    width /= cached_info.samples_per_texel_x;
+    height /= cached_info.samples_per_texel_y;
 
     const bool is_stencil = can_be_stencil;
 
@@ -2027,8 +2032,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
     VKContext *context = reinterpret_cast<VKContext *>(state.context);
     vk::CommandBuffer cmd_buffer = context->prerender_cmd;
 
-    delta_row_samples *= state.res_multiplier;
-    delta_col_samples *= state.res_multiplier;
+    delta_row_samples = static_cast<uint32_t>(delta_row_samples * state.res_multiplier) / cached_info.samples_per_texel_y;
+    delta_col_samples = static_cast<uint32_t>(delta_col_samples * state.res_multiplier) / cached_info.samples_per_texel_x;
 
     read_only.depth_view.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst, vkutil::ds_subresource_range);
 
