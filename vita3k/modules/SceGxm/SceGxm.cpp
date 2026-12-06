@@ -2231,6 +2231,15 @@ EXPORT(int, sceGxmCreateDeferredContext, SceGxmDeferredContextParams *params, Pt
     ctx->state.vdm_memory_callback = params->vdmCallback;
     ctx->state.memory_callback_userdata = params->userData;
 
+    // The context can come with its first buffers, the callbacks then only give the next ones.
+    const auto set_buffer = [](Ptr<void> &buffer, uint32_t &buffer_size, const Ptr<void> mem, const uint32_t size) {
+        buffer = size ? mem : Ptr<void>();
+        buffer_size = mem ? size : 0;
+    };
+    set_buffer(ctx->state.vdm_buffer, ctx->state.vdm_buffer_size, params->vdmBufferMem, params->vdmBufferMemSize);
+    set_buffer(ctx->state.vertex_ring_buffer, ctx->state.vertex_ring_buffer_size, params->vertexBufferMem, params->vertexBufferMemSize);
+    set_buffer(ctx->state.fragment_ring_buffer, ctx->state.fragment_ring_buffer_size, params->fragmentBufferMem, params->fragmentBufferMemSize);
+
     ctx->state.type = SCE_GXM_CONTEXT_TYPE_DEFERRED;
 
     // Create a generic context. This is only used for storing command list
