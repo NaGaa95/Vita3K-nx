@@ -31,6 +31,18 @@ namespace ngs {
 SwrContext *Atrac9Module::swr_mono_to_stereo = nullptr;
 SwrContext *Atrac9Module::swr_stereo = nullptr;
 
+// Returns the first buffer with data in the chain that starts after an empty one, or -1.
+static int32_t next_buffer_with_data(const SceNgsAT9Params &params, int32_t index) {
+    for (int visited = 0; visited < SCE_NGS_AT9_MAX_BUFFER_PARAMS; visited++) {
+        index = params.buffer_params[index].next_buffer_index;
+        if (index < 0 || index >= SCE_NGS_AT9_MAX_BUFFER_PARAMS)
+            break;
+        if (params.buffer_params[index].buffer && params.buffer_params[index].bytes_count > 0)
+            return index;
+    }
+    return -1;
+}
+
 std::unique_ptr<ModuleLogicalState> Atrac9Module::create_logical_state() const {
     return std::make_unique<Atrac9LogicalState>();
 }
@@ -314,9 +326,16 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
             is_finished = true;
             break;
         }
-        // Wait for publication without wrapping an empty buffer or ending its chain.
-        if (!current_bufparam.buffer || current_bufparam.bytes_count <= 0)
-            break;
+        if (!current_bufparam.buffer || current_bufparam.bytes_count <= 0) {
+            const int32_t next_buffer = next_buffer_with_data(*params, state->current_buffer);
+            // Wait for publication without wrapping an empty buffer or ending its chain.
+            if (next_buffer == -1)
+                break;
+            state->current_buffer = next_buffer;
+            state->current_byte_position_in_buffer = 0;
+            logical->current_loop_count = 0;
+            continue;
+        }
         // Without a valid configuration no data is ever decoded.
         if ((params->config_data & 0xFF) != 0xFE)
             break;
