@@ -30,6 +30,7 @@
 #include <span>
 #include <stack>
 #include <string_view>
+#include <unordered_set>
 #if defined(__x86_64__) && !defined(__APPLE__)
 #include <xxh_x86dispatch.h>
 #else
@@ -976,6 +977,10 @@ static Ptr<void> gxmRunDeferredMemoryCallback(KernelState &kernel, const MemStat
 
 struct SceGxmCommandList;
 
+// The command lists that were recorded and not overwritten since
+static std::mutex live_command_lists_mutex;
+static std::unordered_set<const renderer::CommandList *> live_command_lists;
+
 // Represent the data range in the vita memory that is taken by a command list
 // If the command list goes through multiple vdm buffers there will be multiple command ranges
 struct CommandListRange {
@@ -1046,29 +1051,24 @@ struct SceGxmContext {
     void free_command_list(SceGxmCommandList *command_list) {
         assert(command_list->list);
 
+        {
+            const std::lock_guard<std::mutex> guard(live_command_lists_mutex);
+            live_command_lists.erase(command_list->list);
+        }
+
         // command list has been overwritten, free the memory
         // everything except the command_list except was allocated using malloc
         renderer::Command *cmd = command_list->list->first;
-        while (cmd != command_list->list->last) {
-            renderer::Command *next = cmd->next;
+        while (cmd) {
+            renderer::Command *next = cmd == command_list->list->last ? nullptr : cmd->next;
             renderer::destroy_command_payload(*cmd);
 #ifdef __SWITCH__
             renderer::generic_command_free(cmd);
 #else
-    #ifdef __SWITCH__
-        renderer::generic_command_free(cmd);
-#else
-        free(cmd);
-#endif
+            free(cmd);
 #endif
             cmd = next;
         }
-        renderer::destroy_command_payload(*cmd);
-#ifdef __SWITCH__
-        renderer::generic_command_free(cmd);
-#else
-        free(cmd);
-#endif
         free(command_list->list);
 
         // we also need to delete all ranges occupied by this list
@@ -1099,20 +1099,26 @@ struct SceGxmContext {
             while (it != command_list_ranges.end() && it->command_list == to_delete->command_list)
                 ++it;
 
-            free_command_list(to_delete->command_list);
+            // the list being recorded can be given the same memory again
+            if (to_delete->command_list != new_range.command_list)
+                free_command_list(to_delete->command_list);
         }
     }
 
     // insert new memory range used by a command list
     void insert_new_memory_range() {
+        if (alloc_space.address() == alloc_space_start.address())
+            return;
+
         CommandListRange range = {
             alloc_space_start.address(),
             alloc_space.address(),
             curr_command_list
         };
         deferred_check_for_free(range);
-        RangeIterator it = command_list_ranges.emplace(std::move(range)).first;
-        curr_command_list->memory_ranges.push(it);
+        const auto [it, inserted] = command_list_ranges.insert(range);
+        if (inserted)
+            curr_command_list->memory_ranges.push(it);
     }
 
     bool make_new_alloc_space(KernelState &kern, const MemState &mem, const SceUID thread_id, bool force = false) {
@@ -1128,6 +1134,8 @@ struct SceGxmContext {
         if (state.active && state.type == SCE_GXM_CONTEXT_TYPE_DEFERRED) {
             // update memory ranges
             insert_new_memory_range();
+            // without new memory, this range must not be inserted a second time
+            alloc_space_start = alloc_space;
         }
 
         std::uint32_t actual_size = 0;
@@ -2867,6 +2875,10 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
 
 EXPORT(int, sceGxmEndCommandList, SceGxmContext *deferredContext, SceGxmCommandList *commandList) {
     TRACY_FUNC(sceGxmEndCommandList, deferredContext, commandList);
+    if (!deferredContext || !commandList) {
+        return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
+    }
+
     if (deferredContext->state.type != SCE_GXM_CONTEXT_TYPE_DEFERRED) {
         return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
     }
@@ -2878,11 +2890,18 @@ EXPORT(int, sceGxmEndCommandList, SceGxmContext *deferredContext, SceGxmCommandL
     // only set the first two fields for commandList (its size is assumed to be 32 bytes by the game)
     commandList->list = deferredContext->linearly_allocate<renderer::CommandList>(emuenv.kernel, emuenv.mem,
         thread_id);
+    // a list that ran out of memory still ends
+    if (!commandList->list)
+        commandList->list = static_cast<renderer::CommandList *>(malloc(sizeof(renderer::CommandList)));
 
     // also update our own command list
     deferredContext->curr_command_list->list = commandList->list;
 
     *commandList->list = deferredContext->renderer->command_list;
+    {
+        const std::lock_guard<std::mutex> guard(live_command_lists_mutex);
+        live_command_lists.insert(commandList->list);
+    }
 
     // insert last memory range
     deferredContext->insert_new_memory_range();
@@ -2954,11 +2973,17 @@ EXPORT(int, sceGxmExecuteCommandList, SceGxmContext *context, SceGxmCommandList 
         return RET_ERROR(SCE_GXM_ERROR_NOT_WITHIN_SCENE);
     }
 
-    if (!commandList || !commandList->list)
+    if (!commandList)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    // Deferred VDM buffers may be reused before the render thread consumes them.
-    renderer::append_command_list(*context->renderer, *commandList->list);
+    {
+        const std::lock_guard<std::mutex> guard(live_command_lists_mutex);
+        if (!live_command_lists.contains(commandList->list))
+            return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
+
+        // Deferred VDM buffers may be reused before the render thread consumes them.
+        renderer::append_command_list(*context->renderer, *commandList->list);
+    }
 
     // Restore back our GXM state
     gxmContextStateRestore(*emuenv.renderer, context, true);
