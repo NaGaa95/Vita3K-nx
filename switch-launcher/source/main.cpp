@@ -2863,7 +2863,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"resolution-multiplier","Graphics","Scales the Vita render resolution. Higher values sharpen the image but increase GPU and memory cost."},
   {"memory-mapping","Compatibility","Selects how Vulkan sees Vita GPU memory. External host maps the Vita's own memory straight to the GPU (fastest, default). Double buffer keeps a checked copy instead. Disabled turns mapping off entirely, which some games need."},
   {"high-accuracy","Compatibility","Uses more accurate GPU behavior for games that render incorrectly, at a possible performance cost."},
-  {"force-full-precision","Compatibility","Uses full precision for Vulkan shader inputs and outputs. It may fix rendering errors at a performance cost."},
+  {"force-full-precision","Compatibility","Uses full precision for Vulkan shader inputs and outputs, and the Vita's limit for very bright values. It may fix rendering errors, such as the black bike in MotoGP 14, at a performance cost."},
   {"screen-filter","Graphics","Chooses the final image scaling filter. Nearest is sharp, Bilinear is inexpensive, and advanced filters cost more GPU time."},
   {"fsr-sharpness","Graphics","Adjusts FSR sharpening: 0.0 is strongest, 2.0 is softer. The default is 0.2. Requires Vulkan and the FSR screen filter."},
   {"stretch_the_display_area","Graphics","Fills the whole screen instead of preserving the Vita 16:9.4 aspect. The image is distorted, and touch coordinates follow the stretched area."},

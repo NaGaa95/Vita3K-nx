@@ -607,7 +607,7 @@ constexpr Entry ENTRIES[] = {
     {"File loading delay (ms)", "", "", "", "", "", "文件加载延迟（毫秒）", "檔案載入延遲（毫秒）"},
     {"Adds a delay to file reads for games that depend on storage timing. 0 ms disables it.", "", "", "", "", "", "为依赖存储时序的游戏延迟文件读取。0 毫秒表示禁用。", "為依賴儲存時序的遊戲延遲檔案讀取。0 毫秒表示停用。"},
     {"Full-precision shaders", "", "", "", "", "", "全精度着色器", "全精度著色器"},
-    {"Uses full precision for Vulkan shader inputs and outputs. It may fix rendering errors at a performance cost.", "", "", "", "", "", "对 Vulkan 着色器输入和输出使用完整精度。可能修复渲染错误，但会降低性能。", "對 Vulkan 著色器輸入和輸出使用完整精度。可能修正渲染錯誤，但會降低效能。"},
+    {"Uses full precision for Vulkan shader inputs and outputs, and the Vita's limit for very bright values. It may fix rendering errors, such as the black bike in MotoGP 14, at a performance cost.", "", "", "", "", "", "对 Vulkan 着色器输入和输出使用完整精度，并对极亮的数值采用 Vita 的上限。可能修复渲染错误（例如 MotoGP 14 中的黑色摩托车），但会降低性能。", "對 Vulkan 著色器輸入和輸出使用完整精度，並對極亮的數值採用 Vita 的上限。可能修正渲染錯誤（例如 MotoGP 14 中的黑色機車），但會降低效能。"},
     {"FSR sharpness", "", "", "", "", "", "FSR 锐度", "FSR 銳利度"},
     {"Adjusts FSR sharpening: 0.0 is strongest, 2.0 is softer. The default is 0.2. Requires Vulkan and the FSR screen filter.", "", "", "", "", "", "调整 FSR 锐化强度：0.0 最强，2.0 较柔和。默认值为 0.2。需要 Vulkan 和 FSR 屏幕滤镜。", "調整 FSR 銳化強度：0.0 最強，2.0 較柔和。預設值為 0.2。需要 Vulkan 和 FSR 螢幕濾鏡。"},
     {"Direct SPIR-V", "", "", "", "", "", "直接使用 SPIR-V", "直接使用 SPIR-V"},

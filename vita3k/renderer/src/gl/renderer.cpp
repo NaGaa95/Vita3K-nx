@@ -402,6 +402,9 @@ void GLState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     features.filter_upscaled_surfaces = cfg.current_config.resolution_multiplier > 1.0f;
     if (features.filter_upscaled_surfaces)
         shader_version += "up";
+    features.saturate_f16 = cfg.current_config.force_full_precision;
+    if (features.saturate_f16)
+        shader_version += "sat";
     shader_debug_dump = cfg.current_config.shader_debug_dump;
 #ifdef __SWITCH__
     // Same reason as the Vulkan backend: protect_inner is a no-op on Horizon, so

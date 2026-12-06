@@ -33,6 +33,7 @@ struct FeatureState {
     bool support_clip_distance = false;
     bool support_gxm_clip_planes = false; ///< Write a vertex program's own CLIP0..7 outputs to gl_ClipDistance
     bool force_full_precision = false;
+    bool saturate_f16 = false; ///< Clamp halves to the largest one as the Vita does instead of letting them become infinite. Makes shaders with many halves twice as large
     bool filter_upscaled_surfaces = false; ///< OpenGL only: can surfaces have a higher resolution than on the Vita? Their filter makes shaders much larger
     bool use_f16_conversion = false; ///< Vulkan: convert halves with OpFConvert, the AMD compiler crashes on some packHalf2x16/unpackHalf2x16 chains
 
