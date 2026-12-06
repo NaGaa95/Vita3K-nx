@@ -624,6 +624,7 @@ EXPORT(int, sceIoOpenAsync) {
 
 EXPORT(SceSSize, sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
+    delay_file_read(emuenv, nbyte);
     return pread_guest_buffer(emuenv.io, emuenv.mem, fd, buf.address(), nbyte, offset, export_name);
 }
 

@@ -39,6 +39,9 @@ struct _sceIoControlOpt {
     SceSize outlen;
 };
 
+// Waits as long as the storage of the console would take, with the file loading delay setting
+void delay_file_read(const EmuEnvState &emuenv, SceSize size);
+
 // The syscalls the libkernel user exports call
 DECL_EXPORT(int, _sceIoChstat, Ptr<const char> path, Ptr<const SceIoStat> stat, const int bits, Ptr<const void> opt);
 DECL_EXPORT(int, _sceIoChstatByFd, const SceUID fd, Ptr<const SceIoStat> stat, const int bits);

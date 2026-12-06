@@ -24,9 +24,21 @@
 #include <kernel/types.h>
 
 #include <array>
+#include <chrono>
+#include <thread>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceIofilemgr);
+
+void delay_file_read(const EmuEnvState &emuenv, const SceSize size) {
+    const int delay = emuenv.cfg.current_config.file_loading_delay;
+    if (delay <= 0)
+        return;
+
+    // the delay, then 20 MB/s
+    guest_sched_release_for_block();
+    std::this_thread::sleep_for(std::chrono::microseconds(delay * 1000 + size / 20));
+}
 
 // Copies a guest path to copy, or gives the error of one with no terminator in mapped memory or in its first IO_PATH_COPY_MAX bytes
 static int check_path(const MemState &mem, Ptr<const char> path, std::string &copy) {
@@ -402,6 +414,7 @@ EXPORT(int, sceIoLseek32, const SceUID fd, const int32_t offset, const SceIoSeek
 
 EXPORT(int, sceIoRead, const SceUID fd, Ptr<void> data, const SceSize size) {
     TRACY_FUNC(sceIoRead, fd, data, size);
+    delay_file_read(emuenv, size);
     return read_guest_buffer(emuenv.io, emuenv.mem, fd, data.address(), size, export_name);
 }
 
