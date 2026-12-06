@@ -996,8 +996,15 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
     }
 
     if (translation_state.is_vulkan && !translation_state.is_maskupdate) {
-        if (features.use_mask_bit)
+        if (features.use_mask_bit) {
+            // layout (constant_id = MASK_TEST_SPECIALIZATION_ID) const bool has_mask_test = true;
+            const spv::Id has_mask_test = b.makeBoolConstant(true, true);
+            b.addDecoration(has_mask_test, spv::DecorationSpecId, static_cast<int>(MASK_TEST_SPECIALIZATION_ID));
+            b.addName(has_mask_test, "has_mask_test");
+            spv::Builder::If mask_test(has_mask_test, spv::SelectionControlMaskNone, b);
             discard_masked_fragments(b, translation_state);
+            mask_test.makeEndIf();
+        }
 
         if (program.is_frag_color_used() && features.should_use_shader_interlock())
             b.createNoResultOp(spv::OpBeginInvocationInterlockEXT);

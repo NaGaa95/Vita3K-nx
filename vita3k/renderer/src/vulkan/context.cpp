@@ -202,6 +202,34 @@ void VKState::wait_thread_function(const MemState &mem) {
     }
 }
 
+static void clear_mask(vk::CommandBuffer cmd_buffer, VKRenderTarget &rt, const float value) {
+    const bool initialized = rt.mask.layout != vkutil::ImageLayout::Undefined;
+    vk::ImageMemoryBarrier mask_barrier{
+        .srcAccessMask = initialized ? vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead : vk::AccessFlags(),
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = rt.mask.image,
+        .subresourceRange = vkutil::color_subresource_range
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+        vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, mask_barrier);
+    const vk::ClearColorValue mask_clear{
+        .float32 = std::array<float, 4>{ value, value, value, value }
+    };
+    cmd_buffer.clearColorImage(rt.mask.image, vk::ImageLayout::eTransferDstOptimal, mask_clear, vkutil::color_subresource_range);
+    mask_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    mask_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
+    mask_barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    mask_barrier.newLayout = vk::ImageLayout::eGeneral;
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {}, mask_barrier);
+    rt.mask.layout = vkutil::ImageLayout::StorageImage;
+    rt.mask_clear_pending = false;
+}
+
 void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const FeatureState &features) {
     context.state.surface_cache.resolve_ds_scene_end(context.scene_wrote_depth);
     context.scene_wrote_depth = false;
@@ -278,32 +306,11 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.start_recording(true);
 
     if (features.use_mask_bit) {
-        const bool initialized = rt->mask.layout != vkutil::ImageLayout::Undefined;
-        vk::ImageMemoryBarrier mask_barrier{
-            .srcAccessMask = initialized ? vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead : vk::AccessFlags(),
-            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .oldLayout = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eTransferDstOptimal,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = rt->mask.image,
-            .subresourceRange = vkutil::color_subresource_range
-        };
-        context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
-            vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, mask_barrier);
-        const float initial_mask = context.record.depth_stencil_surface.mask ? 1.0f : 0.0f;
-        rt->mask_may_reject = initial_mask == 0.0f;
-        const vk::ClearColorValue mask_clear{
-            .float32 = std::array<float, 4>{ initial_mask, initial_mask, initial_mask, initial_mask }
-        };
-        context.render_cmd.clearColorImage(rt->mask.image, vk::ImageLayout::eTransferDstOptimal, mask_clear, vkutil::color_subresource_range);
-        mask_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-        mask_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
-        mask_barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-        mask_barrier.newLayout = vk::ImageLayout::eGeneral;
-        context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-            vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {}, mask_barrier);
-        rt->mask.layout = vkutil::ImageLayout::StorageImage;
+        rt->mask_may_reject = !context.record.depth_stencil_surface.mask;
+        // a mask of ones is only needed once the scene updates it, which few games do
+        rt->mask_clear_pending = !rt->mask_may_reject;
+        if (rt->mask_may_reject || rt->mask.layout == vkutil::ImageLayout::Undefined)
+            clear_mask(context.render_cmd, *rt, rt->mask_may_reject ? 0.0f : 1.0f);
     }
 
     bool force_load = context.record.depth_stencil_surface.force_load;
@@ -484,6 +491,9 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
 
     if (!is_recording)
         start_recording();
+
+    if (maskupdate && render_target->mask_clear_pending)
+        clear_mask(render_cmd, *render_target, 1.0f);
 
     vk::ImageAspectFlags macroblock_clear;
     if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock) {

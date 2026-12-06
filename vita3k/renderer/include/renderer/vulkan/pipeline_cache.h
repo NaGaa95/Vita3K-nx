@@ -117,7 +117,7 @@ private:
     unordered_map_stable<uint64_t, PipelineEntry> pipelines;
 
     vk::ShaderModule load_shader_module(const Sha256Hash &hash, const SceGxmProgram *program = nullptr, const shader::Hints *hints = nullptr, bool maskupdate = false);
-    vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb = false, bool has_casts = false, bool has_surface_filter = false);
+    vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, uint32_t specialization = 0);
     vk::PipelineVertexInputStateCreateInfo get_vertex_input_state(const PipelineVertexProgram &vertex_program, MemState &mem);
 
     // queue containing request sent by the main thread to the compile threads
@@ -148,7 +148,7 @@ private:
     std::vector<std::pair<fs::path, std::vector<uint32_t>>> pending_shaders;
     size_t pending_spirv_size = 0;
 
-    vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, bool has_casts, bool has_surface_filter, bool with_raw_attachment, MemState &mem, bool cache_only = false);
+    vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, uint32_t specialization, bool with_raw_attachment, MemState &mem, bool cache_only = false);
 
 public:
     // if not 0, next time the pipeline cache should be saved (in seconds since epoch)

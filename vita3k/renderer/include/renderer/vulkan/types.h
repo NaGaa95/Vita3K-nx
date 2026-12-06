@@ -473,7 +473,10 @@ struct VKRenderTarget : public renderer::RenderTarget {
     vkutil::Image depthstencil;
     vkutil::Image mask;
     vk::Framebuffer mask_framebuffer;
+    // false while the mask of the scene is known to accept every pixel, it is not read then
     bool mask_may_reject = true;
+    // the mask must be filled with ones before the scene writes to it
+    bool mask_clear_pending = false;
 
     uint64_t last_used_frame = 0;
 
