@@ -207,6 +207,8 @@ EXPORT(int, sceAvcdecDecode, SceAvcdecCtrl *decoder, const SceAvcdecAu *au, SceA
     if (!decoder_info)
         return RET_ERROR(SCE_AVCDEC_ERROR_INVALID_PARAM);
 
+    picture->numOfOutput = 0;
+
     H264DecoderOptions options = {};
     options.pts_upper = au->pts.upper;
     options.pts_lower = au->pts.lower;
