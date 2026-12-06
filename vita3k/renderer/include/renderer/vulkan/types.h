@@ -318,6 +318,20 @@ struct VKContext : public renderer::Context {
     vkutil::HostRingBuffer visibility_ring_buffer;
     static constexpr size_t RING_COUNT = 7;
 
+    // The last lookups of textures that are not surfaces, as draws often share them. One is
+    // valid until the scene, the guest memory or the texture cache changes.
+    struct BoundTexture {
+        std::array<uint32_t, 4> descriptor{};
+        uint64_t scene_timestamp = 0;
+        uint64_t hash_generation = 0;
+        uint64_t cache_changes = 0;
+        vk::ImageView view;
+        vk::Sampler sampler;
+        vkutil::ImageLayout layout{};
+        vk::Format format{};
+    };
+    std::array<BoundTexture, 512> bound_textures;
+
     vk::DescriptorImageInfo vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     vk::DescriptorImageInfo fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
 

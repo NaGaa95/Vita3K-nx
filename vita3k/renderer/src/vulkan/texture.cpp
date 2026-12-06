@@ -27,6 +27,9 @@
 #include <util/align.h>
 #include <vkutil/vkutil.h>
 
+#include <array>
+#include <bit>
+
 #ifdef __SWITCH__
 extern "C" {
 #include <switch/arm/cache.h>
@@ -113,6 +116,18 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     }
 
     std::optional<TextureLookupResult> lookup_result = std::nullopt;
+    vk::Sampler sampler;
+
+    VKTextureCache &texture_cache = context.state.texture_cache;
+    const auto descriptor = std::bit_cast<std::array<uint32_t, 4>>(texture);
+    const uint32_t descriptor_hash = (descriptor[0] * 0x9E3779B1U) ^ (descriptor[1] * 0x85EBCA77U) ^ (descriptor[2] * 0xC2B2AE3DU) ^ (descriptor[3] * 0x27D4EB2FU);
+    VKContext::BoundTexture &bound = context.bound_textures[descriptor_hash >> 23];
+    const bool already_bound = bound.descriptor == descriptor && bound.scene_timestamp == context.scene_timestamp
+        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes;
+    if (already_bound) {
+        lookup_result = TextureLookupResult{ bound.view, bound.layout, bound.format };
+        sampler = bound.sampler;
+    }
 
     SceGxmColorBaseFormat format_target_of_texture;
 
@@ -126,8 +141,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
 
-    const bool color_convertible = renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture);
-    if (color_convertible && !texture_is_cube) {
+    if (!already_bound && !texture_is_cube && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
         // try to retrieve it from the color surface cache
         lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
     }
@@ -151,21 +165,28 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
             context.refresh_pipeline = true;
     }
 
-    if (lookup_result.has_value()) {
+    if (already_bound) {
+        // everything is known
+    } else if (lookup_result.has_value()) {
         // get the sampler now
         // this also covers depth surfaces on GPUs that can't filter them linearly
         const bool force_nearest = lookup_result->is_raw_bits
-            || !context.state.texture_cache.format_supports_linear_filter(lookup_result->format);
+            || !texture_cache.format_supports_linear_filter(lookup_result->format);
         // surfaces have a single level
-        context.state.texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
+        texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
+        sampler = texture_cache.get_retrieved_sampler();
     } else {
-        context.state.texture_cache.cache_and_bind_texture(texture, mem);
-        auto &image = context.state.texture_cache.current_texture->texture;
+        texture_cache.cache_and_bind_texture(texture, mem);
+        auto &image = texture_cache.current_texture->texture;
         lookup_result = TextureLookupResult{
             image.view,
             image.layout,
             image.format
         };
+        sampler = texture_cache.get_retrieved_sampler();
+        // the palette is checked each time
+        if (!gxm::is_paletted_format(base_format))
+            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, image.view, sampler, image.layout, image.format };
     }
 
     if (!is_vertex) {
@@ -179,7 +200,6 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     }
 
     const vk::ImageLayout layout = vkutil::get_underlying_layout(lookup_result->layout);
-    const vk::Sampler sampler = context.state.texture_cache.get_retrieved_sampler();
 
     vk::DescriptorImageInfo &image_info = is_vertex
         ? context.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS]

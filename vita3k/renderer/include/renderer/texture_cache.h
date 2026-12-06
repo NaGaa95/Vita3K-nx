@@ -139,6 +139,8 @@ public:
     void invalidate_hashes() {
         hash_generation++;
     }
+    // goes up when a texture or a sampler is created, which can replace another one
+    uint64_t cache_changes = 0;
     YUVConversionCache yuv_conversion_cache;
     // use a separate sampler cache
     bool use_sampler_cache = false;
