@@ -3004,13 +3004,12 @@ EXPORT(int, sceGxmFinish, SceGxmContext *context) {
         || immediate_context->second != context_addr)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    renderer::Context *renderer_context = context->renderer.get();
-    if (!renderer_context)
+    if (!context->renderer)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
-    // Wait on this context's rendering finish code.
+    // Do not take the command from the context, another thread can be recording a scene with it.
     const ThreadState::HostWait waiting(*emuenv.kernel.get_thread(thread_id));
-    renderer::finish(*emuenv.renderer, renderer_context, true);
+    renderer::finish(*emuenv.renderer, nullptr, true);
 
     return 0;
 }
