@@ -106,19 +106,6 @@ protected:
     // current texture info the cache is looking at
     TextureCacheInfo *current_info = nullptr;
 
-public:
-#ifdef __SWITCH__
-    // Advanced by the renderer at every scene boundary (including mid-scene
-    // splits, which are the notification points where the guest may legally
-    // write). Without fault-based dirty tracking the Switch port re-hashes
-    // mapped guest buffers to detect CPU updates; a block verified in the
-    // current epoch cannot have changed and needs no second walk. Textures
-    // use hash_generation instead.
-    uint64_t memo_scene = 0;
-#endif
-
-protected:
-
     // are we in the process of exporting a texture
     bool exporting_texture = false;
     // are we in the process of importing a texture

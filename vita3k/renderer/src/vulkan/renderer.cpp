@@ -112,6 +112,9 @@ decltype(AHardwareBuffer_release) *_AHardwareBuffer_release;
 // bytes per frame, competing for memory bandwidth with the guest cores that
 // are the actual constraint. Kept fine-grained.
 static constexpr uint32_t SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE = 256;
+// A uniform buffer that runs past its mapped block declares more than the game allocated.
+// The rest of the block can be most of the game's memory, so only this much is checked.
+static constexpr uint32_t SWITCH_MAX_OVERSIZED_UNIFORM_BUFFER = MiB(1);
 #endif
 
 #ifdef __APPLE__
@@ -2007,7 +2010,8 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         const size_t hash_block_count = (size + SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE - 1) / SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
         mapping.cpu_block_hashes.resize(hash_block_count);
         mapping.cpu_block_hash_valid.resize((hash_block_count + 63) / 64);
-        mapping.cpu_block_scene.resize(hash_block_count);
+        mapping.cpu_block_generation.resize(hash_block_count);
+        mapping.cpu_block_change.resize(hash_block_count);
 #endif
         break;
     }
@@ -2366,6 +2370,10 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         if (size > available) {
             LOG_WARN_ONCE("Buffer at address {} ({} bytes) runs past its mapped block, copying the {} bytes that are mapped", log_hex(addr), size, available);
             size = available;
+#ifdef __SWITCH__
+            if (cover_everything && !always_trap)
+                size = std::min(size, SWITCH_MAX_OVERSIZED_UNIFORM_BUFFER);
+#endif
         }
     }
 #ifdef __SWITCH__
@@ -2415,10 +2423,12 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
     // Not every mapping path sizes the tracking arrays; size them on first use.
     const size_t hash_block_count = (mapping.size + SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE - 1)
         / SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
-    if (mapping.cpu_block_scene.size() != hash_block_count) {
+    if (mapping.cpu_block_generation.size() != hash_block_count) {
         mapping.cpu_block_hashes.assign(hash_block_count, 0);
         mapping.cpu_block_hash_valid.assign((hash_block_count + 63) / 64, 0);
-        mapping.cpu_block_scene.assign(hash_block_count, 0);
+        mapping.cpu_block_generation.assign(hash_block_count, 0);
+        mapping.cpu_block_change.assign(hash_block_count, 0);
+        mapping.checked_end = mapping.checked_begin = 0;
     }
 
     const uint32_t request_offset = addr - mem_it->first;
@@ -2428,7 +2438,6 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         ? first_block
         : (end_offset + SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE - 1) / SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
 
-    bool any_cpu_block_changed = false;
     uint32_t dirty_run_begin = 0;
     bool dirty_run_active = false;
 
@@ -2444,67 +2453,91 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         gpu_buffer.flush(mapping.buffer_offset + begin, bytes);
     };
 
-    // Shader-store ranges must be re-checked every draw, and uniform ranges are
-    // exempted conservatively (a guest uniform ring could legally reuse bytes
-    // between draws of one scene). Vertex and index data is protected by GXM's
-    // own contract: rewriting it while the scene is in flight would corrupt the
-    // real console too.
-    const bool memo_allowed = !always_trap && !cover_everything;
-    const uint32_t scene_epoch = static_cast<uint32_t>(state.texture_cache.memo_scene);
-    for (uint32_t block = first_block; block < end_block; block++) {
-        const uint32_t block_offset = block * SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
-        // Skip guest pages with no translation (never committed).
-        const void *const guest_block = Ptr<const void>(mem_it->first + block_offset).get(mem);
-        if (!guest_block) {
-            if (dirty_run_active) {
-                upload_dirty_run(dirty_run_begin, block);
-                dirty_run_active = false;
-            }
-            continue;
-        }
-        const uint64_t valid_bit = uint64_t{ 1 } << (block & 63);
-        const bool valid = mapping.cpu_block_hash_valid[block / 64] & valid_bit;
-        bool changed = false;
-        const bool verified_this_scene = memo_allowed && valid
-            && mapping.cpu_block_scene[block] == scene_epoch;
-        if (!verified_this_scene) {
-            const uint32_t block_size = std::min<uint32_t>(SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE, mapping.size - block_offset);
-            const uint64_t hash = XXH3_64bits(guest_block, block_size);
-            changed = !valid || mapping.cpu_block_hashes[block] != hash;
-
-            if (changed) {
-                mapping.cpu_block_hashes[block] = hash;
-                mapping.cpu_block_hash_valid[block / 64] |= valid_bit;
-                any_cpu_block_changed = true;
-                if (!dirty_run_active) {
-                    dirty_run_begin = block;
-                    dirty_run_active = true;
+    // Draws and state changes do not let the guest write in between, so one check per
+    // generation is enough, as for the textures. A surface about to be copied into
+    // this buffer (both flags) is always checked, or an old CPU write could be
+    // uploaded over it later.
+    const bool reuse_checks = !(always_trap && cover_everything);
+    const uint32_t generation = static_cast<uint32_t>(state.texture_cache.hash_generation);
+    const bool range_checked = reuse_checks && mapping.checked_generation == generation
+        && first_block >= mapping.checked_begin && end_block <= mapping.checked_end;
+    if (!range_checked) {
+        bool change_counted = false;
+        for (uint32_t block = first_block; block < end_block; block++) {
+            const uint64_t valid_bit = uint64_t{ 1 } << (block & 63);
+            const bool valid = mapping.cpu_block_hash_valid[block / 64] & valid_bit;
+            bool changed = false;
+            if (!reuse_checks || !valid || mapping.cpu_block_generation[block] != generation) {
+                const uint32_t block_offset = block * SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE;
+                // Skip guest pages with no translation (never committed).
+                const void *const guest_block = Ptr<const void>(mem_it->first + block_offset).get(mem);
+                if (guest_block) {
+                    const uint32_t block_size = std::min<uint32_t>(SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE, mapping.size - block_offset);
+                    const uint64_t hash = XXH3_64bits(guest_block, block_size);
+                    changed = !valid || mapping.cpu_block_hashes[block] != hash;
+                    if (changed) {
+                        if (!change_counted) {
+                            change_count++;
+                            change_counted = true;
+                        }
+                        mapping.cpu_block_hashes[block] = hash;
+                        mapping.cpu_block_hash_valid[block / 64] |= valid_bit;
+                        mapping.cpu_block_change[block] = change_count;
+                        if (!dirty_run_active) {
+                            dirty_run_begin = block;
+                            dirty_run_active = true;
+                        }
+                    }
+                    mapping.cpu_block_generation[block] = generation;
                 }
             }
-            mapping.cpu_block_scene[block] = scene_epoch;
-        }
 
-        // Keep each memcpy inside one guest page. Switch guest allocations are
-        // contiguous, but this also remains safe for a mapping at an allocation
-        // boundary or any future non-contiguous backing scheme.
-        const bool page_ends = ((block + 1) * SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE) % KiB(4) == 0;
-        if (dirty_run_active && (!changed || page_ends)) {
-            const uint32_t dirty_run_end = changed ? block + 1 : block;
-            upload_dirty_run(dirty_run_begin, dirty_run_end);
-            dirty_run_active = false;
+            // Keep each memcpy inside one guest page. Switch guest allocations are
+            // contiguous, but this also remains safe for a mapping at an allocation
+            // boundary or any future non-contiguous backing scheme.
+            const bool page_ends = ((block + 1) * SWITCH_DOUBLE_BUFFER_HASH_BLOCK_SIZE) % KiB(4) == 0;
+            if (dirty_run_active && (!changed || page_ends)) {
+                const uint32_t dirty_run_end = changed ? block + 1 : block;
+                upload_dirty_run(dirty_run_begin, dirty_run_end);
+                dirty_run_active = false;
+            }
+        }
+        if (dirty_run_active)
+            upload_dirty_run(dirty_run_begin, end_block);
+
+        if (mapping.checked_generation == generation && first_block <= mapping.checked_end && end_block >= mapping.checked_begin) {
+            mapping.checked_begin = std::min(mapping.checked_begin, first_block);
+            mapping.checked_end = std::max(mapping.checked_end, end_block);
+        } else if (mapping.checked_generation != generation || end_block - first_block > mapping.checked_end - mapping.checked_begin) {
+            mapping.checked_generation = generation;
+            mapping.checked_begin = first_block;
+            mapping.checked_end = end_block;
         }
     }
-    if (dirty_run_active)
-        upload_dirty_run(dirty_run_begin, end_block);
+
+    uint8_t *const mapped_location = static_cast<uint8_t *>(gpu_buffer.mapped_data) + mapping.buffer_offset + request_offset;
+    // Uniform buffers and surfaces have nothing to remember.
+    if (cover_everything) {
+        temp_buffer.size = size;
+        temp_buffer.extra = ~0U;
+        temp_buffer.mapped_location = mapped_location;
+        return &temp_buffer;
+    }
 
     auto [tracked_it, switch_is_new] = trapped_buffers.try_emplace(addr);
     TrappedBuffer &tracked = tracked_it->second;
-    if (switch_is_new || tracked.size != size || any_cpu_block_changed)
+    if (switch_is_new || tracked.size != size) {
         tracked.extra = ~0U;
+    } else if (tracked.extra != ~0U) {
+        // the change can have been found while another buffer was checked
+        const auto changes = mapping.cpu_block_change.begin();
+        if (std::any_of(changes + first_block, changes + end_block, [&](const uint32_t change) { return change > tracked.change_count; }))
+            tracked.extra = ~0U;
+    }
+    tracked.change_count = change_count;
     tracked.size = size;
     tracked.dirty = false;
-    tracked.mapped_location = static_cast<uint8_t *>(gpu_buffer.mapped_data)
-        + mapping.buffer_offset + request_offset;
+    tracked.mapped_location = mapped_location;
     return &tracked;
 #endif
     const bool is_buffer_small = (size < 3 * KiB(4));

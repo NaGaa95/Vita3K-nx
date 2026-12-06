@@ -243,9 +243,6 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.scene_timestamp++;
     context.gxm_scene_id++;
     context.state.texture_cache.current_scene_timestamp = context.scene_timestamp;
-#ifdef __SWITCH__
-    context.state.texture_cache.memo_scene = context.scene_timestamp;
-#endif
 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     // set these values for the pipeline cache
@@ -967,9 +964,6 @@ void VKContext::check_for_macroblock_change(bool is_draw) {
                 stop_recording(empty_notification, empty_notification, false);
                 start_recording();
                 scene_timestamp++;
-#ifdef __SWITCH__
-                state.texture_cache.memo_scene = scene_timestamp;
-#endif
             }
         }
     }

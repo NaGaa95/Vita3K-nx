@@ -136,9 +136,6 @@ void mid_scene_flush(VKContext &context, const SceGxmNotification notification) 
         context.stop_recording(notification, empty_notification, submit);
         context.start_recording();
         context.scene_timestamp++;
-#ifdef __SWITCH__
-        context.state.texture_cache.memo_scene = context.scene_timestamp;
-#endif
     }
 }
 

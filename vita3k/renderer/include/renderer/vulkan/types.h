@@ -161,11 +161,17 @@ struct MappedMemory {
     // to the Vulkan buffer; GPU writes deliberately do not change it.
     std::vector<uint64_t> cpu_block_hashes;
     std::vector<uint64_t> cpu_block_hash_valid;
-    // Scene epoch in which each block was last verified. Within one scene
-    // the guest cannot rewrite data the GPU may still read (the contract
-    // GXM's deferred pipeline is built on), so a verified block needs no
-    // second hash walk until the next scene.
-    std::vector<uint32_t> cpu_block_scene;
+    // TextureCache::hash_generation when each block was last checked. The guest
+    // has written all that the draws of a generation read before it starts, so
+    // a block needs only one check in it.
+    std::vector<uint32_t> cpu_block_generation;
+    // BufferTrapping::change_count when each block was last found changed.
+    std::vector<uint32_t> cpu_block_change;
+    // Blocks [checked_begin, checked_end) were all checked in checked_generation:
+    // draws that share a large buffer skip it at once.
+    uint32_t checked_generation = 0;
+    uint32_t checked_begin = 0;
+    uint32_t checked_end = 0;
 #endif
 };
 
@@ -183,6 +189,10 @@ struct TrappedBuffer {
     // no need for it to be atomic
     bool dirty = false;
     uint8_t *mapped_location = nullptr;
+#ifdef __SWITCH__
+    // BufferTrapping::change_count when extra was last known to be right
+    uint32_t change_count = 0;
+#endif
 
     TrappedBuffer() = default;
 };
@@ -193,6 +203,10 @@ struct BufferTrapping {
     std::map<Address, TrappedBuffer> trapped_buffers;
     // Used when no buffer trapping is applied
     TrappedBuffer temp_buffer;
+#ifdef __SWITCH__
+    // goes up with each check that finds a change
+    uint32_t change_count = 0;
+#endif
 
     VKState &state;
 
