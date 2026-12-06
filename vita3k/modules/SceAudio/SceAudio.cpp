@@ -167,6 +167,22 @@ EXPORT(int, sceAudioOutGetPortVolume_forUser) {
     return UNIMPLEMENTED();
 }
 
+// Ports are numbered as on the console: main ports from 7 down to 0, others from their type in the second byte.
+static int get_free_port_id(const AudioOutPortPtrs &ports, const SceAudioOutPortType type) {
+    constexpr int main_port_count = 8;
+    if (type == SCE_AUDIO_OUT_PORT_TYPE_MAIN) {
+        for (int id = main_port_count - 1; id >= 0; id--) {
+            if (!ports.contains(id))
+                return id;
+        }
+    }
+
+    int id = (type == SCE_AUDIO_OUT_PORT_TYPE_MAIN) ? main_port_count : static_cast<int>(type) << 8;
+    while (ports.contains(id))
+        id++;
+    return id;
+}
+
 EXPORT(int, sceAudioOutOpenPort, SceAudioOutPortType type, int len, int freq, SceAudioOutMode mode) {
     TRACY_FUNC(sceAudioOutOpenPort, type, len, freq, mode);
     if (type < SCE_AUDIO_OUT_PORT_TYPE_MAIN || type > SCE_AUDIO_OUT_PORT_TYPE_VOICE) {
@@ -195,7 +211,7 @@ EXPORT(int, sceAudioOutOpenPort, SceAudioOutPortType type, int len, int freq, Sc
     port->mode = mode;
 
     const std::lock_guard<std::mutex> lock(emuenv.audio.mutex);
-    const int port_id = emuenv.audio.next_port_id++;
+    const int port_id = get_free_port_id(emuenv.audio.out_ports, type);
     emuenv.audio.out_ports.emplace(port_id, port);
 
     return port_id;

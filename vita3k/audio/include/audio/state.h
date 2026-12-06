@@ -97,7 +97,6 @@ struct AudioState {
     std::mutex mutex;
     std::unique_ptr<AudioAdapter> adapter;
     std::unique_ptr<AudioAdapter> silent_adapter;
-    int next_port_id = 1;
     AudioOutPortPtrs out_ports;
     AudioInPort in_port;
     std::string audio_backend;
