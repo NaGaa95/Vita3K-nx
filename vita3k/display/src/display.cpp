@@ -41,6 +41,11 @@ static constexpr int MAX_VBLANK_RATE = 240;
 // The bit of the first display head in its vblank event
 static constexpr SceUInt32 VBLANK_EVENT_BIT = 0x1;
 
+// The console's screen runs at 60000/1001 Hz, and so do the multiples of it that can be set. The host's screen has its own rate.
+static int64_t vblank_period_ns(const DisplayState &display, const int rate) {
+    return (display.vblank_rate.load() > 0 ? 1'001'000'000LL : 1'000'000'000LL) / rate;
+}
+
 static int current_vblank_rate(const DisplayState &display) {
     const int rate = display.vblank_rate.load();
     return std::clamp(rate > 0 ? rate : display.host_refresh_rate.load(), MIN_VBLANK_RATE, MAX_VBLANK_RATE);
@@ -121,10 +126,9 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
             if (const SimpleEventRef event = emuenv.kernel.kernel_objects.find<SimpleEvent>(display.vblank_event))
                 event->pulse_and_notify(VBLANK_EVENT_BIT, 0);
         }
-        const auto time_ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        const int64_t micro_per_frame = 1000000LL / rate;
-        const auto time_left = micro_per_frame - (time_ms % micro_per_frame);
-        std::this_thread::sleep_for(std::chrono::microseconds(time_left));
+        const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const int64_t period = vblank_period_ns(display, rate);
+        std::this_thread::sleep_for(std::chrono::nanoseconds(period - time % period));
     }
 }
 
