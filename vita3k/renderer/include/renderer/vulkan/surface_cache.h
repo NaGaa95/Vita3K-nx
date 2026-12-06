@@ -94,6 +94,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     uint16_t original_height;
     uint32_t stride_bytes;
     uint64_t last_frame_rendered;
+    // by a transfer
+    uint64_t last_frame_cpu_written = 0;
     uint16_t rendered_w = 0;
     uint16_t rendered_h = 0;
     // The size the game last bound it at: a smaller re-bind at the same address
@@ -371,6 +373,8 @@ public:
     // if this call is used for a copy or similar operation set the changed address to the destination
     // so that subsequent calls to check_for_surface with the target destination also get delayed
     bool check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size = 0);
+    // Called when a transfer writes to address without going through its surface, if it has one
+    void note_cpu_write(Address address);
     // The surface whose allocation contains [address, address + size), for a read that starts part
     // way into a render target rather than at its base.
     std::map<Address, ColorSurfaceCacheInfo *>::iterator find_color_surface_containing(Address address, uint32_t size);

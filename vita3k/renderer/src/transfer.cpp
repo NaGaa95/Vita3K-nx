@@ -423,7 +423,8 @@ COMMAND(handle_transfer_fill) {
         }
     }
 
-    // TODO: handle case where dest is a cached surface
+    if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync)
+        dynamic_cast<vulkan::VKState &>(renderer).surface_cache.note_cpu_write(dest->address.address());
 
     delete dest;
 }
