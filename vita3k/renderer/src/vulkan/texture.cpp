@@ -235,8 +235,10 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     TextureStagingBuffer *staging_buffer = &staging_buffers[staging_idx];
     // some textures must be 16-bytes aligned, and staging_buffer->buffer.size is 16-bytes aligned
     staging_buffer->used_so_far = align(staging_buffer->used_so_far, 16);
-    // we can keep using the same buffer as before if we are in the same scene and there is enough memory left
-    bool use_previous_buffer = (current_scene_timestamp == staging_buffer->scene_timestamp) && (staging_buffer->buffer.size - staging_buffer->used_so_far) >= current_texture->memory_needed;
+    // We can keep using the same buffer as before if there is enough memory left. Several scenes can share it:
+    // they are submitted in order, so it is free once the last one is done.
+    const bool use_previous_buffer = (staging_buffer->context == context) && (staging_buffer->scene_timestamp != ~uint64_t{ 0 })
+        && (staging_buffer->buffer.size - staging_buffer->used_so_far) >= current_texture->memory_needed;
 
     if (!use_previous_buffer) {
         staging_idx = (staging_idx + 1) % NB_TEXTURE_STAGING_BUFFERS;
@@ -286,10 +288,11 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
 
     // then we can use the buffer
     cmd_buffer = context->prerender_cmd;
+    staging_buffer->context = context;
+    staging_buffer->scene_timestamp = current_scene_timestamp;
+    staging_buffer->frame_timestamp = state.frame_timestamp;
+    staging_buffer->waiting_fence = current_fence;
     if (!use_previous_buffer) {
-        staging_buffer->scene_timestamp = current_scene_timestamp;
-        staging_buffer->frame_timestamp = state.frame_timestamp;
-        staging_buffer->waiting_fence = current_fence;
         staging_buffer->used_so_far = 0;
 
         if (staging_buffer->buffer.size < current_texture->memory_needed) {
@@ -297,7 +300,8 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
             // destroy the previous one if there is, no need to defer destroy it as we know it is no longer being used
             staging_buffer->buffer.destroy();
 
-            staging_buffer->buffer.size = current_texture->memory_needed;
+            // room for several textures, or a few of them would use up the buffers and wait for the GPU
+            staging_buffer->buffer.size = std::max<vk::DeviceSize>(current_texture->memory_needed, MiB(1));
             staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc_cached);
             staging_buffer->is_coherent = staging_buffer->buffer.is_host_coherent();
         }

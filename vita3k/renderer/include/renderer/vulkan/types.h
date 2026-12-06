@@ -32,6 +32,7 @@ struct MemState;
 
 namespace renderer::vulkan {
 
+struct VKContext;
 struct VKState;
 struct VKRenderTarget;
 
@@ -48,6 +49,8 @@ struct TextureStagingBuffer {
     vkutil::Buffer buffer;
     uint32_t used_so_far = 0;
     bool is_coherent = false;
+    // the last scene that used it
+    const VKContext *context = nullptr;
     uint64_t scene_timestamp = ~0;
     uint64_t frame_timestamp = ~0;
     vk::Fence waiting_fence;
