@@ -101,6 +101,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                     if (paused_redraw_credit >= 1.0) {
                         paused_redraw_credit -= 1.0;
                         emuenv.renderer->should_display = true;
+                        emuenv.renderer->command_buffer_queue.wake();
                     }
                 }
             }
@@ -169,9 +170,12 @@ SceInt32 wait_until_vblank(EmuEnvState &emuenv, ThreadState &thread, uint64_t ta
 }
 
 void set_next_rendered_frame(EmuEnvState &emuenv, const DisplayFrameInfo &frame) {
-    const std::lock_guard<std::mutex> lock(emuenv.display.display_info_mutex);
-    emuenv.display.next_rendered_frame = frame;
-    emuenv.renderer->should_display = true;
+    {
+        const std::lock_guard<std::mutex> lock(emuenv.display.display_info_mutex);
+        emuenv.display.next_rendered_frame = frame;
+        emuenv.renderer->should_display = true;
+    }
+    emuenv.renderer->command_buffer_queue.wake();
 }
 
 void DisplayState::deinit(KernelState &kernel) {
