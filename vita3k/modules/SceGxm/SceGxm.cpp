@@ -5294,6 +5294,9 @@ EXPORT(int, sceGxmShaderPatcherUnregisterProgram, SceGxmShaderPatcher *shaderPat
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
     SceGxmRegisteredProgram *const rp = programId.get(emuenv.mem);
+    // The next program at this address is another one. What the game did not release stays usable.
+    std::erase_if(shaderPatcher->vertex_program_cache, [&](const auto &entry) { return entry.first.vertex_program.program == rp->program; });
+    std::erase_if(shaderPatcher->fragment_program_cache, [&](const auto &entry) { return entry.first.program == rp->program; });
     rp->program.reset();
 
     free_callbacked(emuenv, thread_id, shaderPatcher, programId);
