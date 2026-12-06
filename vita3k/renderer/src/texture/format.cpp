@@ -17,9 +17,11 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
@@ -456,6 +458,42 @@ uint32_t encode_morton(uint16_t x, uint16_t y, uint16_t width, uint16_t height) 
     return result;
 }
 
+// The offset of a texel in a swizzled texture is the sum of a part for its column and
+// a part for its row, so they are only computed once each.
+template <size_t texel_size>
+static void unswizzle_texels(uint8_t *dest, const uint8_t *src, const uint32_t width, const uint32_t height) {
+    const uint32_t min = std::min(width, height);
+    const uint32_t k = std::bit_width(min) - 1;
+    const auto offset = [&](const uint32_t position, const uint32_t shift) {
+        return ((Part1By1(position & (min - 1)) << shift) | ((position >> k) << (2 * k))) * static_cast<uint32_t>(texel_size);
+    };
+
+    std::vector<uint32_t> columns(width);
+    for (uint32_t x = 0; x < width; x++)
+        columns[x] = offset(x, 1);
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *const row = src + offset(y, 0);
+        for (uint32_t x = 0; x < width; x++)
+            memcpy(dest + x * texel_size, row + columns[x], texel_size);
+        dest += width * texel_size;
+    }
+}
+
+// Returns false for the sizes it does not handle.
+static bool unswizzle(uint8_t *dest, const uint8_t *src, const uint32_t width, const uint32_t height, const uint32_t texel_size) {
+    if (!std::has_single_bit(width) || !std::has_single_bit(height))
+        return false;
+
+    switch (texel_size) {
+    case 1: unswizzle_texels<1>(dest, src, width, height); return true;
+    case 2: unswizzle_texels<2>(dest, src, width, height); return true;
+    case 4: unswizzle_texels<4>(dest, src, width, height); return true;
+    case 8: unswizzle_texels<8>(dest, src, width, height); return true;
+    case 16: unswizzle_texels<16>(dest, src, width, height); return true;
+    default: return false;
+    }
+}
+
 void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel) {
     if (bits_per_pixel % 8 != 0) {
         // Don't support yet
@@ -463,6 +501,9 @@ void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint1
     }
 
     uint8_t bytes_per_pixel = (bits_per_pixel + 7) >> 3;
+    if (unswizzle(dest, src, width, height, bytes_per_pixel))
+        return;
+
     uint32_t min = std::min(width, height);
     uint32_t k = std::bit_width(min) - 1;
 
@@ -490,16 +531,14 @@ void tiled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t
     const uint32_t bpp = bits_per_pixel >> 3;
     const uint32_t width_in_tiles = (width + 31) >> 5;
 
-    for (uint16_t y = 0; y < height; y++) {
-        for (uint16_t x = 0; x < width; x++) {
-            // Calculate texel address in tile
-            const uint32_t texel_offset_in_tile = (x & 0b11111) | ((y & 0b11111) << 5);
+    for (uint32_t y = 0; y < height; y++) {
+        // the rows of a tile are 32 texels
+        for (uint32_t x = 0; x < width; x += 32) {
             const uint32_t tile_address = (x >> 5) + width_in_tiles * (y >> 5);
-
-            const uint32_t offset = ((tile_address << 10) | (texel_offset_in_tile)) * bpp;
+            const uint32_t offset = ((tile_address << 10) | ((y & 0b11111) << 5)) * bpp;
 
             // Make scanline
-            memcpy(dest + ((y * width) + x) * bpp, src + offset, bpp);
+            memcpy(dest + (y * width + x) * bpp, src + offset, std::min<uint32_t>(width - x, 32) * bpp);
         }
     }
 }
@@ -879,6 +918,8 @@ void decompress_bc_image(uint32_t width, uint32_t height, const uint8_t *block_s
 void resolve_z_order_compressed_image(uint32_t width, uint32_t height, const uint8_t *src, uint8_t *dest, const uint32_t block_size) {
     uint32_t block_count_x = (width + 3) / 4;
     uint32_t block_count_y = (height + 3) / 4;
+    if (unswizzle(dest, src, block_count_x, block_count_y, block_size))
+        return;
 
     uint32_t min = std::min(block_count_x, block_count_y);
     uint32_t k = std::bit_width(min) - 1;
