@@ -202,14 +202,14 @@ SceNgsBufferInfo *ModuleData::lock_params(const MemState &mem) {
 bool ModuleData::unlock_params(const MemState &mem) {
     const std::lock_guard<std::mutex> guard(parent->mutex());
 
+    // Without a lock there are no previous parameters to compare with.
+    if (!(flags & PARAMS_LOCK))
+        return false;
+
     parent->rack->modules[index]->on_param_change(mem, *this);
+    flags &= ~PARAMS_LOCK;
 
-    if (flags & PARAMS_LOCK) {
-        flags &= ~PARAMS_LOCK;
-        return true;
-    }
-
-    return false;
+    return true;
 }
 
 void ModuleData::invoke_callback(KernelState &kernel, const MemState &mem, const SceUID thread_id, const uint32_t reason1,
