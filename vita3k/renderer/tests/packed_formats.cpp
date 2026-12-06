@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <vector>
 
 using namespace renderer::texture;
 
@@ -64,5 +65,30 @@ int main() {
     check(pack_se5m9m9m9(rgba, true) == pack_rgb9e5(0.5f, 2, 1));
     check(pack_rgb9e5(65408, 65408, 65408) == 0xffffffff);
     check(pack_rgb9e5(0, 0, 0) == 0);
+
+    // the rows give the same results as the single pixels: every half in every channel, then mixed ones
+    constexpr size_t pixels = 65536 + 3;
+    std::vector<uint16_t> row(pixels * 4);
+    std::vector<uint32_t> packed(pixels);
+    uint32_t random = 1;
+    for (int pass = 0; pass < 64; ++pass) {
+        for (size_t i = 0; i < row.size(); ++i) {
+            random = random * 1664525 + 1013904223;
+            row[i] = pass == 0 || (pass < 5 && i % 4 == size_t(pass - 1)) ? uint16_t(i / 4) : uint16_t(random >> 16);
+        }
+        const auto check_row = [&](const auto &pack_row, const auto &pack_pixel) {
+            pack_row(reinterpret_cast<uint8_t *>(packed.data()), reinterpret_cast<const uint8_t *>(row.data()));
+            for (size_t i = 0; i < pixels; ++i)
+                check(packed[i] == pack_pixel(std::array<uint16_t, 4>{ row[i * 4], row[i * 4 + 1], row[i * 4 + 2], row[i * 4 + 3] }));
+        };
+        for (const auto order : { PackedColorOrder::ABGR, PackedColorOrder::ARGB, PackedColorOrder::RGBA, PackedColorOrder::BGRA }) {
+            check_row([&](uint8_t *dst, const uint8_t *src) { pack_u2f10f10f10_row(dst, src, pixels, order); },
+                [&](const auto &pixel) { return pack_u2f10f10f10(pixel, order); });
+        }
+        for (const bool swap_rb : { false, true }) {
+            check_row([&](uint8_t *dst, const uint8_t *src) { pack_se5m9m9m9_row(dst, src, pixels, swap_rb); },
+                [&](const auto &pixel) { return pack_se5m9m9m9(pixel, swap_rb); });
+        }
+    }
     std::cout << "Packed format checks passed\n";
 }

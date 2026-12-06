@@ -91,14 +91,12 @@ static void pack_float_surface(uint8_t *dst, const uint8_t *src, const ColorSurf
     }
     const uint32_t pixel_stride = surface.stride_bytes / sizeof(uint32_t);
     for (uint32_t y = region.offset.y; y < region.offset.y + region.extent.height; ++y) {
-        for (uint32_t x = region.offset.x; x < region.offset.x + region.extent.width; ++x) {
-            std::array<uint16_t, 4> rgba;
-            memcpy(rgba.data(), src + (size_t(y) * pixel_stride + x) * sizeof(rgba), sizeof(rgba));
-            const uint32_t packed = surface.format == SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9
-                ? renderer::texture::pack_se5m9m9m9(rgba, surface.swizzle.r == vk::ComponentSwizzle::eB)
-                : renderer::texture::pack_u2f10f10f10(rgba, order);
-            memcpy(dst + size_t(y) * surface.stride_bytes + x * sizeof(packed), &packed, sizeof(packed));
-        }
+        const uint8_t *const src_row = src + (size_t(y) * pixel_stride + region.offset.x) * 4 * sizeof(uint16_t);
+        uint8_t *const dst_row = dst + size_t(y) * surface.stride_bytes + region.offset.x * sizeof(uint32_t);
+        if (surface.format == SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9)
+            renderer::texture::pack_se5m9m9m9_row(dst_row, src_row, region.extent.width, surface.swizzle.r == vk::ComponentSwizzle::eB);
+        else
+            renderer::texture::pack_u2f10f10f10_row(dst_row, src_row, region.extent.width, order);
     }
 }
 
