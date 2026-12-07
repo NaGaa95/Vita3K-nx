@@ -370,6 +370,8 @@ using namespace texture;
 bool TextureCache::init(const bool hashless_texture_cache, const fs::path &texture_folder, std::string_view game_id, const size_t sampler_cache_size) {
     use_protect = hashless_texture_cache;
 
+    content_lookup.clear();
+
     // initialize the texture queue
     texture_queue.init(TextureCacheSize);
     // set the proper index of each entry
@@ -759,6 +761,48 @@ static constexpr TextureGxmDataRepr strided_texture_mask = {
     0xF3FFFFFF
 };
 
+// hash_texture_data gives 0 for memory that is not mapped
+static constexpr uint64_t unreadable_texture_hash = 0 ^ 1;
+
+// Everything about the picture but its address. Two textures with the same key have the same image.
+static uint64_t get_content_key(TextureGxmDataRepr texture_repr, const uint32_t texture_size, const uint64_t hash) {
+    texture_repr[2] = 0;
+    const std::array<uint64_t, 4> content = { hash, texture_size, uint64_t(texture_repr[0]) << 32 | texture_repr[1], texture_repr[3] };
+    return std::max<uint64_t>(change_hash(content.data(), sizeof(content)), 1);
+}
+
+TextureCacheInfo *TextureCache::find_content(const TextureGxmDataRepr &texture_repr, const uint32_t texture_size, const uint64_t hash) {
+    const auto it = content_lookup.find(get_content_key(texture_repr, texture_size, hash));
+    if (it == content_lookup.end())
+        return nullptr;
+
+    // An image used since guest memory last changed still belongs to its address: taking it would make
+    // two textures with the same picture steal it from each other, with a new hash for each draw.
+    TextureCacheInfo *const info = it->second;
+    if (info->hashed_generation == hash_generation)
+        return nullptr;
+
+    const TextureGxmDataRepr found_repr = std::bit_cast<TextureGxmDataRepr>(info->texture);
+    const bool same_content = info->hash == hash && info->texture_size == texture_size && !info->is_imported
+        && found_repr[0] == texture_repr[0] && found_repr[1] == texture_repr[1] && found_repr[3] == texture_repr[3];
+    return same_content ? info : nullptr;
+}
+
+void TextureCache::remember_content(TextureCacheInfo &info) {
+    info.content_key = get_content_key(std::bit_cast<TextureGxmDataRepr>(info.texture), info.texture_size, info.hash);
+    content_lookup[info.content_key] = &info;
+}
+
+void TextureCache::forget_content(TextureCacheInfo &info) {
+    if (info.content_key == 0)
+        return;
+    // another image can have taken its place
+    const auto it = content_lookup.find(info.content_key);
+    if (it != content_lookup.end() && it->second == &info)
+        content_lookup.erase(it);
+    info.content_key = 0;
+}
+
 void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem) {
     R_PROFILE(__func__);
 
@@ -780,6 +824,12 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     const uint64_t palette_hash = paletted
         ? hash_palette_data(gxm_texture, base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 : 256, mem)
         : 0;
+    // the hash must cover everything that an upload reads
+    const auto can_reuse_content = [&](const uint32_t texture_size, const uint64_t hash) {
+        return use_sampler_cache && !import_textures && !export_textures && gxm_texture.data_addr != 0 && hash != unreadable_texture_hash
+            && !gxm::is_paletted_format(base_format) && !gxm::is_yuv_format(base_format) && texture_source_size(gxm_texture) <= texture_size;
+    };
+
     auto gxm_it = texture_lookup.find(texture_repr);
     if (gxm_it != texture_lookup.end())
         // we found the texture in the cache
@@ -791,22 +841,32 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     TextureCacheInfo *info;
     if (cached_gxm_texture_index == -1) {
         // Texture not found in cache.
-        // get the least recently used texture, which info_list_head points to
-        info = texture_queue.get_lru();
-        index = info->index;
-        if (info->texture_size > 0) {
-            // Cache is full.
-            LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
-            texture_lookup.erase(std::bit_cast<TextureGxmDataRepr>(info->texture));
-        }
-        texture_lookup[texture_repr] = info;
-
-        configure = true;
-        upload = true;
         // Hash all mip levels, falling back to the first when the full range is unmapped.
-        info->texture_size = gxm::texture_size(gxm_texture);
-        if (info->texture_size > 0 && !is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + info->texture_size))
-            info->texture_size = gxm::texture_size_first_mip(gxm_texture);
+        uint32_t texture_size = gxm::texture_size(gxm_texture);
+        if (texture_size > 0 && !is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + texture_size))
+            texture_size = gxm::texture_size_first_mip(gxm_texture);
+
+        // the xor 1 is to make sure it won't be the same as hash_texture_nostride
+        const uint64_t hash = import_textures || export_textures
+            ? hash_texture_nostride(gxm_texture, mem)
+            : hash_texture_data(gxm_texture, texture_size, mem) ^ 1;
+
+        // Games move their textures in memory: the picture can already be there for another address.
+        info = can_reuse_content(texture_size, hash) ? find_content(texture_repr, texture_size, hash) : nullptr;
+        if (!info) {
+            // get the least recently used texture, which info_list_head points to
+            info = texture_queue.get_lru();
+            if (info->texture_size > 0)
+                LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
+
+            configure = true;
+            upload = true;
+        }
+        if (info->texture_size > 0)
+            texture_lookup.erase(std::bit_cast<TextureGxmDataRepr>(info->texture));
+        info->texture_size = texture_size;
+        index = info->index;
+        texture_lookup[texture_repr] = info;
         // use the texture_repr representation, it contains everything we need and we can use it to erase the key
         // from texture_lookup later
         info->texture = std::bit_cast<SceGxmTexture>(texture_repr);
@@ -822,14 +882,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         }
 
         info->use_hash = true;
-        if (info->use_hash) {
-            if (import_textures || export_textures)
-                info->hash = hash_texture_nostride(gxm_texture, mem);
-            else
-                // the xor 1 is to make sure it won't be the same as hash_texture_nostride
-                info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
-            info->hashed_generation = hash_generation;
-        }
+        info->hash = hash;
+        info->hashed_generation = hash_generation;
     } else {
         // Texture is cached.
         index = cached_gxm_texture_index;
@@ -903,10 +957,13 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         if (export_textures && !importing_texture)
             export_select(gxm_texture);
 
+        forget_content(*info);
         if (importing_texture)
             import_upload_texture();
         else
             upload_texture(gxm_texture, mem);
+        if (info->use_hash && can_reuse_content(info->texture_size, info->hash))
+            remember_content(*info);
 
         if (!info->use_hash) {
             info->dirty = false;

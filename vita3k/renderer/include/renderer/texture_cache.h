@@ -51,6 +51,8 @@ typedef std::array<uint32_t, 4> TextureGxmDataRepr;
 struct TextureCacheInfo {
     uint64_t hash = 0;
     uint64_t palette_hash = 0;
+    // key in content_lookup, 0 if it is not there
+    uint64_t content_key = 0;
     // hash_generation of the texture cache when hash was computed
     uint64_t hashed_generation = 0;
     SceGxmTexture texture;
@@ -148,6 +150,11 @@ public:
 
     // used to quickly get the info from a hash of a gxm_texture
     unordered_map_fast<TextureGxmDataRepr, TextureCacheInfo *> texture_lookup;
+    // the images by the picture they hold, to reuse them for a texture at another address
+    unordered_map_fast<uint64_t, TextureCacheInfo *> content_lookup;
+    TextureCacheInfo *find_content(const TextureGxmDataRepr &texture_repr, uint32_t texture_size, uint64_t hash);
+    void remember_content(TextureCacheInfo &info);
+    void forget_content(TextureCacheInfo &info);
     lru::Queue<TextureCacheInfo> texture_queue;
 
     // when use_sampler_cache is set to true, used to quickly get a cached sampler
