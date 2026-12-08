@@ -80,9 +80,10 @@ private:
     std::array<Shader, 3> fragment_shaders;
     bool shaders_loaded = false;
 
-    // FSR 1.0 upscales to this image, then sharpens it on the screen
+    // FSR 1.0 upscales to this image, then sharpens it on the screen. Larger frames are only sharpened
     Shader fsr_easu_shader;
     Shader fsr_rcas_shader;
+    Shader fsr_sharpen_shader;
     Image fsr_image;
 
     FrameGeneration frame_generation;
