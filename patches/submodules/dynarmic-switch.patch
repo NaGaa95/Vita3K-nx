@@ -399,11 +399,42 @@ index bfa87d96..6fdf1d25 100644
  };
  
  }  // namespace oaknut
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 6f0813ca..81768110 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -179,6 +179,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/coprocessor.h
+         interface/A32/coprocessor_util.h
+         interface/A32/disassembler.h
++        interface/A32/shared_code.h
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+     )
+@@ -386,6 +387,8 @@ if ("arm64" IN_LIST ARCHITECTURE)
+             backend/arm64/a32_address_space.h
+             backend/arm64/a32_core.h
+             backend/arm64/a32_interface.cpp
++            backend/arm64/a32_shared_code.cpp
++            backend/arm64/a32_shared_code.h
+         )
+     endif()
+ 
 diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
-index bbdf925f..799b997c 100644
+index bbdf925f..4e57a4e7 100644
 --- a/src/dynarmic/backend/arm64/a32_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
-@@ -10,6 +10,7 @@
+@@ -5,17 +5,25 @@
+ 
+ #include "dynarmic/backend/arm64/a32_address_space.h"
+ 
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
++#include "dynarmic/backend/arm64/a32_shared_code.h"
+ #include "dynarmic/backend/arm64/abi.h"
  #include "dynarmic/backend/arm64/devirtualize.h"
  #include "dynarmic/backend/arm64/emit_arm64.h"
  #include "dynarmic/backend/arm64/stack_layout.h"
@@ -411,7 +442,15 @@ index bbdf925f..799b997c 100644
  #include "dynarmic/common/cast_util.h"
  #include "dynarmic/common/fp/fpcr.h"
  #include "dynarmic/frontend/A32/a32_location_descriptor.h"
-@@ -161,6 +162,20 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+ #include "dynarmic/interface/A32/config.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
++#include "dynarmic/ir/microinstruction.h"
++#include "dynarmic/ir/opcodes.h"
+ #include "dynarmic/ir/opt/passes.h"
+ 
+ namespace Dynarmic::Backend::Arm64 {
+@@ -161,8 +169,57 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
      EmitPrelude();
  }
  
@@ -429,10 +468,48 @@ index bbdf925f..799b997c 100644
 +    return GetOrEmit(descriptor);
 +}
 +
++struct A32AddressSpace::CodeReader final : A32::TranslateCallbacks {
++    explicit CodeReader(const A32AddressSpace& space, u32 start)
++            : space(space), start(start & ~u32(3)) {
++        space.guest_code.clear();
++        space.is_guest_code_known = true;
++    }
++
++    std::optional<u32> MemoryReadCode(A32::VAddr vaddr) override {
++        const std::optional<u32> word = space.conf.callbacks->MemoryReadCode(vaddr);
++        const size_t index = (vaddr - start) / 4;
++        if (word && index == space.guest_code.size()) {
++            space.guest_code.push_back(*word);
++        } else if (!word || index > space.guest_code.size() || space.guest_code[index] != *word) {
++            space.is_guest_code_known = false;
++        }
++        return word;
++    }
++
++    bool PreCodeReadHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override {
++        return space.conf.callbacks->PreCodeReadHook(is_thumb, pc, ir);
++    }
++
++    void PreCodeTranslationHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override {
++        space.conf.callbacks->PreCodeTranslationHook(is_thumb, pc, ir);
++    }
++
++    std::uint64_t GetTicksForCode(bool is_thumb, A32::VAddr vaddr, std::uint32_t instruction) override {
++        return space.conf.callbacks->GetTicksForCode(is_thumb, vaddr, instruction);
++    }
++
++    const A32AddressSpace& space;
++    const u32 start;
++};
++
  IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
-     IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++    CodeReader reader{*this, A32::LocationDescriptor{descriptor}.PC()};
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, &reader, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
  
-@@ -318,12 +333,13 @@ void A32AddressSpace::EmitPrelude() {
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+@@ -318,12 +375,13 @@ void A32AddressSpace::EmitPrelude() {
  
          code.LDR(X0, l_this);
          code.MOV(X1, Xstate);
@@ -448,18 +525,156 @@ index bbdf925f..799b997c 100644
          };
  
          code.align(8);
+@@ -414,11 +472,108 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+     };
+ }
+ 
+-void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+-    const A32::LocationDescriptor descriptor{block.Location()};
+-    const A32::LocationDescriptor end_location{block.EndLocation()};
+-    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
++void A32AddressSpace::RegisterNewBasicBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) {
++    const A32::LocationDescriptor descriptor{location};
++    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), A32::LocationDescriptor{end_location}.PC() - 1);
+     block_ranges.AddRange(range, descriptor);
+ }
+ 
++void A32AddressSpace::TranslationStarted() {
++    conf.callbacks->TranslationStarted();
++}
++
++void A32AddressSpace::TranslationFinished() {
++    conf.callbacks->TranslationFinished();
++}
++
++CodePtr A32AddressSpace::EmitSharedBlock(IR::LocationDescriptor descriptor) {
++    if (!conf.shared_code) {
++        return nullptr;
++    }
++    const std::optional<SharedBlock> shared = conf.shared_code->impl->Find(descriptor.Value());
++    if (!shared) {
++        return nullptr;
++    }
++    u32 vaddr = A32::LocationDescriptor{descriptor}.PC() & ~u32(3);
++    for (const u32 word : shared->guest_code) {
++        if (conf.callbacks->MemoryReadCode(vaddr) != word) {
++            return nullptr;
++        }
++        vaddr += 4;
++    }
++
++    MakeRoomForBlock();
++
++    EmittedBlockInfo block_info;
++    block_info.entry_point = code.xptr<CodePtr>();
++    block_info.size = shared->code.size_bytes();
++    block_info.relocations.reserve(shared->relocations.size());
++    for (const auto& relocation : shared->relocations) {
++        block_info.relocations.push_back({relocation.code_offset, static_cast<LinkTarget>(relocation.target)});
++    }
++    for (const auto& relocation : shared->block_relocations) {
++        block_info.block_relocations[IR::LocationDescriptor{relocation.descriptor}].push_back({relocation.code_offset, static_cast<BlockRelocationType>(relocation.type)});
++    }
++
++    UnprotectCodeMemory();
++    std::memcpy(code.wptr<u32*>(), shared->code.data(), shared->code.size_bytes());
++    code.set_offset(code.offset() + shared->code.size_bytes());
++    const CodePtr entry_point = AddBlock(std::move(block_info), descriptor, IR::LocationDescriptor{shared->end_location});
++    ProtectCodeMemory();
++    return entry_point;
++}
++
++bool A32AddressSpace::CanShareBlock(const IR::Block& block) const {
++    if (!conf.shared_code) {
++        return false;
++    }
++    // These put addresses of this Jit in the code
++    return std::none_of(block.begin(), block.end(), [](const IR::Inst& inst) {
++        switch (inst.GetOpcode()) {
++        case IR::Opcode::CallHostFunction:
++        case IR::Opcode::A32CoprocInternalOperation:
++        case IR::Opcode::A32CoprocSendOneWord:
++        case IR::Opcode::A32CoprocSendTwoWords:
++        case IR::Opcode::A32CoprocGetOneWord:
++        case IR::Opcode::A32CoprocGetTwoWords:
++        case IR::Opcode::A32CoprocLoadWords:
++        case IR::Opcode::A32CoprocStoreWords:
++            return true;
++        default:
++            return false;
++        }
++    });
++}
++
++void A32AddressSpace::ShareBlock(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location, CodePtr entry_point) {
++    const EmittedBlockInfo& block_info = block_infos.at(entry_point);
++    const u32 start = A32::LocationDescriptor{descriptor}.PC() & ~u32(3);
++    const u32 end = A32::LocationDescriptor{end_location}.PC();
++    const size_t guest_code_size = (u64(end) + 3 - start) / 4;
++    if (!is_guest_code_known || end <= start || guest_code_size > guest_code.size() || !block_info.fastmem_patch_info.empty()) {
++        return;
++    }
++
++    std::vector<SharedRelocation> relocations;
++    relocations.reserve(block_info.relocations.size());
++    for (const auto& [code_offset, target] : block_info.relocations) {
++        relocations.push_back({static_cast<u32>(code_offset), static_cast<u32>(target)});
++    }
++    std::vector<SharedBlockRelocation> block_relocations;
++    for (const auto& [target, list] : block_info.block_relocations) {
++        for (const auto& [code_offset, type] : list) {
++            block_relocations.push_back({target.Value(), static_cast<u32>(code_offset), static_cast<u32>(type)});
++        }
++    }
++
++    const auto* const written = reinterpret_cast<const std::byte*>(mem.ptr()) + (entry_point - reinterpret_cast<CodePtr>(mem.exec_ptr()));
++    conf.shared_code->impl->Add(descriptor.Value(), SharedBlock{
++                                                        .end_location = end_location.Value(),
++                                                        .block_relocations = block_relocations,
++                                                        .relocations = relocations,
++                                                        .guest_code = std::span{guest_code}.first(guest_code_size),
++                                                        .code = {reinterpret_cast<const u32*>(written), block_info.size / sizeof(u32)},
++                                                    });
++}
++
+ }  // namespace Dynarmic::Backend::Arm64
 diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
-index 3b9e9fb2..db4b4bea 100644
+index 3b9e9fb2..2afd1242 100644
 --- a/src/dynarmic/backend/arm64/a32_address_space.h
 +++ b/src/dynarmic/backend/arm64/a32_address_space.h
-@@ -25,6 +25,7 @@ protected:
+@@ -5,6 +5,8 @@
+ 
+ #pragma once
+ 
++#include <vector>
++
+ #include "dynarmic/backend/arm64/address_space.h"
+ #include "dynarmic/backend/block_range_information.h"
+ #include "dynarmic/interface/A32/config.h"
+@@ -25,11 +27,22 @@ protected:
      friend class A32Core;
  
      void EmitPrelude();
 +    CodePtr GetOrEmitFromDispatcher(IR::LocationDescriptor descriptor, volatile u32* halt_reason);
      EmitConfig GetEmitConfig() override;
-     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+-    void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
++    void RegisterNewBasicBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) override;
++    void TranslationStarted() override;
++    void TranslationFinished() override;
++    CodePtr EmitSharedBlock(IR::LocationDescriptor descriptor) override;
++    bool CanShareBlock(const IR::Block& block) const override;
++    void ShareBlock(IR::LocationDescriptor descriptor, IR::LocationDescriptor end_location, CodePtr entry_point) override;
  
+     const A32::UserConfig conf;
+     BlockRangeInformation<u32> block_ranges;
++
++    // The guest code the last block was translated from, for the shared code: another thread may change the memory
++    struct CodeReader;
++    mutable std::vector<u32> guest_code;
++    mutable bool is_guest_code_known = false;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
 diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
 index 6b38c410..8283865e 100644
 --- a/src/dynarmic/backend/arm64/a32_interface.cpp
@@ -529,8 +744,232 @@ index 6b38c410..8283865e 100644
  HaltReason Jit::Run() {
      return impl->Run();
  }
+diff --git a/src/dynarmic/backend/arm64/a32_shared_code.cpp b/src/dynarmic/backend/arm64/a32_shared_code.cpp
+new file mode 100644
+index 00000000..d64cbf66
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/a32_shared_code.cpp
+@@ -0,0 +1,101 @@
++/* This file is part of the dynarmic project.
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#include "dynarmic/backend/arm64/a32_shared_code.h"
++
++#include <cstring>
++#include <new>
++
++namespace Dynarmic::A32 {
++
++SharedCode::SharedCode(std::size_t max_size)
++        : impl(std::make_unique<Impl>(max_size)) {}
++
++SharedCode::~SharedCode() = default;
++
++SharedCode::Impl::Impl(size_t max_size)
++        : max_size(max_size) {
++    chunks.reserve(max_size / chunk_size);
++    for (Shard& shard : shards) {
++        shard.blocks.reserve(1024);
++    }
++}
++
++SharedCode::Impl::Shard& SharedCode::Impl::ShardOf(u64 location) {
++    return shards[(location * 0x9E3779B97F4A7C15) >> (64 - shard_bits)];
++}
++
++std::optional<Backend::Arm64::SharedBlock> SharedCode::Impl::Find(u64 location) {
++    const StoredBlock* stored;
++    {
++        Shard& shard = ShardOf(location);
++        const std::lock_guard lock{shard.mutex};
++        const auto iter = shard.blocks.find(location);
++        if (iter == shard.blocks.end()) {
++            return std::nullopt;
++        }
++        stored = iter->second;
++    }
++
++    const u8* memory = reinterpret_cast<const u8*>(stored + 1);
++    const auto take = [&memory]<typename T>(std::span<const T>& to, size_t count) {
++        to = {reinterpret_cast<const T*>(memory), count};
++        memory += to.size_bytes();
++    };
++    SharedBlock block{.end_location = stored->end_location};
++    take(block.block_relocations, stored->block_relocation_count);
++    take(block.relocations, stored->relocation_count);
++    take(block.guest_code, stored->guest_code_size);
++    take(block.code, stored->code_size);
++    return block;
++}
++
++u8* SharedCode::Impl::Allocate(size_t size) {
++    size = (size + 7) & ~size_t(7);
++    const std::lock_guard lock{chunks_mutex};
++    if (chunk_used + size > chunk_size) {
++        if (size > chunk_size || (chunks.size() + 1) * chunk_size > max_size) {
++            return nullptr;
++        }
++        auto* const chunk = new (std::nothrow) u8[chunk_size];
++        if (!chunk) {
++            return nullptr;
++        }
++        chunks.emplace_back(chunk);
++        chunk_used = 0;
++    }
++    u8* const result = chunks.back().get() + chunk_used;
++    chunk_used += size;
++    return result;
++}
++
++void SharedCode::Impl::Add(u64 location, const SharedBlock& block) {
++    u8* memory = Allocate(sizeof(StoredBlock) + block.block_relocations.size_bytes() + block.relocations.size_bytes() + block.guest_code.size_bytes() + block.code.size_bytes());
++    if (!memory) {
++        return;
++    }
++
++    const auto* const stored = new (memory) StoredBlock{
++        .end_location = block.end_location,
++        .block_relocation_count = static_cast<u32>(block.block_relocations.size()),
++        .relocation_count = static_cast<u32>(block.relocations.size()),
++        .guest_code_size = static_cast<u32>(block.guest_code.size()),
++        .code_size = static_cast<u32>(block.code.size()),
++    };
++    memory += sizeof(StoredBlock);
++    const auto put = [&memory](const auto& from) {
++        std::memcpy(memory, from.data(), from.size_bytes());
++        memory += from.size_bytes();
++    };
++    put(block.block_relocations);
++    put(block.relocations);
++    put(block.guest_code);
++    put(block.code);
++
++    Shard& shard = ShardOf(location);
++    const std::lock_guard lock{shard.mutex};
++    shard.blocks.insert_or_assign(location, stored);
++}
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/backend/arm64/a32_shared_code.h b/src/dynarmic/backend/arm64/a32_shared_code.h
+new file mode 100644
+index 00000000..145bab4f
+--- /dev/null
++++ b/src/dynarmic/backend/arm64/a32_shared_code.h
+@@ -0,0 +1,80 @@
++/* This file is part of the dynarmic project.
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <vector>
++
++#include <mcl/stdint.hpp>
++#include <tsl/robin_map.h>
++
++#include "dynarmic/interface/A32/shared_code.h"
++
++namespace Dynarmic::Backend::Arm64 {
++
++struct SharedRelocation {
++    u32 code_offset;
++    u32 target;
++};
++
++struct SharedBlockRelocation {
++    u64 descriptor;
++    u32 code_offset;
++    u32 type;
++};
++
++// The code of a block before it is linked, and the guest code it was translated from
++struct SharedBlock {
++    u64 end_location;
++    std::span<const SharedBlockRelocation> block_relocations;
++    std::span<const SharedRelocation> relocations;
++    std::span<const u32> guest_code;
++    std::span<const u32> code;
++};
++
++}  // namespace Dynarmic::Backend::Arm64
++
++struct Dynarmic::A32::SharedCode::Impl {
++    using SharedBlock = Backend::Arm64::SharedBlock;
++
++    explicit Impl(size_t max_size);
++
++    // What the block refers to stays valid as long as this object.
++    std::optional<SharedBlock> Find(u64 location);
++    // Replaces the block that was there.
++    void Add(u64 location, const SharedBlock& block);
++
++private:
++    // Followed by the block relocations, the relocations, the guest code and the code
++    struct StoredBlock {
++        u64 end_location;
++        u32 block_relocation_count;
++        u32 relocation_count;
++        u32 guest_code_size;
++        u32 code_size;
++    };
++
++    struct Shard {
++        std::mutex mutex;
++        tsl::robin_map<u64, const StoredBlock*> blocks;
++    };
++
++    Shard& ShardOf(u64 location);
++    u8* Allocate(size_t size);
++
++    static constexpr size_t shard_bits = 6;
++    static constexpr size_t chunk_size = 1024 * 1024;
++
++    const size_t max_size;
++    std::array<Shard, size_t(1) << shard_bits> shards;
++
++    std::mutex chunks_mutex;
++    std::vector<std::unique_ptr<u8[]>> chunks;
++    size_t chunk_used = chunk_size;
++};
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+index d4fe9a9c..de4e0616 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -590,10 +590,9 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+     };
+ }
+ 
+-void A64AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+-    const A64::LocationDescriptor descriptor{block.Location()};
+-    const A64::LocationDescriptor end_location{block.EndLocation()};
+-    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
++void A64AddressSpace::RegisterNewBasicBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) {
++    const A64::LocationDescriptor descriptor{location};
++    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), A64::LocationDescriptor{end_location}.PC() - 1);
+     block_ranges.AddRange(range, descriptor);
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.h b/src/dynarmic/backend/arm64/a64_address_space.h
+index 86eae4dd..e6c77f7c 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.h
++++ b/src/dynarmic/backend/arm64/a64_address_space.h
+@@ -26,7 +26,7 @@ protected:
+ 
+     void EmitPrelude();
+     EmitConfig GetEmitConfig() override;
+-    void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
++    void RegisterNewBasicBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) override;
+ 
+     const A64::UserConfig conf;
+     BlockRangeInformation<u64> block_ranges;
 diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
-index 2c7ae777..a231f7b3 100644
+index 2c7ae777..056af41d 100644
 --- a/src/dynarmic/backend/arm64/address_space.cpp
 +++ b/src/dynarmic/backend/arm64/address_space.cpp
 @@ -23,7 +23,7 @@ namespace Dynarmic::Backend::Arm64 {
@@ -542,7 +981,31 @@ index 2c7ae777..a231f7b3 100644
          , fastmem_manager(exception_handler) {
      ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
  
-@@ -98,7 +98,9 @@ void AddressSpace::ClearCache() {
+@@ -65,9 +65,21 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+         return block_entry;
+     }
+ 
++    TranslationStarted();
++    if (const CodePtr entry_point = EmitSharedBlock(descriptor)) {
++        TranslationFinished();
++        return entry_point;
++    }
++
+     IR::Block ir_block = GenerateIR(descriptor);
+-    const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+-    return block_info.entry_point;
++    const IR::LocationDescriptor end_location = ir_block.EndLocation();
++    const bool can_share = CanShareBlock(ir_block);
++    const CodePtr entry_point = Emit(std::move(ir_block));
++    if (can_share) {
++        ShareBlock(descriptor, end_location, entry_point);
++    }
++    TranslationFinished();
++    return entry_point;
+ }
+ 
+ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors) {
+@@ -98,7 +110,9 @@ void AddressSpace::ClearCache() {
  }
  
  void AddressSpace::DumpDisassembly() const {
@@ -553,19 +1016,67 @@ index 2c7ae777..a231f7b3 100644
          std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
      }
  }
-@@ -108,7 +110,10 @@ size_t AddressSpace::GetRemainingSize() {
+@@ -107,36 +121,55 @@ size_t AddressSpace::GetRemainingSize() {
+     return code_cache_size - static_cast<size_t>(code.offset());
  }
  
- EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+-EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
 -    if (GetRemainingSize() < 1024 * 1024) {
++void AddressSpace::MakeRoomForBlock() {
 +    // 256 KiB: the reserve only has to fit one block emission. The upstream
 +    // 1 MiB figure was sized against 128 MiB caches and wastes 12.5% of the
 +    // Switch port's 8 MiB slices.
 +    if (GetRemainingSize() < 256 * 1024) {
          ClearCache();
      }
++}
++
++CodePtr AddressSpace::Emit(IR::Block block) {
++    MakeRoomForBlock();
++    if (!emit_config) {
++        emit_config = GetEmitConfig();
++    }
++    const IR::LocationDescriptor location = block.Location();
++    const IR::LocationDescriptor end_location = block.EndLocation();
  
-@@ -136,7 +141,7 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+     UnprotectCodeMemory();
++    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), *emit_config, fastmem_manager);
++    const CodePtr entry_point = AddBlock(std::move(block_info), location, end_location);
++    ProtectCodeMemory();
++    return entry_point;
++}
+ 
+-    EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
++CodePtr AddressSpace::AddBlock(EmittedBlockInfo new_block_info, IR::LocationDescriptor location, IR::LocationDescriptor end_location) {
++    const CodePtr entry_point = new_block_info.entry_point;
+ 
+-    ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
+-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
+-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
++    ASSERT(block_entries.insert({location, entry_point}).second);
++    ASSERT(reverse_block_entries.insert({entry_point, location}).second);
++    const auto [iter, inserted] = block_infos.emplace(entry_point, std::move(new_block_info));
++    ASSERT(inserted);
++    const EmittedBlockInfo& block_info = iter->second;
+ 
+     Link(block_info);
+-    RelinkForDescriptor(block.Location(), block_info.entry_point);
++    RelinkForDescriptor(location, entry_point);
+ 
+-    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+-    ProtectCodeMemory();
++    mem.invalidate(reinterpret_cast<u32*>(entry_point), block_info.size);
+ 
+-    RegisterNewBasicBlock(block, block_info);
++    RegisterNewBasicBlock(location, end_location);
+ 
+-    return block_info;
++    return entry_point;
+ }
+ 
+-void AddressSpace::Link(EmittedBlockInfo& block_info) {
++void AddressSpace::Link(const EmittedBlockInfo& block_info) {
+     using namespace oaknut;
      using namespace oaknut::util;
  
      for (auto [ptr_offset, target] : block_info.relocations) {
@@ -574,7 +1085,16 @@ index 2c7ae777..a231f7b3 100644
          c.set_xptr(reinterpret_cast<u32*>(block_info.entry_point + ptr_offset));
  
          switch (target) {
-@@ -276,7 +281,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
+@@ -265,7 +298,7 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         }
+     }
+ 
+-    for (auto [target_descriptor, list] : block_info.block_relocations) {
++    for (const auto& [target_descriptor, list] : block_info.block_relocations) {
+         block_references[target_descriptor].insert(block_info.entry_point);
+         LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
+     }
+@@ -276,7 +309,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
      using namespace oaknut::util;
  
      for (auto [ptr_offset, type] : block_relocations_list) {
@@ -583,6 +1103,153 @@ index 2c7ae777..a231f7b3 100644
          c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
  
          switch (type) {
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566bd..607e5f59 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -47,7 +47,13 @@ public:
+ 
+ protected:
+     virtual EmitConfig GetEmitConfig() = 0;
+-    virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
++    virtual void RegisterNewBasicBlock(IR::LocationDescriptor location, IR::LocationDescriptor end_location) = 0;
++    virtual void TranslationStarted() {}
++    virtual void TranslationFinished() {}
++    // Copies the block that another Jit translated, or returns nullptr.
++    virtual CodePtr EmitSharedBlock(IR::LocationDescriptor) { return nullptr; }
++    virtual bool CanShareBlock(const IR::Block&) const { return false; }
++    virtual void ShareBlock(IR::LocationDescriptor, IR::LocationDescriptor, CodePtr) {}
+ 
+     void ProtectCodeMemory() {
+ #if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) || defined(__APPLE__) || defined(__OpenBSD__)
+@@ -62,8 +68,11 @@ protected:
+     }
+ 
+     size_t GetRemainingSize();
+-    EmittedBlockInfo Emit(IR::Block ir_block);
+-    void Link(EmittedBlockInfo& block);
++    void MakeRoomForBlock();
++    CodePtr Emit(IR::Block ir_block);
++    // Links the code that was just written
++    CodePtr AddBlock(EmittedBlockInfo block_info, IR::LocationDescriptor location, IR::LocationDescriptor end_location);
++    void Link(const EmittedBlockInfo& block);
+     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+ 
+@@ -80,6 +89,7 @@ protected:
+     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
+     tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
+ 
++    std::optional<EmitConfig> emit_config;
+     ExceptionHandler exception_handler;
+     FastmemManager fastmem_manager;
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 1ecb5424..4f2187f9 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -191,6 +191,55 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t
+     }
+ }
+ 
++static tsl::robin_map<IR::Inst*, IR::Inst*> FindMultiplyAdds(IR::Block& block) {
++    tsl::robin_map<IR::Inst*, IR::Inst*> pairs;
++    for (auto& inst : block) {
++        const auto op = inst.GetOpcode();
++        const bool sub = op == IR::Opcode::Sub32 || op == IR::Opcode::Sub64;
++        if (!sub && op != IR::Opcode::Add32 && op != IR::Opcode::Add64) {
++            continue;
++        }
++        if (inst.HasAssociatedPseudoOperation() || !inst.GetArg(2).IsImmediate() || inst.GetArg(2).GetU1() != sub) {
++            continue;
++        }
++        const auto mul_op = inst.GetType() == IR::Type::U32 ? IR::Opcode::Mul32 : IR::Opcode::Mul64;
++        for (size_t i = sub ? 1 : 0; i < 2; ++i) {
++            const auto product = inst.GetArg(i);
++            if (product.IsImmediate() || inst.GetArg(1 - i).IsImmediate()) {
++                continue;
++            }
++            auto* mul = product.GetInst();
++            if (mul->GetOpcode() != mul_op || mul->UseCount() != 1 || mul->HasAssociatedPseudoOperation()) {
++                continue;
++            }
++            pairs.emplace(mul, nullptr);
++            pairs.emplace(&inst, mul);
++            break;
++        }
++    }
++    return pairs;
++}
++
++template<size_t bitsize>
++static void EmitMultiplyAdd(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, IR::Inst* mul) {
++    const bool sub = inst->GetOpcode() == IR::Opcode::Sub32 || inst->GetOpcode() == IR::Opcode::Sub64;
++    const auto accumulator = inst->GetArg(inst->GetArg(0).GetInst() == mul ? 1 : 0);
++    // Consume the multiply inputs here so they stay live until the combined instruction.
++    auto lhs = ctx.reg_alloc.GetArgument(mul->GetArg(0));
++    auto rhs = ctx.reg_alloc.GetArgument(mul->GetArg(1));
++    auto acc = ctx.reg_alloc.GetArgument(accumulator);
++    auto result = ctx.reg_alloc.WriteReg<bitsize>(inst);
++    auto Rlhs = ctx.reg_alloc.ReadReg<bitsize>(lhs);
++    auto Rrhs = ctx.reg_alloc.ReadReg<bitsize>(rhs);
++    auto Racc = ctx.reg_alloc.ReadReg<bitsize>(acc);
++    RegAlloc::Realize(result, Rlhs, Rrhs, Racc);
++    if (sub) {
++        code.MSUB(*result, *Rlhs, *Rrhs, *Racc);
++    } else {
++        code.MADD(*result, *Rlhs, *Rrhs, *Racc);
++    }
++}
++
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+     if (conf.very_verbose_debugging_output) {
+         std::puts(IR::DumpBlock(block).c_str());
+@@ -199,8 +248,11 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     EmittedBlockInfo ebi;
+ 
+     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
+-    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
++    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER, conf.HasOptimization(OptimizationFlag::MiscIROpt)};
+     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
++    const auto multiply_adds = conf.HasOptimization(OptimizationFlag::MiscIROpt)
++                                 ? FindMultiplyAdds(block)
++                                 : tsl::robin_map<IR::Inst*, IR::Inst*>{};
+ 
+     ebi.entry_point = code.xptr<CodePtr>();
+ 
+@@ -220,7 +272,17 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
+-        switch (inst->GetOpcode()) {
++        if (const auto combined = multiply_adds.find(inst); combined != multiply_adds.end()) {
++            if (!combined->second) {
++                continue;
++            }
++            if (inst->GetType() == IR::Type::U32) {
++                EmitMultiplyAdd<32>(code, ctx, inst, combined->second);
++            } else {
++                EmitMultiplyAdd<64>(code, ctx, inst, combined->second);
++            }
++        } else {
++            switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)                    \
+     case IR::Opcode::name:                         \
+         EmitIR<IR::Opcode::name>(code, ctx, inst); \
+@@ -237,9 +299,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+ #undef OPCODE
+ #undef A32OPC
+ #undef A64OPC
+-        default:
+-            ASSERT_FALSE("Invalid opcode: {}", inst->GetOpcode());
+-            break;
++            default:
++                ASSERT_FALSE("Invalid opcode: {}", inst->GetOpcode());
++                break;
++            }
+         }
+ 
+         reg_alloc.UpdateAllUses();
 diff --git a/src/dynarmic/backend/arm64/exclusive_monitor.cpp b/src/dynarmic/backend/arm64/exclusive_monitor.cpp
 index d57a29cd..6ab2a894 100644
 --- a/src/dynarmic/backend/arm64/exclusive_monitor.cpp
@@ -625,6 +1292,140 @@ index d57a29cd..6ab2a894 100644
 +#endif
 +
  }  // namespace Dynarmic
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index fedee02f..95d1823d 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -130,16 +130,21 @@ void HostLocInfo::UpdateUses() {
+ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
+     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
+     for (size_t i = 0; i < inst->NumArgs(); i++) {
+-        const IR::Value arg = inst->GetArg(i);
+-        ret[i].value = arg;
+-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+-            ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
+-            ValueInfo(arg.GetInst()).uses_this_inst++;
+-        }
++        ret[i].value = GetArgument(inst->GetArg(i)).value;
+     }
+     return ret;
+ }
+ 
++Argument RegAlloc::GetArgument(IR::Value value) {
++    Argument arg{*this};
++    arg.value = value;
++    if (!value.IsImmediate() && !IsValuelessType(value.GetType())) {
++        ASSERT_MSG(ValueLocation(value.GetInst()), "argument must already been defined");
++        ValueInfo(value.GetInst()).uses_this_inst++;
++    }
++    return arg;
++}
++
+ bool RegAlloc::WasValueDefined(IR::Inst* inst) const {
+     return defined_insts.count(inst) > 0;
+ }
+@@ -397,19 +402,31 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
+ }
+ 
+ template<HostLoc::Kind kind>
+-int RegAlloc::RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value) {
++std::pair<int, bool> RegAlloc::RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value) {
+     defined_insts.insert(write_value);
+-
+-    // TODO: Move elimination
++    ASSERT(!ValueLocation(write_value));
++
++    if (kind != HostLoc::Kind::Flags && enable_register_reuse && !read_value.IsImmediate()) {
++        const auto location = ValueLocation(read_value.GetInst());
++        ASSERT(location);
++        auto& info = ValueInfo(*location);
++        if (location->kind == kind && info.IsOneRemainingUse() && info.locked == 1 && !info.realized) {
++            // Retire the input and its lock before assigning the register to the output.
++            info.locked = 0;
++            info.UpdateUses();
++            info.SetupLocation(write_value);
++            return {location->index, true};
++        }
++    }
+ 
+     const int write_loc = RealizeWriteImpl<kind>(write_value);
+ 
+     if constexpr (kind == HostLoc::Kind::Gpr) {
+         LoadCopyInto(read_value, oaknut::XReg{write_loc});
+-        return write_loc;
++        return {write_loc, false};
+     } else if constexpr (kind == HostLoc::Kind::Fpr) {
+         LoadCopyInto(read_value, oaknut::QReg{write_loc});
+-        return write_loc;
++        return {write_loc, false};
+     } else if constexpr (kind == HostLoc::Kind::Flags) {
+         ASSERT_FALSE("Incorrect function for ReadWrite of flags");
+     } else {
+@@ -423,9 +440,9 @@ template int RegAlloc::RealizeReadImpl<HostLoc::Kind::Flags>(const IR::Value& va
+ template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Gpr>(const IR::Inst* value);
+ template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Fpr>(const IR::Inst* value);
+ template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Flags>(const IR::Inst* value);
+-template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&, const IR::Inst*);
+-template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
+-template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
++template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&, const IR::Inst*);
++template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
++template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
+ 
+ int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const {
+     const auto empty = std::find_if(order.begin(), order.end(), [&](int i) { return regs[i].IsCompletelyEmpty(); });
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 3a2d5388..c737c121 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -157,10 +157,11 @@ class RegAlloc final {
+ public:
+     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
+ 
+-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
+-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{std::random_device{}()} {}
++    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order, bool enable_register_reuse)
++            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, enable_register_reuse{enable_register_reuse}, rand_gen{std::random_device{}()} {}
+ 
+     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
++    Argument GetArgument(IR::Value value);
+     bool WasValueDefined(IR::Inst* inst) const;
+ 
+     auto ReadX(Argument& arg) { return RAReg<oaknut::XReg>{*this, RWType::Read, arg.value, nullptr}; }
+@@ -309,7 +310,7 @@ private:
+     template<HostLoc::Kind kind>
+     int RealizeWriteImpl(const IR::Inst* value);
+     template<HostLoc::Kind kind>
+-    int RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
++    std::pair<int, bool> RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
+ 
+     int AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const;
+     void SpillGpr(int index);
+@@ -327,6 +328,7 @@ private:
+     FpsrManager& fpsr_manager;
+     std::vector<int> gpr_order;
+     std::vector<int> fpr_order;
++    bool enable_register_reuse;
+ 
+     std::array<HostLocInfo, 32> gprs;
+     std::array<HostLocInfo, 32> fprs;
+@@ -365,9 +367,14 @@ void RAReg<T>::Realize() {
+     case RWType::Write:
+         reg = T{reg_alloc.RealizeWriteImpl<kind>(write_value)};
+         break;
+-    case RWType::ReadWrite:
+-        reg = T{reg_alloc.RealizeReadWriteImpl<kind>(read_value, write_value)};
++    case RWType::ReadWrite: {
++        const auto [index, reused] = reg_alloc.RealizeReadWriteImpl<kind>(read_value, write_value);
++        reg = T{index};
++        if (reused) {
++            rw = RWType::Write;
++        }
+         break;
++    }
+     default:
+         ASSERT_FALSE("Invalid RWType");
+     }
 diff --git a/src/dynarmic/common/spin_lock_arm64.cpp b/src/dynarmic/common/spin_lock_arm64.cpp
 index ccf807e2..2d9a46fd 100644
 --- a/src/dynarmic/common/spin_lock_arm64.cpp
@@ -792,6 +1593,72 @@ index e1c5b40f..e9490e7b 100644
      /**
       * Invalidate the code cache at a range of addresses.
       * @param start_address The starting address of the range to invalidate.
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06e..f2fa5825 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -25,6 +25,7 @@ namespace A32 {
+ using VAddr = std::uint32_t;
+ 
+ class Coprocessor;
++class SharedCode;
+ 
+ enum class Exception {
+     /// An UndefinedFault occured due to executing instruction with an unallocated encoding
+@@ -100,6 +101,10 @@ struct UserCallbacks : public TranslateCallbacks {
+     // A conservative implementation that always returns false is safe.
+     virtual bool IsReadOnlyMemory(VAddr /*vaddr*/) { return false; }
+ 
++    // These are called before and after a block is translated, which allocates a lot.
++    virtual void TranslationStarted() {}
++    virtual void TranslationFinished() {}
++
+     /// The interpreter must execute exactly num_instructions starting from PC.
+     virtual void InterpreterFallback(VAddr pc, size_t num_instructions) = 0;
+ 
+@@ -238,6 +243,9 @@ struct UserConfig {
+     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
+     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
+ 
++    /// The blocks this Jit translates are copied by the others with the same shared code. (arm64 host only)
++    std::shared_ptr<SharedCode> shared_code;
++
+     /// Internal use only
+     bool very_verbose_debugging_output = false;
+ };
+diff --git a/src/dynarmic/interface/A32/shared_code.h b/src/dynarmic/interface/A32/shared_code.h
+new file mode 100644
+index 00000000..9a31c2fa
+--- /dev/null
++++ b/src/dynarmic/interface/A32/shared_code.h
+@@ -0,0 +1,27 @@
++/* This file is part of the dynarmic project.
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <memory>
++
++namespace Dynarmic::A32 {
++
++/// Translated blocks that several Jits use: a block that one of them translated is copied by the others.
++/// Their configurations may only differ in the callbacks, the coprocessors, the processor ID and the code cache size, and
++/// the hooks of their callbacks must do the same, unless they emit a call to a host function.
++class SharedCode final {
++public:
++    /// @param max_size The memory the blocks may take, in bytes. No block is added beyond it.
++    explicit SharedCode(std::size_t max_size);
++    ~SharedCode();
++    SharedCode(const SharedCode&) = delete;
++    SharedCode& operator=(const SharedCode&) = delete;
++
++    struct Impl;
++    const std::unique_ptr<Impl> impl;
++};
++
++}  // namespace Dynarmic::A32
 diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
 index 48136758..c4bd35c9 100644
 --- a/src/dynarmic/interface/exclusive_monitor.h
@@ -979,6 +1846,19 @@ index 48136758..c4bd35c9 100644
  };
  
  }  // namespace Dynarmic
+diff --git a/src/dynarmic/ir/basic_block.cpp b/src/dynarmic/ir/basic_block.cpp
+index cc7eb48e..9f94dbe8 100644
+--- a/src/dynarmic/ir/basic_block.cpp
++++ b/src/dynarmic/ir/basic_block.cpp
+@@ -22,7 +22,7 @@
+ namespace Dynarmic::IR {
+ 
+ Block::Block(const LocationDescriptor& location)
+-        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), 4096)} {}
++        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), 128)} {}
+ 
+ Block::~Block() = default;
+ 
 diff --git a/src/dynarmic/ir/opt/constant_propagation_pass.cpp b/src/dynarmic/ir/opt/constant_propagation_pass.cpp
 index 83ed8499..81df6d66 100644
 --- a/src/dynarmic/ir/opt/constant_propagation_pass.cpp
@@ -992,288 +1872,6 @@ index 83ed8499..81df6d66 100644
                  inst.ReplaceUsesWith(lhs_inst->GetArg(0));
                  return;
              }
-diff --git a/tests/A32/test_thumb_instructions.cpp b/tests/A32/test_thumb_instructions.cpp
-index dda0fc46..667776ab 100644
---- a/tests/A32/test_thumb_instructions.cpp
-+++ b/tests/A32/test_thumb_instructions.cpp
-@@ -15,6 +15,37 @@ static Dynarmic::A32::UserConfig GetUserConfig(ThumbTestEnv* testenv) {
-     return user_config;
- }
- 
-+TEST_CASE("thumb: preserve carry when folding chained additions", "[thumb]") {
-+    for (u32 low : {0u, 0xFFFFFFFFu}) {
-+        for (u32 high : {0u, 0x12345678u, 0xFFFFFFFFu}) {
-+            ThumbTestEnv test_env;
-+            test_env.code_mem = {
-+                0x1C0B,  // adds r3, r1, #0
-+                0x2100,  // movs r1, #0
-+                0x1C02,  // adds r2, r0, #0
-+                0x1C0F,  // adds r7, r1, #0
-+                0x18B6,  // adds r6, r6, r2
-+                0x415F,  // adcs r7, r3
-+                0x1C3A,  // adds r2, r7, #0
-+                0xE7FE,  // b +#0
-+            };
-+            Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
-+            jit.Regs()[0] = 1;
-+            jit.Regs()[1] = high;
-+            jit.Regs()[6] = low;
-+            jit.SetCpsr(0x30);
-+            test_env.ticks_left = 7;
-+            jit.Run();
-+
-+            const u64 expected = ((u64{high} << 32) | low) + 1;
-+            REQUIRE(jit.Regs()[6] == static_cast<u32>(expected));
-+            REQUIRE(jit.Regs()[7] == static_cast<u32>(expected >> 32));
-+            REQUIRE(jit.Regs()[2] == static_cast<u32>(expected >> 32));
-+            REQUIRE(jit.Regs()[15] == 14);
-+        }
-+    }
-+}
-+
- TEST_CASE("thumb: lsls r0, r1, #2", "[thumb]") {
-     ThumbTestEnv test_env;
-     Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
-diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
-index 1ecb5424d..4f2187f9a 100644
---- a/src/dynarmic/backend/arm64/emit_arm64.cpp
-+++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
-@@ -191,6 +191,55 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t
-     }
- }
- 
-+static tsl::robin_map<IR::Inst*, IR::Inst*> FindMultiplyAdds(IR::Block& block) {
-+    tsl::robin_map<IR::Inst*, IR::Inst*> pairs;
-+    for (auto& inst : block) {
-+        const auto op = inst.GetOpcode();
-+        const bool sub = op == IR::Opcode::Sub32 || op == IR::Opcode::Sub64;
-+        if (!sub && op != IR::Opcode::Add32 && op != IR::Opcode::Add64) {
-+            continue;
-+        }
-+        if (inst.HasAssociatedPseudoOperation() || !inst.GetArg(2).IsImmediate() || inst.GetArg(2).GetU1() != sub) {
-+            continue;
-+        }
-+        const auto mul_op = inst.GetType() == IR::Type::U32 ? IR::Opcode::Mul32 : IR::Opcode::Mul64;
-+        for (size_t i = sub ? 1 : 0; i < 2; ++i) {
-+            const auto product = inst.GetArg(i);
-+            if (product.IsImmediate() || inst.GetArg(1 - i).IsImmediate()) {
-+                continue;
-+            }
-+            auto* mul = product.GetInst();
-+            if (mul->GetOpcode() != mul_op || mul->UseCount() != 1 || mul->HasAssociatedPseudoOperation()) {
-+                continue;
-+            }
-+            pairs.emplace(mul, nullptr);
-+            pairs.emplace(&inst, mul);
-+            break;
-+        }
-+    }
-+    return pairs;
-+}
-+
-+template<size_t bitsize>
-+static void EmitMultiplyAdd(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, IR::Inst* mul) {
-+    const bool sub = inst->GetOpcode() == IR::Opcode::Sub32 || inst->GetOpcode() == IR::Opcode::Sub64;
-+    const auto accumulator = inst->GetArg(inst->GetArg(0).GetInst() == mul ? 1 : 0);
-+    // Consume the multiply inputs here so they stay live until the combined instruction.
-+    auto lhs = ctx.reg_alloc.GetArgument(mul->GetArg(0));
-+    auto rhs = ctx.reg_alloc.GetArgument(mul->GetArg(1));
-+    auto acc = ctx.reg_alloc.GetArgument(accumulator);
-+    auto result = ctx.reg_alloc.WriteReg<bitsize>(inst);
-+    auto Rlhs = ctx.reg_alloc.ReadReg<bitsize>(lhs);
-+    auto Rrhs = ctx.reg_alloc.ReadReg<bitsize>(rhs);
-+    auto Racc = ctx.reg_alloc.ReadReg<bitsize>(acc);
-+    RegAlloc::Realize(result, Rlhs, Rrhs, Racc);
-+    if (sub) {
-+        code.MSUB(*result, *Rlhs, *Rrhs, *Racc);
-+    } else {
-+        code.MADD(*result, *Rlhs, *Rrhs, *Racc);
-+    }
-+}
-+
- EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
-     if (conf.very_verbose_debugging_output) {
-         std::puts(IR::DumpBlock(block).c_str());
-@@ -199,8 +248,11 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
-     EmittedBlockInfo ebi;
- 
-     FpsrManager fpsr_manager{code, conf.state_fpsr_offset};
--    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER};
-+    RegAlloc reg_alloc{code, fpsr_manager, GPR_ORDER, FPR_ORDER, conf.HasOptimization(OptimizationFlag::MiscIROpt)};
-     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}};
-+    const auto multiply_adds = conf.HasOptimization(OptimizationFlag::MiscIROpt)
-+                                 ? FindMultiplyAdds(block)
-+                                 : tsl::robin_map<IR::Inst*, IR::Inst*>{};
- 
-     ebi.entry_point = code.xptr<CodePtr>();
- 
-@@ -220,7 +272,17 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
-     for (auto iter = block.begin(); iter != block.end(); ++iter) {
-         IR::Inst* inst = &*iter;
- 
--        switch (inst->GetOpcode()) {
-+        if (const auto combined = multiply_adds.find(inst); combined != multiply_adds.end()) {
-+            if (!combined->second) {
-+                continue;
-+            }
-+            if (inst->GetType() == IR::Type::U32) {
-+                EmitMultiplyAdd<32>(code, ctx, inst, combined->second);
-+            } else {
-+                EmitMultiplyAdd<64>(code, ctx, inst, combined->second);
-+            }
-+        } else {
-+            switch (inst->GetOpcode()) {
- #define OPCODE(name, type, ...)                    \
-     case IR::Opcode::name:                         \
-         EmitIR<IR::Opcode::name>(code, ctx, inst); \
-@@ -237,9 +299,10 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
- #undef OPCODE
- #undef A32OPC
- #undef A64OPC
--        default:
--            ASSERT_FALSE("Invalid opcode: {}", inst->GetOpcode());
--            break;
-+            default:
-+                ASSERT_FALSE("Invalid opcode: {}", inst->GetOpcode());
-+                break;
-+            }
-         }
- 
-         reg_alloc.UpdateAllUses();
-diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
-index fedee02f..95d1823d 100644
---- a/src/dynarmic/backend/arm64/reg_alloc.cpp
-+++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
-@@ -130,16 +130,21 @@ void HostLocInfo::UpdateUses() {
- RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
-     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
-     for (size_t i = 0; i < inst->NumArgs(); i++) {
--        const IR::Value arg = inst->GetArg(i);
--        ret[i].value = arg;
--        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
--            ASSERT_MSG(ValueLocation(arg.GetInst()), "argument must already been defined");
--            ValueInfo(arg.GetInst()).uses_this_inst++;
--        }
-+        ret[i].value = GetArgument(inst->GetArg(i)).value;
-     }
-     return ret;
- }
- 
-+Argument RegAlloc::GetArgument(IR::Value value) {
-+    Argument arg{*this};
-+    arg.value = value;
-+    if (!value.IsImmediate() && !IsValuelessType(value.GetType())) {
-+        ASSERT_MSG(ValueLocation(value.GetInst()), "argument must already been defined");
-+        ValueInfo(value.GetInst()).uses_this_inst++;
-+    }
-+    return arg;
-+}
-+
- bool RegAlloc::WasValueDefined(IR::Inst* inst) const {
-     return defined_insts.count(inst) > 0;
- }
-@@ -397,19 +402,31 @@ int RegAlloc::RealizeWriteImpl(const IR::Inst* value) {
- }
- 
- template<HostLoc::Kind kind>
--int RegAlloc::RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value) {
-+std::pair<int, bool> RegAlloc::RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value) {
-     defined_insts.insert(write_value);
--
--    // TODO: Move elimination
-+    ASSERT(!ValueLocation(write_value));
-+
-+    if (kind != HostLoc::Kind::Flags && enable_register_reuse && !read_value.IsImmediate()) {
-+        const auto location = ValueLocation(read_value.GetInst());
-+        ASSERT(location);
-+        auto& info = ValueInfo(*location);
-+        if (location->kind == kind && info.IsOneRemainingUse() && info.locked == 1 && !info.realized) {
-+            // Retire the input and its lock before assigning the register to the output.
-+            info.locked = 0;
-+            info.UpdateUses();
-+            info.SetupLocation(write_value);
-+            return {location->index, true};
-+        }
-+    }
- 
-     const int write_loc = RealizeWriteImpl<kind>(write_value);
- 
-     if constexpr (kind == HostLoc::Kind::Gpr) {
-         LoadCopyInto(read_value, oaknut::XReg{write_loc});
--        return write_loc;
-+        return {write_loc, false};
-     } else if constexpr (kind == HostLoc::Kind::Fpr) {
-         LoadCopyInto(read_value, oaknut::QReg{write_loc});
--        return write_loc;
-+        return {write_loc, false};
-     } else if constexpr (kind == HostLoc::Kind::Flags) {
-         ASSERT_FALSE("Incorrect function for ReadWrite of flags");
-     } else {
-@@ -423,9 +440,9 @@ template int RegAlloc::RealizeReadImpl<HostLoc::Kind::Flags>(const IR::Value& va
- template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Gpr>(const IR::Inst* value);
- template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Fpr>(const IR::Inst* value);
- template int RegAlloc::RealizeWriteImpl<HostLoc::Kind::Flags>(const IR::Inst* value);
--template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&, const IR::Inst*);
--template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
--template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
-+template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&, const IR::Inst*);
-+template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
-+template std::pair<int, bool> RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
- 
- int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const {
-     const auto empty = std::find_if(order.begin(), order.end(), [&](int i) { return regs[i].IsCompletelyEmpty(); });
-diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
-index 3a2d5388..c737c121 100644
---- a/src/dynarmic/backend/arm64/reg_alloc.h
-+++ b/src/dynarmic/backend/arm64/reg_alloc.h
-@@ -157,10 +157,11 @@ class RegAlloc final {
- public:
-     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
- 
--    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order)
--            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, rand_gen{std::random_device{}()} {}
-+    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order, bool enable_register_reuse)
-+            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, enable_register_reuse{enable_register_reuse}, rand_gen{std::random_device{}()} {}
- 
-     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
-+    Argument GetArgument(IR::Value value);
-     bool WasValueDefined(IR::Inst* inst) const;
- 
-     auto ReadX(Argument& arg) { return RAReg<oaknut::XReg>{*this, RWType::Read, arg.value, nullptr}; }
-@@ -309,7 +310,7 @@ private:
-     template<HostLoc::Kind kind>
-     int RealizeWriteImpl(const IR::Inst* value);
-     template<HostLoc::Kind kind>
--    int RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
-+    std::pair<int, bool> RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
- 
-     int AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const;
-     void SpillGpr(int index);
-@@ -327,6 +328,7 @@ private:
-     FpsrManager& fpsr_manager;
-     std::vector<int> gpr_order;
-     std::vector<int> fpr_order;
-+    bool enable_register_reuse;
- 
-     std::array<HostLocInfo, 32> gprs;
-     std::array<HostLocInfo, 32> fprs;
-@@ -365,9 +367,14 @@ void RAReg<T>::Realize() {
-     case RWType::Write:
-         reg = T{reg_alloc.RealizeWriteImpl<kind>(write_value)};
-         break;
--    case RWType::ReadWrite:
--        reg = T{reg_alloc.RealizeReadWriteImpl<kind>(read_value, write_value)};
-+    case RWType::ReadWrite: {
-+        const auto [index, reused] = reg_alloc.RealizeReadWriteImpl<kind>(read_value, write_value);
-+        reg = T{index};
-+        if (reused) {
-+            rw = RWType::Write;
-+        }
-         break;
-+    }
-     default:
-         ASSERT_FALSE("Invalid RWType");
-     }
 diff --git a/tests/A32/test_arm_instructions.cpp b/tests/A32/test_arm_instructions.cpp
 index 3232f1a8..aacb7e62 100644
 --- a/tests/A32/test_arm_instructions.cpp
@@ -1403,3 +2001,45 @@ index 3232f1a8..aacb7e62 100644
  TEST_CASE("arm: Opt Failure: Const folding in MostSignificantWord", "[arm][A32]") {
      // This was a randomized test-case that was failing.
      // This was due to constant folding for MostSignificantWord
+diff --git a/tests/A32/test_thumb_instructions.cpp b/tests/A32/test_thumb_instructions.cpp
+index dda0fc46..667776ab 100644
+--- a/tests/A32/test_thumb_instructions.cpp
++++ b/tests/A32/test_thumb_instructions.cpp
+@@ -15,6 +15,37 @@ static Dynarmic::A32::UserConfig GetUserConfig(ThumbTestEnv* testenv) {
+     return user_config;
+ }
+ 
++TEST_CASE("thumb: preserve carry when folding chained additions", "[thumb]") {
++    for (u32 low : {0u, 0xFFFFFFFFu}) {
++        for (u32 high : {0u, 0x12345678u, 0xFFFFFFFFu}) {
++            ThumbTestEnv test_env;
++            test_env.code_mem = {
++                0x1C0B,  // adds r3, r1, #0
++                0x2100,  // movs r1, #0
++                0x1C02,  // adds r2, r0, #0
++                0x1C0F,  // adds r7, r1, #0
++                0x18B6,  // adds r6, r6, r2
++                0x415F,  // adcs r7, r3
++                0x1C3A,  // adds r2, r7, #0
++                0xE7FE,  // b +#0
++            };
++            Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
++            jit.Regs()[0] = 1;
++            jit.Regs()[1] = high;
++            jit.Regs()[6] = low;
++            jit.SetCpsr(0x30);
++            test_env.ticks_left = 7;
++            jit.Run();
++
++            const u64 expected = ((u64{high} << 32) | low) + 1;
++            REQUIRE(jit.Regs()[6] == static_cast<u32>(expected));
++            REQUIRE(jit.Regs()[7] == static_cast<u32>(expected >> 32));
++            REQUIRE(jit.Regs()[2] == static_cast<u32>(expected >> 32));
++            REQUIRE(jit.Regs()[15] == 14);
++        }
++    }
++}
++
+ TEST_CASE("thumb: lsls r0, r1, #2", "[thumb]") {
+     ThumbTestEnv test_env;
+     Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};

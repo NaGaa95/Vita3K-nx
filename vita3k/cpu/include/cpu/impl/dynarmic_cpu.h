@@ -23,6 +23,8 @@
 
 #include <memory>
 #ifdef __SWITCH__
+#include <util/private_heap.h>
+
 #include <atomic>
 #include <vector>
 #endif
@@ -59,6 +61,9 @@ class DynarmicCPU : public CPUState {
     // Both return whether the guest hint should also leave the JIT.
     bool wait_for_event();
     bool yield_hint();
+
+    // For the allocations of the JIT while it translates
+    private_heap::Heap *const translation_heap = private_heap::take();
 
     std::size_t code_slice_B = 0;
     std::uint64_t handled_capacity_recycles = 0;
