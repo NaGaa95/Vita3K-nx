@@ -214,9 +214,13 @@ void DKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
         cfg.current_config.async_pipeline_compilation ? "enabled" : "disabled",
         cfg.current_config.disable_surface_sync ? "disabled" : "enabled");
 
-    shader_cache.open_pack();
     // guest writes cannot be trapped, so textures are checked with a hash
     texture_cache.init(false, texture_folder(), game_id);
+}
+
+void DKState::set_app(const char *title_id, const char *self_name) {
+    State::set_app(title_id, self_name);
+    shader_cache.open_pack();
 }
 
 void DKState::cleanup() {

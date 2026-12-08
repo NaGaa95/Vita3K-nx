@@ -265,7 +265,7 @@ struct State {
         vita_fs_path = root_paths.get_vita_fs_path();
     }
 
-    void set_app(const char *title_id, const char *self_name) {
+    virtual void set_app(const char *title_id, const char *self_name) {
 #ifdef __SWITCH2__
         // The Switch 2's translated shaders and Vulkan pipeline cache are its
         // own (another GPU and Mesa build), so one SD card can serve both consoles.

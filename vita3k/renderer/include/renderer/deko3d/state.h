@@ -139,6 +139,7 @@ struct DKState : public renderer::State {
     bool init() override;
     bool create(const Config &config);
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
+    void set_app(const char *title_id, const char *self_name) override;
     void cleanup() override;
     void wait_thread_function(const MemState &mem);
 
