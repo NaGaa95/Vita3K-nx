@@ -494,7 +494,8 @@ uint32_t count_path_log(const PathLogChannel channel, const char *path) {
 
 static void log_missing_device(const char *path) {
     if (const uint32_t count = count_path_log(PathLogChannel::MissingDevice, path); path_log_due(count))
-        LOG_ERROR("Cannot find device for path: {} (seen {} times)", path, count);
+        // an error would flush the log to the SD card, and Unity games look for each library in many places
+        LOG_WARN("Cannot find device for path: {} (seen {} times)", path, count);
 }
 #else
 static void log_missing_device(const char *path) {
