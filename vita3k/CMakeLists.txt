@@ -165,6 +165,12 @@ elseif(SWITCH)
 		-Wl,--wrap=pthread_key_delete
 		-Wl,--wrap=pthread_getspecific
 		-Wl,--wrap=pthread_setspecific)
+	# private heaps of threads (util/private_heap.h)
+	target_link_options(vita3k PRIVATE
+		-Wl,--wrap=malloc
+		-Wl,--wrap=calloc
+		-Wl,--wrap=realloc
+		-Wl,--wrap=free)
 	if(SWITCH2)
 		# nx2_platform.c and the link wraps it needs (see nx2_platform.h); libounce's
 		# exit calls Mesa's __nx_gpu_exit only when it is linked in.

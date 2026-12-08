@@ -30,8 +30,13 @@
 #include <util/fs.h>
 #include <util/hash.h>
 #include <util/log.h>
+#include <util/private_heap.h>
 #include <util/switch_storage.h>
 #include <util/switch_thread.h>
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #include <SDL3/SDL_cpuinfo.h>
 
@@ -394,7 +399,7 @@ void PipelineCache::set_async_compilation(bool enable) {
         LOG_INFO("Enabling asynchronous pipeline compilation with {} threads", nb_worker_threads);
         worker_threads.reserve(nb_worker_threads);
         for (int i = 0; i < nb_worker_threads; i++) {
-            worker_threads.emplace_back(&PipelineCache::compiler_thread, this, std::ref(*state.mem));
+            worker_threads.emplace_back(&PipelineCache::compiler_thread, this, std::ref(*state.mem), static_cast<size_t>(i));
         }
     } else {
         LOG_INFO("Asynchronous pipeline compilation is now disabled");
@@ -1196,8 +1201,19 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
     return input;
 }
 
-void PipelineCache::compiler_thread(MemState &mem) {
-    switch_allow_helper_core("shader compiler thread");
+void PipelineCache::compiler_thread(MemState &mem, [[maybe_unused]] const size_t index) {
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
+    // only one of them shares the core of the render thread, which also has the lowest priority
+    if (index > 0) {
+        switch_pin_to_app_cores("shader compiler thread");
+        svcSetThreadPriority(CUR_THREAD_HANDLE, 63);
+    } else
+#endif
+        switch_allow_helper_core("shader compiler thread");
+#ifdef __SWITCH__
+    // a compile makes tens of thousands of small allocations
+    private_heap::ThreadHeap heap;
+#endif
     moodycamel::ConsumerToken consumer_token(pipeline_compile_queue);
 
     CompileRequest *queued_request;
@@ -1217,6 +1233,9 @@ void PipelineCache::compiler_thread(MemState &mem) {
             next_pipeline_cache_save.store(time_s + pipeline_cache_save_delay, std::memory_order_relaxed);
             state.shaders_count_compiled.fetch_add(1, std::memory_order_relaxed);
         }
+#ifdef __SWITCH__
+        heap.trim(pipeline_compile_queue.size_approx() == 0);
+#endif
     }
 }
 

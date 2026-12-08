@@ -126,7 +126,7 @@ private:
     std::vector<std::thread> worker_threads;
 
     // each pipeline compiler thread uses this function as its entrypoint
-    void compiler_thread(MemState &mem);
+    void compiler_thread(MemState &mem, size_t index);
 
     // Writes the cache files for these pipeline keys (taken on the render thread,
     // which owns the pipeline map).
