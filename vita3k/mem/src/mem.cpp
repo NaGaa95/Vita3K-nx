@@ -335,6 +335,7 @@ bool switch_reserve_guest_region() {
     // main thread stack. Scan it for the largest free contiguous chunk (a random
     // virtmemFindStack under-reports it), and reserve that.
     const u64 region_end = stack_a + stack_s;
+    std::vector<std::pair<u64, u64>> free_chunks; // begin, end
     u64 best_addr = 0, best_size = 0, addr = stack_a;
     while (addr < region_end) {
         MemoryInfo mi = {};
@@ -346,6 +347,8 @@ bool switch_reserve_guest_region() {
             blk_end = region_end;
         if ((mi.type & 0xFF) == MemType_Unmapped) {
             const u64 fs = mi.addr < stack_a ? stack_a : mi.addr;
+            if (blk_end > fs)
+                free_chunks.emplace_back(fs, blk_end);
             if (blk_end > fs && blk_end - fs > best_size) {
                 best_size = blk_end - fs;
                 best_addr = fs;
@@ -356,7 +359,7 @@ bool switch_reserve_guest_region() {
         addr = blk_end;
     }
 
-    const u64 base = (best_addr + ALIGN - 1) & ~(ALIGN - 1);
+    u64 base = (best_addr + ALIGN - 1) & ~(ALIGN - 1);
     u64 avail = (base < best_addr + best_size) ? (best_addr + best_size - base) : 0;
     avail &= ~(ALIGN - 1);
     u64 want = avail < TOTAL_MEM_SIZE ? avail : TOTAL_MEM_SIZE;
@@ -395,9 +398,46 @@ bool switch_reserve_guest_region() {
     g_switch_host_size = want;
     return true;
 #else
-    if (want < MIN_POOL) {
-        LOG_CRITICAL("Stack region [0x{:X}+0x{:X}] largest free chunk 0x{:X} is too small", stack_a, stack_s, best_size);
-        return false;
+    // The address Horizon gave this program can leave no chunk of that size: take several of them, and
+    // never hand out the slots in between.
+    const bool spans_chunks = want < MIN_POOL;
+    if (spans_chunks) {
+        constexpr u64 MAX_GAPS = 0x10000000; // lost backing
+        u64 best_free = 0;
+        u64 best_longest = 0; // a game can allocate most of its memory at once
+        for (size_t first = 0; first < free_chunks.size(); first++) {
+            const u64 begin = (free_chunks[first].first + ALIGN - 1) & ~(ALIGN - 1);
+            u64 free_bytes = 0;
+            u64 longest = 0;
+            for (size_t last = first; last < free_chunks.size(); last++) {
+                const u64 chunk_begin = std::max(free_chunks[last].first, begin);
+                if (free_chunks[last].second <= chunk_begin)
+                    break;
+                const u64 end = std::min(free_chunks[last].second, chunk_begin + (preferred_pool - free_bytes)) & ~(ALIGN - 1);
+                if (end <= chunk_begin)
+                    continue;
+                free_bytes += end - chunk_begin;
+                longest = std::max(longest, end - chunk_begin);
+                if (end - begin - free_bytes > MAX_GAPS)
+                    break;
+                if (free_bytes > best_free || (free_bytes == best_free && longest > best_longest)) {
+                    best_free = free_bytes;
+                    best_longest = longest;
+                    base = begin;
+                    want = end - begin;
+                }
+                if (free_bytes >= preferred_pool)
+                    break;
+                // the next chunk needs all of this one
+                free_bytes += free_chunks[last].second - end;
+            }
+        }
+        if (best_free < MIN_POOL || want + HOST_HEAP_RESERVE > committed_heap) {
+            LOG_CRITICAL("Stack region [0x{:X}+0x{:X}] largest free chunk 0x{:X} is too small", stack_a, stack_s, best_size);
+            return false;
+        }
+        LOG_WARN("No free chunk of {} MiB in the Stack region (largest {} MiB): using {} MiB in several chunks",
+            MIN_POOL >> 20, best_size >> 20, best_free >> 20);
     }
 
     virtmemLock();
@@ -412,8 +452,24 @@ bool switch_reserve_guest_region() {
     LOG_INFO("Host backing reserved at 0x{:X} (0x{:X}); Stack region [0x{:X}+0x{:X}], largest free 0x{:X}; guest space 0x{:X}",
         base, want, stack_a, stack_s, best_size, static_cast<u64>(TOTAL_MEM_SIZE));
     // Pool sized to the host backing; the guest->slot map spans the full guest space.
-    if (switch_pool_init(want, static_cast<uint32_t>(TOTAL_MEM_SIZE / STANDARD_PAGE_SIZE)))
+    if (switch_pool_init(want, static_cast<uint32_t>(TOTAL_MEM_SIZE / STANDARD_PAGE_SIZE))) {
+        if (spans_chunks) {
+            const std::lock_guard<std::mutex> lock(g_switch_pool_mutex);
+            u64 free_from = base;
+            const auto block_until = [&](const u64 end) {
+                for (; free_from < end; free_from += STANDARD_PAGE_SIZE)
+                    switch_pool_block_slot(static_cast<uint32_t>((free_from - base) / STANDARD_PAGE_SIZE));
+            };
+            for (const auto &[begin, end] : free_chunks) {
+                if (end <= base)
+                    continue;
+                block_until(std::min(begin, base + want));
+                free_from = std::max(free_from, end);
+            }
+            block_until(base + want);
+        }
         return true;
+    }
 
     // Keep reservation and physical backing transactional: a later retry must
     // not mistake a bare address-space reservation for a usable guest pool.
