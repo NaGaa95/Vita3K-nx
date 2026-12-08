@@ -1,0 +1,405 @@
+--- a/mesa-imported/codegen/nv50_ir_peephole.cpp
++++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
+@@ -26,8 +26,12 @@
+ 
+ extern "C" {
+ #include "util/u_math.h"
++#include "util/half_float.h"
+ }
+ 
++#include <set>
++#include <vector>
++
+ namespace nv50_ir {
+ 
+ bool
+@@ -4049,6 +4053,381 @@ PostRADualIssue::visit(BasicBlock *bb)
+ 
+ // =============================================================================
+ 
++// Programs translated from 16-bit float registers pack every result in a half
++// and unpack it again for the next instruction. These conversions run at a
++// quarter of the rate of the arithmetic, and end up limiting the shader.
++//
++// - UNPACK(x) reads the word its half comes from, whatever moved it since
++// - PACK(UNPACK(x)) is the half itself
++// - UNPACK(PACK(x)) is x in a fragment program, as long as nothing compares,
++//   rounds down or takes the bits of what is computed from it: more precision
++//   than a half is only visible there
++class HalfConversionOpt : public Pass
++{
++private:
++   struct Half
++   {
++      Half() : packed(NULL), lane(0), pack(NULL), known(false), bits(0) { }
++      // where it is
++      Value *packed;
++      int lane;
++      // the conversion that made it, if any
++      Instruction *pack;
++      // a constant
++      bool known;
++      uint16_t bits;
++   };
++
++   virtual bool visit(Function *);
++   virtual bool visit(BasicBlock *);
++
++   Half find(Value *, int lane, int depth) const;
++   bool isPrecisionVisible(const Value *);
++   bool isPrecisionVisible(const ValueRef *);
++
++   void handleUnpack(Instruction *);
++   void handlePack(Instruction *);
++   void handleINSBF(Instruction *);
++
++   std::set<const Value *> visited;
++   BuildUtil bld;
++};
++
++static inline bool
++isUnpackHalf(const Instruction *i)
++{
++   return i->op == OP_CVT && i->dType == TYPE_F32 && i->sType == TYPE_F16 &&
++      !i->getPredicate() && !i->getIndirect(0, 0) && i->src(0).getFile() == FILE_GPR;
++}
++
++static inline bool
++isPackHalf(const Instruction *i)
++{
++   return i->op == OP_CVT && i->dType == TYPE_F16 && i->sType == TYPE_F32 &&
++      !i->getPredicate() && i->subOp == 0 && i->rnd == ROUND_N && !i->saturate &&
++      i->def(0).getFile() == FILE_GPR;
++}
++
++HalfConversionOpt::Half
++HalfConversionOpt::find(Value *v, int lane, int depth) const
++{
++   Half half;
++   ImmediateValue imm;
++
++   for (; depth < 16; ++depth) {
++      if (v->reg.file == FILE_IMMEDIATE) {
++         half.known = true;
++         half.bits = v->reg.data.u32 >> (lane * 16);
++         return half;
++      }
++      half.packed = v;
++      half.lane = lane;
++
++      Instruction *i = v->defs.size() == 1 ? v->getInsn() : NULL;
++      if (!i || i->getPredicate() || i->saturate || v->reg.size != 4)
++         return half;
++      for (int s = 0; i->srcExists(s); ++s)
++         if (i->src(s).mod && !isPackHalf(i))
++            return half;
++
++      switch (i->op) {
++      case OP_MOV:
++         if (i->src(0).getImmediate(imm)) {
++            half.known = true;
++            half.bits = imm.reg.data.u32 >> (lane * 16);
++            return half;
++         }
++         if (i->src(0).getFile() != FILE_GPR || i->getSrc(0)->reg.size != 4)
++            return half;
++         v = i->getSrc(0);
++         break;
++      case OP_INSBF:
++         if (!i->src(1).getImmediate(imm))
++            return half;
++         if (imm.reg.data.u32 == 0x1010) {
++            v = i->getSrc(lane ? 0 : 2);
++            lane = 0;
++         } else if (imm.reg.data.u32 == 0x1000) {
++            v = i->getSrc(lane ? 2 : 0);
++         } else {
++            return half;
++         }
++         break;
++      case OP_EXTBF:
++         if (i->dType != TYPE_U32 || !i->src(1).getImmediate(imm) ||
++             (imm.reg.data.u32 != 0x1000 && imm.reg.data.u32 != 0x1010))
++            return half;
++         if (lane) {
++            half.known = true;
++            return half;
++         }
++         v = i->getSrc(0);
++         lane = imm.reg.data.u32 == 0x1010;
++         break;
++      case OP_SHL:
++      case OP_SHR:
++         if (i->dType != TYPE_U32 || i->subOp || !i->src(1).getImmediate(imm) ||
++             imm.reg.data.u32 != 16)
++            return half;
++         if (lane == (i->op == OP_SHR)) {
++            half.known = true;
++            return half;
++         }
++         v = i->getSrc(0);
++         lane = !lane;
++         break;
++      case OP_AND: {
++         int c = i->src(1).getImmediate(imm) ? 1 : 0;
++         if (!c && !i->src(0).getImmediate(imm))
++            return half;
++         const uint16_t mask = imm.reg.data.u32 >> (lane * 16);
++         if (mask == 0) {
++            half.known = true;
++            return half;
++         }
++         if (mask != 0xffff)
++            return half;
++         v = i->getSrc(!c);
++         break;
++      }
++      case OP_OR: {
++         const Half a = find(i->getSrc(0), lane, depth + 1);
++         const Half b = find(i->getSrc(1), lane, depth + 1);
++         if (a.known && a.bits == 0)
++            return b;
++         if (b.known && b.bits == 0)
++            return a;
++         return half;
++      }
++      case OP_CVT:
++         if (!isPackHalf(i))
++            return half;
++         if (lane)
++            half.known = true;
++         else
++            half.pack = i;
++         return half;
++      default:
++         return half;
++      }
++
++      if (v->reg.file != FILE_GPR && v->reg.file != FILE_IMMEDIATE)
++         return half;
++   }
++   return half;
++}
++
++bool
++HalfConversionOpt::isPrecisionVisible(const ValueRef *use)
++{
++   const Instruction *i = use->getInsn();
++
++   switch (i->op) {
++   case OP_ADD:
++   case OP_SUB:
++   case OP_MUL:
++   case OP_MAD:
++   case OP_FMA:
++   case OP_MIN:
++   case OP_MAX:
++   case OP_ABS:
++   case OP_NEG:
++   case OP_SAT:
++   case OP_RCP:
++   case OP_RSQ:
++   case OP_SQRT:
++   case OP_LG2:
++   case OP_EX2:
++   case OP_SIN:
++   case OP_COS:
++   case OP_PRESIN:
++   case OP_PREEX2:
++   case OP_DFDX:
++   case OP_DFDY:
++      if (i->dType != TYPE_F32 || i->sType != TYPE_F32)
++         return true;
++      break;
++   case OP_MOV:
++   case OP_PHI:
++   case OP_UNION:
++      break;
++   case OP_SLCT:
++      // it can also be what is selected on
++      if (use == &i->src(2))
++         return true;
++      break;
++   case OP_CVT:
++      // it is a half again, or the nearest integer
++      if (i->dType == TYPE_F16 || i->rnd == ROUND_NI)
++         return false;
++      if (i->dType != TYPE_F32 || i->sType != TYPE_F32 || i->rnd != ROUND_N)
++         return true;
++      break;
++   case OP_SET:
++   case OP_SET_AND:
++   case OP_SET_OR:
++   case OP_SET_XOR:
++      // x != x
++      return i->sType != TYPE_F32 || i->getSrc(0) != i->getSrc(1);
++   case OP_TEX:
++   case OP_TXB:
++   case OP_TXL:
++   case OP_TXD:
++   case OP_TXG:
++   case OP_TXLQ:
++   case OP_EXPORT:
++      return false;
++   default:
++      return true;
++   }
++
++   for (int d = 0; i->defExists(d); ++d)
++      if (isPrecisionVisible(i->getDef(d)))
++         return true;
++   return false;
++}
++
++bool
++HalfConversionOpt::isPrecisionVisible(const Value *v)
++{
++   if (!visited.insert(v).second)
++      return false;
++   if (visited.size() > 256)
++      return true;
++   for (Value::UseCIterator u = v->uses.begin(); u != v->uses.end(); ++u)
++      if (isPrecisionVisible(*u))
++         return true;
++   return false;
++}
++
++void
++HalfConversionOpt::handleUnpack(Instruction *i)
++{
++   const Half half = find(i->getSrc(0), i->subOp & 1, 0);
++
++   if (half.known) {
++      if (i->src(0).mod || i->saturate)
++         return;
++      bld.setPosition(i, false);
++      i->op = OP_MOV;
++      i->subOp = 0;
++      i->setType(TYPE_F32);
++      i->setSrc(0, bld.mkImm(_mesa_half_to_float(half.bits)));
++      return;
++   }
++
++   if (half.pack && prog->getType() == Program::TYPE_FRAGMENT &&
++       half.pack->src(0).getFile() == FILE_GPR && !half.pack->src(0).mod) {
++      visited.clear();
++      if (!isPrecisionVisible(i->getDef(0))) {
++         Value *const x = half.pack->getSrc(0);
++         if (!i->src(0).mod && !i->saturate) {
++            std::vector<Instruction *> packs;
++            const Value *const def = i->getDef(0);
++            for (Value::UseCIterator u = def->uses.begin(); u != def->uses.end(); ++u)
++               if (isPackHalf((*u)->getInsn()))
++                  packs.push_back((*u)->getInsn());
++            for (size_t p = 0; p < packs.size(); ++p)
++               handlePack(packs[p]);
++            i->def(0).replace(x, false);
++            return;
++         }
++         bld.setPosition(i, false);
++         i->op = OP_ADD;
++         i->subOp = 0;
++         i->setType(TYPE_F32);
++         const Modifier mod = i->src(0).mod;
++         i->setSrc(0, x);
++         i->src(0).mod = mod;
++         i->setSrc(1, bld.loadImm(NULL, 0.0f));
++         return;
++      }
++   }
++
++   if (half.packed != i->getSrc(0)) {
++      const Modifier mod = i->src(0).mod;
++      i->setSrc(0, half.packed);
++      i->src(0).mod = mod;
++      i->subOp = half.lane;
++   }
++}
++
++void
++HalfConversionOpt::handlePack(Instruction *i)
++{
++   if (i->src(0).mod)
++      return;
++   ImmediateValue imm;
++   if (i->src(0).getImmediate(imm)) {
++      bld.setPosition(i, false);
++      i->op = OP_MOV;
++      i->setType(TYPE_U32);
++      i->setSrc(0, bld.mkImm((uint32_t)_mesa_float_to_half(imm.reg.data.f32)));
++      return;
++   }
++   if (i->src(0).getFile() != FILE_GPR)
++      return;
++   Value *const x = i->getSrc(0);
++   Instruction *unpack = x->defs.size() == 1 ? x->getInsn() : NULL;
++   if (!unpack || !isUnpackHalf(unpack) || unpack->src(0).mod || unpack->saturate)
++      return;
++
++   bld.setPosition(i, false);
++   const int lane = unpack->subOp & 1;
++   i->op = lane ? OP_SHR : OP_AND;
++   i->rnd = ROUND_N;
++   i->setType(TYPE_U32);
++   i->setSrc(0, unpack->getSrc(0));
++   i->setSrc(1, bld.mkImm(lane ? 16 : 0xffff));
++}
++
++// Only the low half of each source is kept
++void
++HalfConversionOpt::handleINSBF(Instruction *i)
++{
++   ImmediateValue imm;
++   if (i->getPredicate() || !i->src(1).getImmediate(imm) || imm.reg.data.u32 != 0x1010)
++      return;
++
++   for (int s = 0; s < 3; s += 2) {
++      if (i->src(s).getFile() != FILE_GPR)
++         return;
++      const Half half = find(i->getSrc(s), 0, 0);
++      if (!half.known && half.lane == 0 && half.packed != i->getSrc(s))
++         i->setSrc(s, half.packed);
++   }
++
++   const Half lo = find(i->getSrc(2), 0, 0);
++   const Half hi = find(i->getSrc(0), 0, 0);
++   if (!lo.known && !hi.known && lo.packed == hi.packed && lo.lane == 0 && hi.lane == 1)
++      i->def(0).replace(lo.packed, false);
++}
++
++bool
++HalfConversionOpt::visit(BasicBlock *bb)
++{
++   Instruction *next;
++   for (Instruction *i = bb->getEntry(); i; i = next) {
++      next = i->next;
++      if (i->op == OP_CVT && isUnpackHalf(i))
++         handleUnpack(i);
++      else if (i->op == OP_CVT && isPackHalf(i))
++         handlePack(i);
++      else if (i->op == OP_INSBF)
++         handleINSBF(i);
++   }
++   return true;
++}
++
++bool
++HalfConversionOpt::visit(Function *fn)
++{
++   bld.setProgram(fn->getProgram());
++   return true;
++}
++
++// =============================================================================
++
+ #define RUN_PASS(l, n, f)                       \
+    if (level >= (l)) {                          \
+       if (dbgFlags & NV50_IR_DEBUG_VERBOSE)     \
+@@ -4069,6 +4448,7 @@ Program::optimizeSSA(int level)
+    RUN_PASS(2, AlgebraicOpt, run);
+    RUN_PASS(2, ModifierFolding, run); // before load propagation -> less checks
+    RUN_PASS(1, ConstantFolding, foldAll);
++   RUN_PASS(2, HalfConversionOpt, run);
+    RUN_PASS(0, Split64BitOpPreRA, run);
+    RUN_PASS(2, LateAlgebraicOpt, run);
+    RUN_PASS(1, LoadPropagation, run);

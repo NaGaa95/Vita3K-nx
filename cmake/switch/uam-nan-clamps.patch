@@ -1,0 +1,43 @@
+--- a/mesa-imported/glsl/opt_algebraic.cpp
++++ b/mesa-imported/glsl/opt_algebraic.cpp
+@@ -880,36 +880,22 @@ ir_algebraic_visitor::handle_expression(ir_expression *ir)
+             if (!inner_const)
+                continue;
+ 
++            /* Only those that give the same when x is a NaN: min and max return
++             * their other operand then, and sat 0.0.
++             */
++
+             /* min(max(x, 0.0), 1.0) is sat(x) */
+             if (ir->operation == ir_binop_min &&
+                 inner_const->is_zero() &&
+                 outer_const->is_one())
+                return saturate(x);
+ 
+-            /* max(min(x, 1.0), 0.0) is sat(x) */
+-            if (ir->operation == ir_binop_max &&
+-                inner_const->is_one() &&
+-                outer_const->is_zero())
+-               return saturate(x);
+-
+-            /* min(max(x, 0.0), b) where b < 1.0 is sat(min(x, b)) */
+-            if (ir->operation == ir_binop_min &&
+-                inner_const->is_zero() &&
+-                is_less_than_one(outer_const))
+-               return saturate(expr(ir_binop_min, x, outer_const));
+-
+             /* max(min(x, b), 0.0) where b < 1.0 is sat(min(x, b)) */
+             if (ir->operation == ir_binop_max &&
+                 is_less_than_one(inner_const) &&
+                 outer_const->is_zero())
+                return saturate(expr(ir_binop_min, x, inner_const));
+ 
+-            /* max(min(x, 1.0), b) where b > 0.0 is sat(max(x, b)) */
+-            if (ir->operation == ir_binop_max &&
+-                inner_const->is_one() &&
+-                is_greater_than_zero(outer_const))
+-               return saturate(expr(ir_binop_max, x, outer_const));
+-
+             /* min(max(x, b), 1.0) where b > 0.0 is sat(max(x, b)) */
+             if (ir->operation == ir_binop_min &&
+                 is_greater_than_zero(inner_const) &&

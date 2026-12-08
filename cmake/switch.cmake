@@ -336,3 +336,6 @@ set(SWITCH_VULKAN_LINK_DEPENDS ${_switch_vulkan_archives}
 
 message(STATUS
 	"Switch: unified Mesa SDK ${SWITCH_VULKAN_SDK_VERSION} (${SWITCH_VULKAN_SDK_REVISION}) at ${SWITCH_VULKAN_SDK}")
+
+# deko3d or drako3d and their shader compiler, for the Deko3D renderer
+include("${CMAKE_CURRENT_LIST_DIR}/switch_deko3d.cmake")

@@ -129,3 +129,6 @@ set(SWITCH_VULKAN_LINK_DEPENDS ${_switch2_mesa_archives} CACHE INTERNAL
 	"Switch 2 Mesa SDK relink inputs" FORCE)
 
 message(STATUS "Switch 2: Mesa SDK ${SWITCH2_MESA_SDK_VERSION} at ${SWITCH2_MESA_SDK}")
+
+# deko3d or drako3d and their shader compiler, for the Deko3D renderer
+include("${CMAKE_CURRENT_LIST_DIR}/switch_deko3d.cmake")
