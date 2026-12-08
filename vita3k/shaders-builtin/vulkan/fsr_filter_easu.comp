@@ -60,6 +60,19 @@ AH4 FsrEasuBH(AF2 p) { AH4 res = AH4(textureGather(sampler2D(InputTexture,InputS
 
 void CurrFilter(AU2 pos)
 {
+	if (any(greaterThan(vec2(dim), 1.6 * vec2(output_dim)))) {
+		// nothing to upscale: the frame is much larger than the screen and is reduced, with four reads for each pixel
+		vec2 texel = 1.0 / vec2(texture_dim);
+		vec2 pixel = vec2(dim) / vec2(output_dim) * texel;
+		vec2 uv = vec2(offset) * texel + (vec2(pos) + 0.5) * pixel;
+		vec4 shift = 0.25 * vec4(pixel, -pixel);
+		vec3 sum = textureLod(sampler2D(InputTexture,InputSampler), uv + shift.xy, 0.0).rgb
+			+ textureLod(sampler2D(InputTexture,InputSampler), uv + shift.zy, 0.0).rgb
+			+ textureLod(sampler2D(InputTexture,InputSampler), uv + shift.xw, 0.0).rgb
+			+ textureLod(sampler2D(InputTexture,InputSampler), uv + shift.zw, 0.0).rgb;
+		imageStore(OutputTexture, ASU2(pos), vec4(0.25 * sum, 1.0));
+		return;
+	}
 #ifdef FSR_FP32
 	AF3 c;
 	FsrEasuF(c, pos, con0, con1, con2, con3);

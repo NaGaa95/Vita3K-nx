@@ -92,6 +92,7 @@ public:
 
 class BilinearScreenFilter : public SinglePassScreenFilter {
 protected:
+    std::string_view get_fragment_name() override;
     vk::Sampler create_sampler() override;
 
 public:
@@ -215,7 +216,7 @@ private:
 
     vk::ShaderModule easu_shader;
     vk::ShaderModule rcas_shader;
-    // instead of both when the frame does not need to be upscaled
+    // instead of both when the frame does not need to be upscaled or reduced
     vk::ShaderModule sharpen_shader;
 
     vk::DescriptorSetLayout descriptor_set_layout;

@@ -316,6 +316,10 @@ vk::Sampler NearestScreenFilter::create_sampler() {
     return screen.state.device.createSampler(sampler_info);
 }
 
+std::string_view BilinearScreenFilter::get_fragment_name() {
+    return "render_main_bilinear.frag.spv";
+}
+
 vk::Sampler BilinearScreenFilter::create_sampler() {
     vk::SamplerCreateInfo sampler_info{
         .magFilter = vk::Filter::eLinear,
@@ -1177,8 +1181,9 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
         screen.state.device.updateDescriptorSets(writes, {});
     }
 
-    // a frame at least as large as the screen is only sharpened
-    const bool need_upscaling = viewport.width < output_size.width || viewport.height < output_size.height;
+    // a frame at least as large as the screen is only sharpened, unless it is so large that the first pass reduces it
+    const bool need_first_pass = viewport.width < output_size.width || viewport.height < output_size.height
+        || viewport.width > 1.6f * output_size.width || viewport.height > 1.6f * output_size.height;
     const vk::DescriptorSet sharpen_set = descriptor_sets[screen.swapchain_size * 2 + screen.swapchain_image_idx];
 
     // update descriptor set, (only the src of the first pass)
@@ -1187,7 +1192,7 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
         .imageLayout = src_layout,
     };
     vk::WriteDescriptorSet write_descr{
-        .dstSet = need_upscaling ? descriptor_sets[2 * screen.swapchain_image_idx] : sharpen_set,
+        .dstSet = need_first_pass ? descriptor_sets[2 * screen.swapchain_image_idx] : sharpen_set,
         .dstBinding = 1,
         .dstArrayElement = 0,
         .descriptorType = vk::DescriptorType::eSampledImage,
@@ -1205,12 +1210,12 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
 
     const int dispatch_x = (output_size.width + 15) / 16;
     const int dispatch_y = (output_size.height + 15) / 16;
-    if (need_upscaling) {
+    if (need_first_pass) {
         // first, make a barrier to make sure we can write to the intermediate texture
         // we don't care about the previous content
         intermediate_images[screen.swapchain_image_idx].transition_to_discard(cmd_buffer, vkutil::ImageLayout::StorageImage);
 
-        // upscaling pass
+        // upscaling pass, or reducing
         cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_easu);
         cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_easu, 0, descriptor_sets[2 * screen.swapchain_image_idx], {});
         // push the viewport to the shader
@@ -1240,7 +1245,7 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
     cmd_buffer.clearColorImage(screen.swapchain_images[screen.swapchain_image_idx], vk::ImageLayout::eTransferDstOptimal, clear_color, vkutil::color_subresource_range);
 
     // then transition the read texture to sampled // wait for the previous compute shader to be done
-    if (need_upscaling)
+    if (need_first_pass)
         intermediate_images[screen.swapchain_image_idx].transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
 
     if (screen.swapchain_has_storage) {
@@ -1266,7 +1271,7 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
         .offset = screen.swapchain_has_storage ? output_offset : vk::Extent2D{},
         .sharpening = screen.state.fsr_sharpness.load(std::memory_order_relaxed)
     };
-    if (need_upscaling) {
+    if (need_first_pass) {
         cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_rcas);
         cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_rcas, 0, descriptor_sets[2 * screen.swapchain_image_idx + 1], {});
         cmd_buffer.pushConstants(pipeline_layout_rcas, vk::ShaderStageFlagBits::eCompute, 0, sizeof(RcasConstant), &rcas_constant);
