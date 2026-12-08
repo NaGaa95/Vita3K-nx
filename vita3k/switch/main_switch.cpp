@@ -1896,6 +1896,15 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 }
             }
 
+            // Donate the paused time back before the session goes on. The guest
+            // still ran in a part of the iterations that paused and resumed it.
+            const uint64_t loop_tick = switch_guest_tick(*emuenv);
+            const uint64_t loop_gap = loop_tick > last_loop_tick ? loop_tick - last_loop_tick : 0;
+            last_loop_tick = loop_tick;
+            const bool pause_donated = session_was_paused && session_controller->is_paused();
+            if (pause_donated)
+                switch_advance_guest_start_tick(*emuenv, loop_gap);
+
             const int focus = lifecycle.focus_state.exchange(-1, std::memory_order_acq_rel);
             if (focus >= 0) {
                 const bool background = focus != static_cast<int>(AppletFocusState_InFocus);
@@ -1907,18 +1916,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 #endif
             }
 
-            {
-                // The freeze can land on either side of the focus event, so the
-                // gap is donated back whenever this iteration or the previous one
-                // saw a stopped session. Guest threads are suspended throughout,
-                // so nothing observes start_tick moving.
-                const uint64_t loop_tick = switch_guest_tick(*emuenv);
-                const bool session_paused = session_controller->is_paused();
-                if ((session_was_paused || session_paused) && loop_tick > last_loop_tick)
-                    switch_advance_guest_start_tick(*emuenv, loop_tick - last_loop_tick);
-                last_loop_tick = loop_tick;
-                session_was_paused = session_paused;
-            }
+            // The freeze can land on either side of the focus event
+            constexpr uint64_t freeze_ticks = 100'000;
+            const bool session_paused = session_controller->is_paused();
+            if (!pause_donated && (session_was_paused || session_paused) && loop_gap > freeze_ticks)
+                switch_advance_guest_start_tick(*emuenv, loop_gap);
+            session_was_paused = session_paused;
             if (lifecycle.operation_mode_changed.exchange(false, std::memory_order_acq_rel)) {
 #ifdef __SWITCH2__
                 // libounce resized the window for the new mode: the forced present

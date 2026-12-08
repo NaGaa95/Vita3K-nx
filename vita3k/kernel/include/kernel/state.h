@@ -236,8 +236,11 @@ struct KernelState {
 
     ObjectStore obj_store;
 
-    uint64_t start_tick;
+    // Moves forward by the time the process is paused
+    std::atomic<uint64_t> start_tick{ 0 };
     SceRtcTick base_tick;
+    // Returns the time since the process started, without its pauses
+    uint64_t process_time();
     // Returns the process time at a time of the host clock that timers count with
     uint64_t process_time_at(uint64_t clock_time) const;
     Ptr<SceProcessParam> process_param;
@@ -322,6 +325,7 @@ private:
 
     std::atomic<uint32_t> next_uid{ 1 };
     std::atomic<bool> threads_paused{ false };
+    std::atomic<uint64_t> last_process_time{ 0 };
     bool threads_suspended = false;
     // The process is exiting, so a thread still being created ends as well
     bool process_exiting = false;

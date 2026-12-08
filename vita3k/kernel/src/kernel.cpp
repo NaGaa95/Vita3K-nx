@@ -127,6 +127,7 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
     start_tick = rtc_get_ticks(rtc_base_ticks());
     base_tick = { rtc_base_ticks() };
+    last_process_time = 0;
     this->call_import = call_import;
     this->cpu_opt = cpu_opt;
 
@@ -176,6 +177,20 @@ void KernelState::random_numbers(std::span<uint64_t> out) {
     const std::lock_guard<std::mutex> lock(random_mutex);
     // By reference, so the shared generator advances
     std::ranges::generate(out, std::ref(random_generator));
+}
+
+uint64_t KernelState::process_time() {
+    // The clock doesn't go back by the few milliseconds that a pause can be off by. A bigger step back is a long pause
+    // that was just left out: waiting for it would stop the clock.
+    constexpr uint64_t max_step_back = 100'000;
+
+    const uint64_t time = rtc_get_ticks(base_tick.tick) - start_tick;
+    uint64_t last = last_process_time.load(std::memory_order_relaxed);
+    do {
+        if (last - time <= max_step_back)
+            return last;
+    } while (!last_process_time.compare_exchange_weak(last, time, std::memory_order_relaxed));
+    return time;
 }
 
 uint64_t KernelState::process_time_at(uint64_t clock_time) const {
