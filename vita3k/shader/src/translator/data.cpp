@@ -30,6 +30,34 @@
 using namespace shader;
 using namespace usse;
 
+std::vector<USSETranslatorVisitor::MovedHalf> USSETranslatorVisitor::moved_halves(const Operand &dest, const Operand &src, const Imm4 dest_mask, const int dest_offset, const int src_offset) {
+    std::vector<MovedHalf> moved;
+    const auto is_plain = [](RegisterBank bank) {
+        return bank == RegisterBank::TEMP || bank == RegisterBank::PRIMATTR || bank == RegisterBank::SECATTR || bank == RegisterBank::OUTPUT;
+    };
+    if (!is_plain(dest.bank) || !is_plain(src.bank) || src.flags != RegisterFlags{})
+        return moved;
+
+    using utils::UnroundedHalves;
+    UnroundedHalves &halves = m_util_funcs.halves;
+    const auto move = [&](const uint32_t from, const uint32_t to) {
+        if (halves.known.contains(from))
+            moved.push_back({ to, m_b.createLoad(halves.variable(m_b, from), spv::NoPrecision) });
+    };
+    for (int i = 0; i < 4; i++) {
+        const int channel = static_cast<int>(src.swizzle[i]) - static_cast<int>(SwizzleChannel::C_X);
+        if (!(dest_mask & (1 << i)) || channel < 0 || channel >= 4)
+            continue;
+        if (src.type == DataType::F16) {
+            move(UnroundedHalves::key(src.bank, src.num + src_offset + channel / 2, channel % 2), UnroundedHalves::key(dest.bank, dest.num + dest_offset + i / 2, i % 2));
+        } else {
+            for (int lane = 0; lane < 2; lane++)
+                move(UnroundedHalves::key(src.bank, src.num + src_offset + channel, lane), UnroundedHalves::key(dest.bank, dest.num + dest_offset + i, lane));
+        }
+    }
+    return moved;
+}
+
 bool USSETranslatorVisitor::vmov(
     ExtPredicate pred,
     bool skipinv,
@@ -307,6 +335,11 @@ bool USSETranslatorVisitor::vmov(
         result = source_1;
     }
 
+    // a move keeps the bits, and the values they were rounded from
+    std::vector<MovedHalf> moved;
+    if (m_util_funcs.halves.enabled && !is_conditional && (raw_f16_lanes || move_data_type == DataType::F32))
+        moved = moved_halves(inst.opr.dest, inst.opr.src1, dest_mask, dest_repeat_offset, src1_repeat_offset);
+
     std::array<PackedWordFormat, 4> source_formats{};
     const bool copy_words = !is_conditional && move_data_type == DataType::F32
         && inst.opr.src1.bank != RegisterBank::FPINTERNAL;
@@ -324,6 +357,10 @@ bool USSETranslatorVisitor::vmov(
     m_store_raw_f16_lanes = raw_f16_lanes;
     store(inst.opr.dest, result, dest_mask, dest_repeat_offset);
     m_store_raw_f16_lanes = false;
+    for (const MovedHalf &half : moved) {
+        m_b.createStore(half.value, m_util_funcs.halves.variable(m_b, half.to));
+        m_util_funcs.halves.known.insert(half.to);
+    }
     if (copy_words && inst.opr.dest.bank != RegisterBank::FPINTERNAL) {
         for (int i = 0; i < 4; ++i) {
             if (!(dest_mask & (1 << i)))
@@ -560,7 +597,12 @@ bool USSETranslatorVisitor::vpck(
             disasm::operand_to_str(inst.opr.src1, dest_mask, src1_repeat_offset), scale ? "scale" : "noscale");
     }
 
-    spv::Id source = load(inst.opr.src1, dest_mask, src1_repeat_offset);
+    spv::Id source;
+    {
+        // a normalized integer is the nearest one
+        const UnroundedOperands unrounded(*this, scale && (inst.opr.dest.type == DataType::UINT8 || inst.opr.dest.type == DataType::INT8));
+        source = load(inst.opr.src1, dest_mask, src1_repeat_offset);
+    }
 
     if (source == spv::NoResult) {
         LOG_ERROR("Source not loaded");

@@ -745,7 +745,7 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
 
     vk::ShaderModule module;
     try {
-        const std::string shader_version = fmt::format("vk{}-fp{}", shader::CURRENT_VERSION, state.features.force_full_precision ? 1 : 0);
+        const std::string shader_version = fmt::format("vk{}-{}", shader::CURRENT_VERSION, state.features.keep_unrounded_halves ? "unrounded" : state.features.force_full_precision ? "fp1" : "fp0");
         const auto shader_path = state.shaders_path / fmt::format("{}-{}.spv", shader_version, hex_string(hash));
         bool listed;
         {

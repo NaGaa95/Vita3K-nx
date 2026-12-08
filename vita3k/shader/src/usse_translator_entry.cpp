@@ -876,6 +876,7 @@ USSERecompiler::USSERecompiler(spv::Builder &b, const SceGxmProgram &program, co
     , count(0)
     , b(b)
     , visitor(b, *this, program, features, utils, cur_instr, parameters, queries, true)
+    , halves(utils.halves)
     , end_hook_func(end_hook_func)
     , tree_block_node(nullptr, 0) {
 }
@@ -934,6 +935,8 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
         }
     }
 
+    const std::set<uint32_t> known_before = cond_builder ? halves.known : std::set<uint32_t>{};
+
     LOG_TRACE("Compiling code_{}, size = {}", code.offset, code.size);
     const usse::USSEOffset pc_end = code.offset + code.size - 1;
 
@@ -954,6 +957,7 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
 
     if (cond_builder) {
         cond_builder->makeEndIf();
+        halves.meet(known_before);
     }
 }
 
@@ -987,14 +991,17 @@ void USSERecompiler::compile_continue_node(const usse::USSEContinueNode &node) {
 
 void USSERecompiler::compile_conditional_node(const usse::USSEConditionalNode &cond) {
     spv::Builder::If if_builder(get_condition_value(cond.negif_condition(), true), spv::SelectionControlMaskNone, b);
+    std::set<uint32_t> other_side = halves.known;
     compile_block(*cond.if_block());
 
     if (cond.else_block()) {
         if_builder.makeBeginElse();
+        std::swap(halves.known, other_side);
         compile_block(*cond.else_block());
     }
 
     if_builder.makeEndIf();
+    halves.meet(other_side);
 }
 
 void USSERecompiler::compile_loop_node(const usse::USSELoopNode &loop) {
@@ -1012,7 +1019,10 @@ void USSERecompiler::compile_loop_node(const usse::USSELoopNode &loop) {
 
     // If true
     const usse::USSEBlockNode &content_block = *(loop.content_block());
+    // the body may have run before, and can be left from anywhere
+    halves.known.clear();
     compile_block(content_block);
+    halves.known.clear();
 
     b.createBranch(true, &loops.continue_target);
 

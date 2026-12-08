@@ -17,6 +17,9 @@
 
 #pragma once
 
+#include <map>
+#include <set>
+
 #include <SPIRV/SpvBuilder.h>
 #include <shader/usse_translator_types.h>
 #include <shader/usse_types.h>
@@ -25,7 +28,31 @@ struct FeatureState;
 
 namespace shader::usse::utils {
 
+// Registers hold halves but operations use floats, and the conversions cost more than the operations on a GPU without halves.
+// The value a half was rounded from is kept next to it, for operations whose result is rounded to a half again.
+struct UnroundedHalves {
+    bool enabled = false;
+    // for the operands being read
+    bool usable = false;
+    // the stores being translated may not run
+    bool uncertain = false;
+    // the variable with the unrounded value of each half
+    std::map<uint32_t, spv::Id> variables;
+    // halves whose variable is up to date at this point of the program
+    std::set<uint32_t> known;
+
+    static uint32_t key(RegisterBank bank, int word, int lane) {
+        return (static_cast<uint32_t>(bank) << 16) | static_cast<uint32_t>(word * 2 + lane);
+    }
+    // after a branch, keep what is known on both sides
+    void meet(const std::set<uint32_t> &other) {
+        std::erase_if(known, [&](uint32_t half) { return !other.contains(half); });
+    }
+    spv::Id variable(spv::Builder &b, uint32_t half);
+};
+
 struct SpirvUtilFunctions {
+    UnroundedHalves halves;
     spv::Id std_builtins{};
     std::map<DataType, spv::Function *> unpack_funcs;
     std::map<DataType, spv::Function *> pack_funcs;

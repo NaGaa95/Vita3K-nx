@@ -791,6 +791,7 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
     access_valid = b.createBinOp(spv::OpLogicalAnd, bool_type, access_valid,
         b.createBinOp(spv::OpSLessThanEqual, bool_type, access_end, upper_bound));
 
+    utils.halves.uncertain = true;
     spv::Builder::If valid_access(access_valid, spv::SelectionControlMaskNone, b);
 
     if (component_size == sizeof(uint32_t)) {
@@ -879,6 +880,7 @@ void buffer_address_access(spv::Builder &b, const SpirvShaderParameters &params,
     }
 
     valid_access.makeEndIf();
+    utils.halves.uncertain = false;
 }
 
 spv::Id unpack_one(spv::Builder &b, SpirvUtilFunctions &utils, const FeatureState &features, spv::Id scalar, const DataType type) {
@@ -992,8 +994,91 @@ static spv::Id apply_modifiers(spv::Builder &b, const SpirvUtilFunctions &utils,
     return result;
 }
 
+spv::Id UnroundedHalves::variable(spv::Builder &b, uint32_t half) {
+    spv::Id &variable = variables[half];
+    if (!variable)
+        variable = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, b.makeFloatType(32), "unrounded");
+    return variable;
+}
+
+static bool holds_halves(RegisterBank bank) {
+    return bank == RegisterBank::TEMP || bank == RegisterBank::PRIMATTR || bank == RegisterBank::SECATTR || bank == RegisterBank::OUTPUT;
+}
+
+// NoResult if one of the unrounded values is not known
+static spv::Id load_unrounded_halves(spv::Builder &b, SpirvUtilFunctions &utils, const Operand &op, const Imm4 dest_mask, const int shift_offset) {
+    UnroundedHalves &halves = utils.halves;
+    std::array<uint32_t, 4> keys{};
+    bool has_register = false;
+    for (int i = 0; i < 4; i++) {
+        const int channel = static_cast<int>(op.swizzle[i]) - static_cast<int>(SwizzleChannel::C_X);
+        if (!(dest_mask & (1 << i)) || channel >= 4)
+            continue;
+        keys[i] = UnroundedHalves::key(op.bank, op.num + shift_offset + channel / 2, channel % 2);
+        if (!halves.known.contains(keys[i]))
+            return spv::NoResult;
+        has_register = true;
+    }
+    if (!has_register)
+        return spv::NoResult;
+
+    std::vector<spv::Id> components;
+    for (int i = 0; i < 4; i++) {
+        if (!(dest_mask & (1 << i)))
+            continue;
+        if (static_cast<int>(op.swizzle[i]) >= static_cast<int>(SwizzleChannel::C_0))
+            components.push_back(get_correspond_constant_with_channel(b, op.swizzle[i]));
+        else
+            components.push_back(b.createLoad(halves.variable(b, keys[i]), spv::NoPrecision));
+    }
+    return components.size() == 1 ? components[0] : b.createCompositeConstruct(b.makeVectorType(b.makeFloatType(32), static_cast<int>(components.size())), components);
+}
+
+// before the registers are written
+static void keep_unrounded_halves(spv::Builder &b, SpirvUtilFunctions &utils, const Operand &dest, const spv::Id source, const uint8_t dest_mask, const int offset) {
+    UnroundedHalves &halves = utils.halves;
+    if (!holds_halves(dest.bank)) {
+        // an indexed store can be to any of them
+        if (dest.bank == RegisterBank::INDEXED1 || dest.bank == RegisterBank::INDEXED2)
+            halves.known.clear();
+        return;
+    }
+    if (dest.type != DataType::F16) {
+        const int size = dest.type == DataType::C10 ? 4 : static_cast<int>(get_data_type_size(dest.type));
+        for (int i = 0; i < 4; i++) {
+            if (!(dest_mask & (1 << i)))
+                continue;
+            const int word = dest.num + offset + i * size / 4;
+            halves.known.erase(UnroundedHalves::key(dest.bank, word, size == 2 ? i % 2 : 0));
+            if (size != 2)
+                halves.known.erase(UnroundedHalves::key(dest.bank, word, 1));
+        }
+        return;
+    }
+
+    const int component_count = b.getNumComponents(source);
+    int component = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!(dest_mask & (1 << i)))
+            continue;
+        const uint32_t half = UnroundedHalves::key(dest.bank, dest.num + offset + i / 2, i % 2);
+        if (halves.uncertain) {
+            halves.known.erase(half);
+            continue;
+        }
+        const spv::Id value = component_count == 1 ? source : b.createCompositeExtract(source, b.makeFloatType(32), std::min(component++, component_count - 1));
+        b.createStore(value, halves.variable(b, half));
+        halves.known.insert(half);
+    }
+}
+
 spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunctions &utils, const FeatureState &features, Operand op, const Imm4 dest_mask, int shift_offset) {
     spv::Id type_f32 = b.makeFloatType(32);
+
+    if (utils.halves.usable && op.type == DataType::F16 && holds_halves(op.bank)) {
+        if (const spv::Id unrounded = load_unrounded_halves(b, utils, op, dest_mask, shift_offset); unrounded != spv::NoResult)
+            return apply_modifiers(b, utils, op.flags, unrounded);
+    }
 
     if (op.bank == RegisterBank::GLOBAL) {
         if (op.num == GLOBAL_REG_FRONT_FACING && params.front_facing_id != 0) {
@@ -1474,6 +1559,8 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
     if (!get_reg_bank(params, dest.bank)) {
         return;
     }
+    if (utils.halves.enabled)
+        keep_unrounded_halves(b, utils, dest, source, dest_mask, off);
 
     // If dest has default swizzle, is full-length (all dest component) and starts at a
     // register boundary, translate it to just a createStore

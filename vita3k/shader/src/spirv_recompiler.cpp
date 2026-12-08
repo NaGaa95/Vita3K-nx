@@ -516,7 +516,10 @@ static void create_fragment_color_load(spv::Builder &b, SpirvShaderParameters &p
                 source = utils::convert_to_int(b, utils, source, target_to_store.type, true);
             }
 
+            // runs before what was translated so far
+            utils.halves.uncertain = true;
             utils::store(b, parameters, utils, features, target_to_store, source, 0b1111, 0);
+            utils.halves.uncertain = false;
         }
     };
 
@@ -1890,9 +1893,10 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         }
     }
 
-    spv::Id color = spv::NoResult;
-
-    color = utils::load(b, parameters, utils, features, color_val_operand, 0xF, reg_off);
+    // the surface rounds it
+    utils.halves.usable = utils.halves.enabled;
+    spv::Id color = utils::load(b, parameters, utils, features, color_val_operand, 0xF, reg_off);
+    utils.halves.usable = false;
 
     if (!is_float_data_type(color_val_operand.type))
         color = utils::convert_to_float(b, utils, color, color_val_operand.type, true);
@@ -2333,6 +2337,7 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
     NonDependentTextureQueryCallInfos texture_queries;
     utils::SpirvUtilFunctions utils;
     utils.std_builtins = b.import("GLSL.std.450");
+    utils.halves.enabled = features.keep_unrounded_halves && program.is_fragment();
 
     std::string entry_point_name;
     spv::ExecutionModel execution_model;

@@ -266,6 +266,7 @@ bool USSETranslatorVisitor::vmad2(
     m_b.setDebugSourceLocation(m_recompiler.cur_pc, nullptr);
 
     // Translate the instruction
+    const UnroundedOperands unrounded(*this, inst_dt == DataType::F16 && inst.opr.dest.bank != RegisterBank::FPINTERNAL);
     spv::Id vsrc0 = load(inst.opr.src0, dest_mask, 0);
     spv::Id vsrc1 = load(inst.opr.src1, dest_mask, 0);
     spv::Id vsrc2 = load(inst.opr.src2, dest_mask, 0);
@@ -389,6 +390,7 @@ bool USSETranslatorVisitor::vdp(
 
 spv::Id USSETranslatorVisitor::do_alu_op(Instruction &inst, const Imm4 source_mask, const Imm4 possible_dest_mask,
     const int src1_offset, const int src2_offset) {
+    const UnroundedOperands unrounded(*this, inst.opr.dest.type == DataType::F16 && inst.opr.dest.bank != RegisterBank::FPINTERNAL && inst.opcode != Opcode::VF16FRC);
     spv::Id vsrc1 = load(inst.opr.src1, source_mask, src1_offset);
     spv::Id vsrc2 = load(inst.opr.src2, source_mask, src2_offset);
     std::vector<spv::Id> ids;
@@ -750,7 +752,11 @@ bool USSETranslatorVisitor::vcomp(
     LOG_DISASM("{:016x}: {}{} {} {}", m_instr, disasm::e_predicate_str(pred), disasm::opcode_str(op), disasm::operand_to_str(inst.opr.dest, write_mask, dest_repeat_offset),
         disasm::operand_to_str(inst.opr.src1, src_mask, src1_repeat_offset));
 
-    spv::Id result = load(inst.opr.src1, src_mask, src1_repeat_offset);
+    spv::Id result;
+    {
+        const UnroundedOperands unrounded(*this, inst.opr.dest.type == DataType::F16 && inst.opr.dest.bank != RegisterBank::FPINTERNAL);
+        result = load(inst.opr.src1, src_mask, src1_repeat_offset);
+    }
 
     if (result == spv::NoResult) {
         LOG_ERROR("Result not loaded");
@@ -1828,6 +1834,8 @@ bool USSETranslatorVisitor::vdual(
         const auto is_vdp = (code == Opcode::VDP) || (code == Opcode::VSSQ);
         const uint32_t write_mask_source = code_info.vector_load ? (is_vdp ? (0b1111u >> (uint32_t)!comp_count_type) : write_mask_dest) : 0b0001;
 
+        // one of them rounds down
+        const UnroundedOperands unrounded(*this, type_f16 && dest.bank != RegisterBank::FPINTERNAL && code != Opcode::FSUBFLR);
         spv::Id result;
 
         switch (code) {

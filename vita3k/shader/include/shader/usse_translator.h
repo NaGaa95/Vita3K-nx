@@ -881,6 +881,25 @@ public:
         Imm7 src2_n);
     // Instructions end
 private:
+    // while operands are loaded: whether unrounded ones give the same half
+    class UnroundedOperands {
+    public:
+        UnroundedOperands(USSETranslatorVisitor &visitor, bool usable)
+            : halves(visitor.m_util_funcs.halves) {
+            halves.usable = usable && halves.enabled;
+        }
+        ~UnroundedOperands() { halves.usable = false; }
+
+    private:
+        utils::UnroundedHalves &halves;
+    };
+    // what a move copies
+    struct MovedHalf {
+        uint32_t to;
+        spv::Id value;
+    };
+    std::vector<MovedHalf> moved_halves(const Operand &dest, const Operand &src, Imm4 dest_mask, int dest_offset, int src_offset);
+
     spv::Id vtst_impl(Instruction inst, ExtPredicate pred, int zero_test, int sign_test, Imm4 load_mask, bool mask, spv::Id *alu_result = nullptr);
 
     // SPIR-V emitter
@@ -906,6 +925,7 @@ struct USSERecompiler final {
     std::size_t count;
     spv::Builder &b;
     USSETranslatorVisitor visitor;
+    utils::UnroundedHalves &halves;
     std::uint64_t cur_instr;
     usse::USSEOffset cur_pc;
 

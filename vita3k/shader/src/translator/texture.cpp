@@ -606,7 +606,11 @@ bool USSETranslatorVisitor::smp(
 
     // Generate simple stuff
     // Load the coord
-    spv::Id coords = load(inst.opr.src0, coord_mask);
+    spv::Id coords;
+    {
+        const UnroundedOperands unrounded(*this, true);
+        coords = load(inst.opr.src0, coord_mask);
+    }
 
     if (coords == spv::NoResult) {
         LOG_ERROR("Coord not loaded");
