@@ -350,7 +350,7 @@ static const Choice C_gamesharePlayer[] = { {"Shared","shared"}, {"Guest only","
 #endif
 static const Choice C_vblank[]   = { {"60 Hz","60"}, {"120 Hz","120"}, {"Screen","0"} };
 static const Choice C_boolint[]  = { {"Off","0"}, {"On","1"} };   // int-typed on/off (e.g. psn-signed-in)
-static const Choice C_backend[]  = { {"Vulkan (NVK)","Vulkan"}, {"OpenGL (NVC0)","OpenGL"},
+static const Choice C_backend[]  = { {DEKO3D_NAME,"Deko3D"}, {"Vulkan (NVK)","Vulkan"}, {"OpenGL (NVC0)","OpenGL"},
                                      {"Zink (OpenGL on NVK)","Zink"}
 };
 static const Choice C_resmult[]  = {
@@ -359,7 +359,7 @@ static const Choice C_resmult[]  = {
   {"2.5x","2.5"},   {"2.75x","2.75"}, {"3.0x","3.0"},
 };
 static const Choice C_modules[]  = { {"Automatic","0"}, {"Auto + manual","1"}, {"Manual","2"} }; // matches ModulesMode enum
-static const Choice C_filter[]   = { {"Nearest","Nearest"}, {"Bilinear","Bilinear"}, {"Bicubic","Bicubic"}, {"FXAA","FXAA"}, {"FSR","FSR"} }; // Vulkan superset; GL exposes Bilinear/FXAA below
+static const Choice C_filter[]   = { {"Nearest","Nearest"}, {"Bilinear","Bilinear"}, {"Bicubic","Bicubic"}, {"FXAA","FXAA"}, {"FSR","FSR"} }; // Vulkan and Deko3D; GL exposes Bilinear/FXAA below
 static const Choice C_fsrSharpness[] = {
   {"0.0","0.0"}, {"0.1","0.1"}, {"0.2","0.2"}, {"0.3","0.3"}, {"0.4","0.4"},
   {"0.5","0.5"}, {"0.6","0.6"}, {"0.7","0.7"}, {"0.8","0.8"}, {"0.9","0.9"},
@@ -419,7 +419,7 @@ static const Choice C_perfpos[] = {
 enum { SCR_FRAMEGEN, SCR_EMULATION, SCR_GRAPHICS, SCR_AUDIO, SCR_SYSTEM, SCR_NETWORK, SCR_CONTROLLER, SCR_TOUCH, SCR_COUNT };
 
 static const Opt S_framegen[] = {
-  O_CHOICE("LSFG 2x (Vulkan only)", "switch-lsfg-enabled", C_bool, "false"),
+  O_CHOICE("LSFG 2x", "switch-lsfg-enabled", C_bool, "false"),
   O_CHOICEG("Flow resolution", "switch-lsfg-flow-scale", C_lsfgFlow,
             LSFG_DEFAULT_FLOW, "switch-lsfg-enabled", "false"),
   O_CHOICEG("Performance mode", "switch-lsfg-performance", C_bool,
@@ -589,7 +589,7 @@ static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
       out.push_back({ o.key, v ? v : (o.def ? o.def : "") });
     }
   const auto backend = std::find_if(out.begin(), out.end(), [](const KV &e){ return e.k == "backend-renderer"; });
-  if (backend != out.end() && backend->v != "Vulkan") {
+  if (backend != out.end() && backend->v != "Vulkan" && backend->v != "Deko3D") {
     const auto lsfg = std::find_if(out.begin(), out.end(), [](const KV &e){ return e.k == "switch-lsfg-enabled"; });
     if (lsfg != out.end()) lsfg->v = "false";
     const auto filter = std::find_if(out.begin(), out.end(), [](const KV &e){ return e.k == "screen-filter"; });
@@ -2730,6 +2730,14 @@ static bool isVulkanOnlyOption(const Opt &o) {
          !strcmp(o.key,"async-pipeline-compilation") || !strcmp(o.key,"fsr-sharpness") ||
          !strncmp(o.key,"switch-lsfg-",12);
 }
+// Deko3D has the options and screen filters of Vulkan
+static bool hasVulkanOptions() {
+  const char *backend=iniGet("backend-renderer","Vulkan");
+  return !strcmp(backend,"Vulkan") || !strcmp(backend,"Deko3D");
+}
+static bool isUnavailableVulkanOption(const Opt &o) {
+  return isVulkanOnlyOption(o) && !hasVulkanOptions();
+}
 // a gated option is inactive (greyed, non-adjustable) while its parent is off
 static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"switch-touch-bindings") &&
@@ -2742,8 +2750,7 @@ static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"spirv-shader") &&
      strcmp(iniGet("backend-renderer","Vulkan"),"Zink") &&
      strcmp(iniGet("backend-renderer","Vulkan"),"OpenGL")) return false;
-  if(o.type!=OT_STATUS && isVulkanOnlyOption(o) &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Vulkan")) return false;
+  if(o.type!=OT_STATUS && isUnavailableVulkanOption(o)) return false;
   if(o.type!=OT_STATUS && o.key && !strncmp(o.key,"switch-lsfg-",12) &&
      !lsfgDllInstalled()) return false;
   return !o.gateKey || strcmp(iniGet(o.gateKey, ""), o.gateOff) != 0;
@@ -2755,12 +2762,10 @@ static void optValue(const Opt &o, char *out, int n) {
      strcmp(iniGet("backend-renderer","Vulkan"),"OpenGL")) {
     snprintf(out,n,"%s",LauncherLocalization::Translate("OpenGL / Zink only").data()); return;
   }
-  if(isVulkanOnlyOption(o) &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Vulkan")) {
-    snprintf(out,n,"%s",LauncherLocalization::Translate("Vulkan only").data()); return;
+  if(isUnavailableVulkanOption(o)) {
+    snprintf(out,n,"%s",LauncherLocalization::Translate("Vulkan / " DEKO3D_NAME " only").data()); return;
   }
-  if(o.key && !strcmp(o.key,"screen-filter") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Vulkan")) {
+  if(o.key && !strcmp(o.key,"screen-filter") && !hasVulkanOptions()) {
     const char *filter=iniGet(o.key,o.def);
     if(strcmp(filter,"FXAA")) filter="Bilinear";
     snprintf(out,n,"%s",LauncherLocalization::Translate(filter).data()); return;
@@ -2816,8 +2821,7 @@ static bool optValueVerdictColor(const Opt &o, SDL_Color *out) {
 }
 static void optAdjust(const Opt &o, int dir) {
   if (!optEnabled(o)) return;
-  if(o.type==OT_CHOICE && o.key && !strcmp(o.key,"screen-filter") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Vulkan")) {
+  if(o.type==OT_CHOICE && o.key && !strcmp(o.key,"screen-filter") && !hasVulkanOptions()) {
     const bool fxaa=!strcmp(iniGet(o.key,o.def),"FXAA");
     iniSet(o.key,fxaa?"Bilinear":"FXAA"); return;
   }
@@ -2852,20 +2856,20 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"cpu-cores","Performance","How many of the console's four CPU cores this session may use. Four is correct: the emulator keeps vblank, audio and rendering on the fourth core so all three others stay free for the emulated Vita. Three means the launcher was started without a shortcut, and that work has to share the game's cores. Create a shortcut from the installer to get the fourth."},
 #endif
   {"file-loading-delay","Compatibility","Adds a delay to file reads for games that depend on storage timing. 0 ms disables it."},
-  {"switch-lsfg-enabled","Frame generation","Prepares Vulkan LSFG 2x support for this game. Open the in-game quick menu with L + R + Plus to turn generated frames on or off. It does not increase emulation speed."},
+  {"switch-lsfg-enabled","Frame generation","Prepares LSFG 2x support for this game. Open the in-game quick menu with L + R + Plus to turn generated frames on or off. It does not increase emulation speed."},
   {"switch-lsfg-flow-scale","Frame generation quality","Sets the optical-flow resolution. Quarter uses the least GPU time and memory and suits the Switch; Half keeps more motion detail and is the Switch 2 default; Full keeps the most and costs the most."},
   {"switch-lsfg-performance","Frame generation performance","Uses LSFG's lighter performance-oriented path. Disable it only when image quality matters more than GPU headroom."},
 #ifdef __SWITCH2__
   {"switch-lsfg-120hz","Frame generation output","Docked, switches the TV to 120 Hz (1440p or 1080p, the TV's 120 Hz mode) while frame generation runs for a 50/60 FPS game, so it is doubled to 120 FPS. Off, the TV keeps its resolution (up to 4K) at 60 Hz and frame generation doubles 30 FPS games only."},
 #endif
-  {"backend-renderer","Display backend","Chooses the Switch renderer. Vulkan (NVK) is recommended and supports LSFG. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
+  {"backend-renderer","Display backend","Chooses the Switch renderer. Vulkan (NVK) is recommended. " DEKO3D_NAME " uses the console's native graphics library and is often faster. Both support LSFG and FSR. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
   {"switch-gl-thread","Graphics","Runs OpenGL commands on a Mesa worker thread. Applies on next game launch."},
   {"resolution-multiplier","Graphics","Scales the Vita render resolution. Higher values sharpen the image but increase GPU and memory cost."},
   {"memory-mapping","Compatibility","Selects how Vulkan sees Vita GPU memory. External host maps the Vita's own memory straight to the GPU (fastest, default). Double buffer keeps a checked copy instead. Disabled turns mapping off entirely, which some games need."},
   {"high-accuracy","Compatibility","Uses more accurate GPU behavior for games that render incorrectly, at a possible performance cost."},
   {"force-full-precision","Compatibility","Uses full precision for Vulkan shader inputs and outputs, and the Vita's limit for very bright values. It may fix rendering errors, such as the black bike in MotoGP 14, at a performance cost."},
   {"screen-filter","Graphics","Chooses the final image scaling filter. Nearest is sharp, Bilinear is inexpensive, and advanced filters cost more GPU time."},
-  {"fsr-sharpness","Graphics","Adjusts FSR sharpening: 0.0 is strongest, 2.0 is softer. The default is 0.2. Requires Vulkan and the FSR screen filter."},
+  {"fsr-sharpness","Graphics","Adjusts FSR sharpening: 0.0 is strongest, 2.0 is softer. The default is 0.2. Requires the FSR screen filter."},
   {"stretch_the_display_area","Graphics","Fills the whole screen instead of preserving the Vita 16:9.4 aspect. The image is distorted, and touch coordinates follow the stretched area."},
   {"v-sync","Graphics","Synchronizes presentation to the display refresh to avoid visible tearing. On drivers that expose only FIFO presentation this remains enabled by the driver."},
   {"anisotropic-filtering","Graphics","Improves texture clarity at oblique angles. Higher levels use additional GPU bandwidth."},
@@ -5892,7 +5896,7 @@ static void libraryStorageScreen(){
 
 static const char *settingsCategoryDescription(int screen){
   switch(screen){
-    case SCR_FRAMEGEN:return "Configures LSFG 2x Vulkan frame generation. Lossless.dll must be installed separately in sdmc:/switch/vita3k/lsfg/.";
+    case SCR_FRAMEGEN:return "Configures LSFG 2x frame generation. Lossless.dll must be installed separately in sdmc:/switch/vita3k/lsfg/.";
     case SCR_EMULATION:return "Controls Vita module loading and CPU execution.";
     case SCR_GRAPHICS:return "Controls renderer selection, graphics quality, scaling, caches, and performance diagnostics.";
     case SCR_AUDIO:return "Controls Switch audio output, volume, and Vita NGS support.";
@@ -7423,6 +7427,9 @@ static int perGameMenu(Game &g, SDL_GameController *pad) {
               rmrf(std::string(CACHE_DIR)+"/shaders/"+g.title_id);
 #ifdef __SWITCH2__
               rmrf(std::string(CACHE_DIR)+"/shaders-nx2/"+g.title_id);
+              rmrf(std::string(CACHE_DIR)+"/shaders-drako3d/"+g.title_id);
+#else
+              rmrf(std::string(CACHE_DIR)+"/shaders-deko3d/"+g.title_id);
 #endif
               rmrf(std::string(CACHE_DIR)+"/shaderlog/"+g.title_id); // compatibility with older layouts
               rmrf(std::string(DATA_DIR)+"/shaderlog/"+g.title_id);

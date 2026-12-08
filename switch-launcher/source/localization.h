@@ -4,6 +4,13 @@
 #include <string_view>
 #include <vector>
 
+// The renderer of the console's native graphics library
+#ifdef __SWITCH2__
+#define DEKO3D_NAME "Drako3D"
+#else
+#define DEKO3D_NAME "Deko3D"
+#endif
+
 namespace LauncherLocalization
 {
 struct Language
