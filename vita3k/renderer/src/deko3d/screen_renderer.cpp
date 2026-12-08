@@ -76,6 +76,22 @@ void main() {
 }
 )";
 
+// For a frame much larger than the screen: four reads for each pixel, as one misses most of the frame
+static const char *const screen_reduce_source = R"(#version 460
+
+layout(location = 0) in vec2 uv_frag;
+layout(binding = 0) uniform sampler2D fb;
+
+layout(location = 0) out vec4 color_frag;
+
+void main() {
+    vec4 offset = 0.25 * vec4(dFdx(uv_frag.x), dFdy(uv_frag.y), -dFdx(uv_frag.x), -dFdy(uv_frag.y));
+    vec3 color = texture(fb, uv_frag + offset.xy).rgb + texture(fb, uv_frag + offset.zy).rgb
+        + texture(fb, uv_frag + offset.xw).rgb + texture(fb, uv_frag + offset.zw).rgb;
+    color_frag = vec4(0.25 * color, 1.0);
+}
+)";
+
 static const char *const screen_bicubic_source = R"(#version 460
 
 layout(location = 0) in vec2 uv_frag;
@@ -246,6 +262,11 @@ void main() {
 }
 )";
 
+// Above 2x on a 720p screen, and above 3x on a 1080p one
+static bool is_much_larger(const Viewport &viewport, float width, float height) {
+    return viewport.width > 1.6f * width || viewport.height > 1.6f * height;
+}
+
 ScreenRenderer::ScreenRenderer(DKState &state)
     : state(state)
     , frame_generation(state) {}
@@ -276,6 +297,7 @@ bool ScreenRenderer::load_shaders() {
     // optional filters
     cache.load_builtin(fragment_shaders[1], "screen_bicubic.frag", screen_bicubic_source, DkStage_Fragment);
     cache.load_builtin(fragment_shaders[2], "screen_fxaa.frag", screen_fxaa_source, DkStage_Fragment);
+    cache.load_builtin(fragment_shaders[3], "screen_reduce.frag", screen_reduce_source, DkStage_Fragment);
     load_fsr_shaders();
     return true;
 }
@@ -507,7 +529,7 @@ void ScreenRenderer::draw(const Shader &fragment_shader, uint32_t slot, uint32_t
 }
 
 bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
-    for (const Shader *shader : { &fsr_easu_shader, &fsr_rcas_shader, &fsr_sharpen_shader }) {
+    for (const Shader *shader : { &fsr_easu_shader, &fsr_rcas_shader, &fsr_sharpen_shader, &fragment_shaders[3] }) {
         if (shader->status.load(std::memory_order_acquire) != ShaderStatus::Ready)
             return false;
     }
@@ -527,7 +549,8 @@ bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
     const float sharpness = std::exp2(-state.fsr_sharpness.load(std::memory_order_relaxed));
 
     // there is nothing to upscale in a frame at least as large as the screen
-    if (viewport.width >= output_width && viewport.height >= output_height) {
+    const bool reduce = is_much_larger(viewport, output_area.width, output_area.height);
+    if (!reduce && viewport.width >= output_width && viewport.height >= output_height) {
         const float step_x = scale_x * texel_x;
         const float step_y = scale_y * texel_y;
         const FsrParams params{
@@ -559,8 +582,11 @@ bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
     const DkCmdBuf cmd = state.cmd;
     const DkImageView upscaled_view = fsr_image.view();
     dkCmdBufBindRenderTarget(cmd, &upscaled_view, nullptr);
-    draw(fsr_easu_shader, slot, LINEAR_SAMPLER_SLOT, viewport, { 0.0f, 0.0f, static_cast<float>(output_width), static_cast<float>(output_height) },
-        output_width, output_height, &easu_params, sizeof(easu_params));
+    const Area upscaled_area{ 0.0f, 0.0f, output_area.width, output_area.height };
+    if (reduce)
+        draw(fragment_shaders[3], slot, LINEAR_SAMPLER_SLOT, viewport, upscaled_area, output_width, output_height);
+    else
+        draw(fsr_easu_shader, slot, LINEAR_SAMPLER_SLOT, viewport, upscaled_area, output_width, output_height, &easu_params, sizeof(easu_params));
 
     const FsrParams rcas_params{
         { { sharpness } },
@@ -594,6 +620,8 @@ void ScreenRenderer::render(uint32_t slot, const Viewport &viewport) {
     else if (filter == Filter::Fxaa && fragment_shaders[2].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
         fragment_shader = &fragment_shaders[2];
     const DisplayRect rect = frame_rect();
+    if (filter == Filter::Bilinear && is_much_larger(viewport, rect.w, rect.h) && fragment_shaders[3].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
+        fragment_shader = &fragment_shaders[3];
     draw(*fragment_shader, slot, filter == Filter::Nearest ? NEAREST_SAMPLER_SLOT : LINEAR_SAMPLER_SLOT, viewport, { rect.x, rect.y, rect.w, rect.h }, width, height);
 }
 

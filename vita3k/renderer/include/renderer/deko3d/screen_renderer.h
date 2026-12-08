@@ -77,10 +77,11 @@ private:
     Filter filter = Filter::Bilinear;
 
     Shader vertex_shader;
-    std::array<Shader, 3> fragment_shaders;
+    std::array<Shader, 4> fragment_shaders;
     bool shaders_loaded = false;
 
-    // FSR 1.0 upscales to this image, then sharpens it on the screen. Larger frames are only sharpened
+    // FSR 1.0 upscales to this image, then sharpens it on the screen. Larger frames are only sharpened,
+    // or reduced to this image first
     Shader fsr_easu_shader;
     Shader fsr_rcas_shader;
     Shader fsr_sharpen_shader;
