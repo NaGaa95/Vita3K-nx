@@ -353,6 +353,12 @@ static const Choice C_boolint[]  = { {"Off","0"}, {"On","1"} };   // int-typed o
 static const Choice C_backend[]  = { {DEKO3D_NAME,"Deko3D"}, {"Vulkan (NVK)","Vulkan"}, {"OpenGL (NVC0)","OpenGL"},
                                      {"Zink (OpenGL on NVK)","Zink"}
 };
+// The core has the same default (config.h)
+#ifdef __SWITCH2__
+#define DEFAULT_BACKEND "Vulkan"
+#else
+#define DEFAULT_BACKEND "Deko3D"
+#endif
 static const Choice C_resmult[]  = {
   {"0.5x","0.5"},   {"0.75x","0.75"}, {"1.0x","1.0"},   {"1.25x","1.25"},
   {"1.5x","1.5"},   {"1.75x","1.75"}, {"2.0x","2.0"},   {"2.25x","2.25"},
@@ -460,7 +466,7 @@ static const Opt S_emulation[] = {
 };
 // GPU / Graphics (-> config.yml). All three renderers live in one unified NRO.
 static const Opt S_graphics[] = {
-  O_CHOICE("Renderer",                "backend-renderer",            C_backend, "Vulkan"),
+  O_CHOICE("Renderer",                "backend-renderer",            C_backend, DEFAULT_BACKEND),
   O_CHOICE("GL Thread",               "switch-gl-thread",            C_bool,    "true"),
   O_CHOICE("Resolution scale",        "resolution-multiplier",      C_resmult, "1.0"),
   O_CHOICE("Memory mapping",          "memory-mapping",             C_memmap,  "external-host"),
@@ -2739,7 +2745,7 @@ static bool isVulkanOnlyOption(const Opt &o) {
 }
 // Deko3D has the options and screen filters of Vulkan
 static bool hasVulkanOptions() {
-  const char *backend=iniGet("backend-renderer","Vulkan");
+  const char *backend=iniGet("backend-renderer",DEFAULT_BACKEND);
   return !strcmp(backend,"Vulkan") || !strcmp(backend,"Deko3D");
 }
 static bool isUnavailableVulkanOption(const Opt &o) {
@@ -2755,8 +2761,8 @@ static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"fsr-sharpness") &&
      strcmp(iniGet("screen-filter","Bilinear"),"FSR")) return false;
   if(o.key && !strcmp(o.key,"spirv-shader") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Zink") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"OpenGL")) return false;
+     strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Zink") &&
+     strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"OpenGL")) return false;
   if(o.type!=OT_STATUS && isUnavailableVulkanOption(o)) return false;
   if(o.type!=OT_STATUS && o.key && !strncmp(o.key,"switch-lsfg-",12) &&
      !lsfgDllInstalled()) return false;
@@ -2765,8 +2771,8 @@ static bool optEnabled(const Opt &o) {
 static void optValue(const Opt &o, char *out, int n) {
   out[0]=0;
   if(o.key && !strcmp(o.key,"spirv-shader") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"Zink") &&
-     strcmp(iniGet("backend-renderer","Vulkan"),"OpenGL")) {
+     strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Zink") &&
+     strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"OpenGL")) {
     snprintf(out,n,"%s",LauncherLocalization::Translate("OpenGL / Zink only").data()); return;
   }
   if(isUnavailableVulkanOption(o)) {
@@ -2869,7 +2875,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
 #ifdef __SWITCH2__
   {"switch-lsfg-120hz","Frame generation output","Docked, switches the TV to 120 Hz (1440p or 1080p, the TV's 120 Hz mode) while frame generation runs for a 50/60 FPS game, so it is doubled to 120 FPS. Off, the TV keeps its resolution (up to 4K) at 60 Hz and frame generation doubles 30 FPS games only."},
 #endif
-  {"backend-renderer","Display backend","Chooses the Switch renderer. Vulkan (NVK) is recommended. " DEKO3D_NAME " uses the console's native graphics library and is often faster. Both support LSFG and FSR. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
+  {"backend-renderer","Display backend","Chooses the Switch renderer. " DEKO3D_NAME " uses the console's native graphics library and is often the fastest. Vulkan (NVK) can help with games that have graphics issues. Both support LSFG and FSR. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
   {"switch-gl-thread","Graphics","Runs OpenGL commands on a Mesa worker thread. Applies on next game launch."},
   {"resolution-multiplier","Graphics","Scales the Vita render resolution. Higher values sharpen the image but increase GPU and memory cost."},
   {"memory-mapping","Compatibility","Selects how Vulkan sees Vita GPU memory. External host maps the Vita's own memory straight to the GPU (fastest, default). Double buffer keeps a checked copy instead. Disabled turns mapping off entirely, which some games need."},
@@ -3734,7 +3740,7 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
   int &savedTop=s_setTop[scope][scr];
   int sel=savedSelection,top=savedTop;
   auto refreshOptions=[&]{
-    const char *backend=iniGet("backend-renderer","Vulkan");
+    const char *backend=iniGet("backend-renderer",DEFAULT_BACKEND);
     if(!options.empty() && shownBackend==backend) return;
     const char *selectedKey=!options.empty() && sel>=0 && sel<S.n?S.opts[sel].key:nullptr;
     shownBackend=backend;

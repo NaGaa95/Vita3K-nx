@@ -140,6 +140,12 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
 
 #define VITA3K_DEFAULT_SPIRV_SHADER false
 
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
+#define VITA3K_DEFAULT_RENDERER "Deko3D"
+#else
+#define VITA3K_DEFAULT_RENDERER "Vulkan"
+#endif
+
 // LSFG's optical-flow resolution: 0.25 (quarter), 0.5 (half) or 1 (full). Half by default on the Switch 2.
 #ifdef __SWITCH2__
 #define VITA3K_DEFAULT_LSFG_FLOW_SCALE 0.5f
@@ -164,7 +170,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "fullscreen_hd_res_pixel_perfect", false, fullscreen_hd_res_pixel_perfect)               \
     code(bool, "archive-log", false, archive_log)                                                       \
     code(bool, "file-logging", false, file_logging)                                                      \
-    code(std::string, "backend-renderer", "Vulkan", backend_renderer)                                   \
+    code(std::string, "backend-renderer", VITA3K_DEFAULT_RENDERER, backend_renderer)                    \
     code(bool, "switch-gl-thread", true, switch_gl_thread)                                               \
     code(std::string, "custom-driver-name", "", custom_driver_name)                                     \
     code(bool, "turbo-mode", false, turbo_mode)                                                         \
