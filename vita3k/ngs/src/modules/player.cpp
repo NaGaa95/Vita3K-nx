@@ -24,6 +24,19 @@
 
 namespace ngs {
 
+// An empty buffer that nothing follows ends a sound. Empty buffers that lead to each other are a stream that
+// the game has yet to fill.
+static bool chain_ends_empty(const SceNgsPlayerParams &params, int index) {
+    for (int visited = 0; visited < SCE_NGS_PLAYER_MAX_BUFFERS; ++visited) {
+        if (index < 0 || index >= SCE_NGS_PLAYER_MAX_BUFFERS)
+            return true;
+        if (params.buffer_params[index].bytes_count != 0)
+            return false;
+        index = params.buffer_params[index].next_buffer_index;
+    }
+    return false;
+}
+
 static bool has_playable_buffer(const SceNgsPlayerParams &params, int index) {
     for (int visited = 0; visited < SCE_NGS_PLAYER_MAX_BUFFERS; ++visited) {
         if (index < 0 || index >= SCE_NGS_PLAYER_MAX_BUFFERS)
@@ -206,6 +219,11 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
                     continue;
                 if (callback_aborted)
                     return false;
+            } else if (chain_ends_empty(*params, state->current_buffer)) {
+                if (!data.invoke_callback(kern, mem, thread_id, SCE_NGS_PLAYER_END_OF_DATA, 0, 0, scheduler_lock, voice_lock))
+                    return false;
+                finished = true;
+                break;
             }
             // A valid chain entry can be published by the guest after this update.
             break;
