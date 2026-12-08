@@ -366,6 +366,15 @@ static bool sdslot_ensure_file(EmuEnvState &emuenv, const char *export_name) {
     return true;
 }
 
+// Games mark a slot as broken before they write its data, and the console clears that once the data is
+// written. Nothing clears it here, so a slot that was read is never broken.
+static bool finish_slot_param(SceAppUtilSaveDataSlotParam *param, const int read_size) {
+    if (read_size != static_cast<int>(SDSLOT_PARAM_SIZE))
+        return false;
+    param->status = 0;
+    return true;
+}
+
 bool sdslot_read_slot_param(EmuEnvState &emuenv, uint32_t slot_id, SceAppUtilSaveDataSlotParam *param, const char *export_name) {
     if (slot_id >= SDSLOT_MAX_SLOTS)
         return false;
@@ -388,7 +397,7 @@ bool sdslot_read_slot_param(EmuEnvState &emuenv, uint32_t slot_id, SceAppUtilSav
                 n = read_file(param, emuenv.io, fd, SDSLOT_PARAM_SIZE, export_name);
             }
             close_file(emuenv.io, fd, export_name);
-            return n == static_cast<int>(SDSLOT_PARAM_SIZE);
+            return finish_slot_param(param, n);
         }
         close_file(emuenv.io, fd, export_name);
     }
@@ -398,7 +407,7 @@ bool sdslot_read_slot_param(EmuEnvState &emuenv, uint32_t slot_id, SceAppUtilSav
         return false;
     const int n = read_file(param, emuenv.io, legacy_fd, SDSLOT_PARAM_SIZE, export_name);
     close_file(emuenv.io, legacy_fd, export_name);
-    return n == static_cast<int>(SDSLOT_PARAM_SIZE);
+    return finish_slot_param(param, n);
 }
 
 static bool sdslot_write_slot(EmuEnvState &emuenv, uint32_t slot_id, const void *data, const char *export_name) {
@@ -636,7 +645,6 @@ EXPORT(int, sceAppUtilSaveDataSlotGetParam, unsigned int slotId, SceAppUtilSaveD
     TRACY_FUNC(sceAppUtilSaveDataSlotGetParam, slotId, param, mountPoint);
     if (!sdslot_read_slot_param(emuenv, slotId, param, export_name))
         return RET_ERROR(SCE_APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND);
-    param->status = 0;
     return 0;
 }
 
