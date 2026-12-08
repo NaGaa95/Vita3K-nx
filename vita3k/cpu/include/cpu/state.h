@@ -37,6 +37,10 @@ struct CPUState {
     const std::size_t processor_id;
     DisasmState disasm;
 
+    // Runs a kernel call without leaving the translated code. Returns false if the call has to leave it.
+    bool (*light_import)(void *context, uint32_t nid) = nullptr;
+    void *light_import_context = nullptr;
+
     // The return address a guest call gets in LR. Execution stops there.
     Address return_pc = 0;
 

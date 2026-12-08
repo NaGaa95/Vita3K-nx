@@ -41,6 +41,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <type_traits>
 
 enum class TimerFlags : uint32_t {
@@ -1578,17 +1579,17 @@ static SceInt32 lock_lw_mutex(EmuEnvState &emuenv, const char *export_name, SceU
     return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout, callbacks);
 }
 
-// Frees a lightweight mutex in its work area, or unlocks it with the syscall.
-static SceInt32 unlock_lw_mutex(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, Ptr<SceKernelLwMutexWork> workarea, SceInt32 unlock_count) {
+// Frees a lightweight mutex in its work area. Returns the result, or nothing if it is left to the syscall.
+static std::optional<SceInt32> free_lw_mutex(const MemState &mem, Ptr<SceKernelLwMutexWork> workarea, SceUID caller, SceInt32 unlock_count) {
     // The atomics need the words aligned
-    if (workarea.address() % 8 || !is_valid_addr_len(emuenv.mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
+    if (workarea.address() % 8 || !is_valid_addr_len(mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
         return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
-    SceKernelLwMutexWork &work = *workarea.get(emuenv.mem);
+    SceKernelLwMutexWork &work = *workarea.get(mem);
     if (unlock_count <= 0 || work.uid <= 0)
-        return CALL_EXPORT(_sceKernelUnlockLwMutex, workarea, unlock_count);
+        return std::nullopt;
     if (!(work.attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE) && unlock_count != 1)
         return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
-    if (std::atomic_ref(work.owner).load() != static_cast<SceUInt32>(thread_id))
+    if (std::atomic_ref(work.owner).load() != static_cast<SceUInt32>(caller))
         return SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED;
     const SceUInt32 held = std::atomic_ref(work.lockCount).load();
     if (unlock_count > static_cast<SceInt32>(held))
@@ -1603,10 +1604,47 @@ static SceInt32 unlock_lw_mutex(EmuEnvState &emuenv, const char *export_name, Sc
     while (true) {
         if (old >> 32) {
             std::atomic_ref(work.lockCount).store(held);
-            return CALL_EXPORT(_sceKernelUnlockLwMutex, workarea, unlock_count);
+            return std::nullopt;
         }
         if (words.compare_exchange_weak(old, 0))
             return SCE_KERNEL_OK;
+    }
+}
+
+// Frees a lightweight mutex in its work area, or unlocks it with the syscall.
+static SceInt32 unlock_lw_mutex(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, Ptr<SceKernelLwMutexWork> workarea, SceInt32 unlock_count) {
+    if (const std::optional<SceInt32> result = free_lw_mutex(emuenv.mem, workarea, thread_id, unlock_count))
+        return *result;
+    return CALL_EXPORT(_sceKernelUnlockLwMutex, workarea, unlock_count);
+}
+
+bool call_light_import(ThreadState &thread, uint32_t nid) {
+    CPUState &cpu = *thread.cpu;
+    switch (nid) {
+    case 0x46E7BE7B: // sceKernelLockLwMutex
+        if (thread.tls_slot(TLS_LWMUTEX_NO_WAIT) != 0 || take_lw_mutex(cpu.mem, Ptr<SceKernelLwMutexWork>(cpu.get_reg(0)), thread.id, static_cast<SceInt32>(cpu.get_reg(1))) < 0)
+            return false;
+        cpu.set_reg(0, SCE_KERNEL_OK);
+        return true;
+    case 0x91FA6614: { // sceKernelUnlockLwMutex
+        const std::optional<SceInt32> result = free_lw_mutex(cpu.mem, Ptr<SceKernelLwMutexWork>(cpu.get_reg(0)), thread.id, static_cast<SceInt32>(cpu.get_reg(1)));
+        if (!result)
+            return false;
+        cpu.set_reg(0, static_cast<uint32_t>(*result));
+        return true;
+    }
+    case 0xB295EB61: { // sceKernelGetTLSAddr
+        const uint32_t key = cpu.get_reg(0);
+        if (key >= SCE_KERNEL_TLS_KEY_COUNT)
+            return false;
+        cpu.set_reg(0, (thread.tls.get_ptr<Ptr<void>>() + key).address());
+        return true;
+    }
+    case 0x0FB972F9: // sceKernelGetThreadId
+        cpu.set_reg(0, static_cast<uint32_t>(thread.tls_slot(TLS_THREAD_ID)));
+        return true;
+    default:
+        return false;
     }
 }
 

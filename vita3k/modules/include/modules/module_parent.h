@@ -27,10 +27,14 @@ struct CPUState;
 struct EmuEnvState;
 struct KernelModule;
 struct KernelState;
+struct ThreadState;
 
 void init_libraries(EmuEnvState &emuenv);
 void init_exported_vars(EmuEnvState &emuenv);
 CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id);
+// Runs the most called functions of libkernel without leaving the translated code. Returns false without a change if
+// the function isn't one of them, or if it has to enter the kernel.
+bool call_light_import(ThreadState &thread, uint32_t nid);
 
 // Returns true if the NID has an HLE (C++) implementation in nids.inc.
 // Used to determine if an LLE export should be overridden with HLE dispatch.

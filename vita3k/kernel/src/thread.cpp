@@ -140,6 +140,14 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     // create_thread drops a thread whose stack or TLS allocation failed
     if (!stack.get() || !tls.get())
         return;
+    // Accurate scheduling hands the cores over at the calls that leave the code
+    if (kernel.call_light_import && !kernel.accurate_thread_scheduling) {
+        this->cpu->light_import = [](void *context, uint32_t nid) {
+            ThreadState &thread = *static_cast<ThreadState *>(context);
+            return !thread.kernel.debugger.watch_import_calls && thread.kernel.call_light_import(thread, nid);
+        };
+        this->cpu->light_import_context = this;
+    }
     // The Vita fills a new thread's stack with 0xFF.
     memset(stack.get_ptr<void>().get(mem), 0xff, this->stack_size);
     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);

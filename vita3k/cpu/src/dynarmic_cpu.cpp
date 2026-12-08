@@ -507,6 +507,13 @@ public:
         // Reaching the kernel means the thread got past whatever it polled on.
         cpu.wait_hints = 0;
 #endif
+        // The NID is the word after the SVC
+        if (cpu.light_import && cpu.light_import(cpu.light_import_context, *Ptr<uint32_t>(cpu.get_pc() + arm::ARM_INSTRUCTION_SIZE).get(cpu.mem))) {
+#ifdef __SWITCH__
+            cpu.import_serial.store(cpu.import_serial.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+#endif
+            return;
+        }
         cpu.jit->HaltExecution(HALT_IMPORT);
     }
 
