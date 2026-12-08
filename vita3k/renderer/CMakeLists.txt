@@ -41,6 +41,7 @@ add_library(
 
 	src/batch.cpp
 	src/creation.cpp
+	src/overlap.cpp
 	src/renderer.cpp
 	src/scene.cpp
 	src/shaders.cpp
