@@ -320,7 +320,47 @@ struct VKContext : public renderer::Context {
     vkutil::HostRingBuffer vertex_info_uniform_buffer;
     vkutil::HostRingBuffer fragment_info_uniform_buffer;
     vkutil::HostRingBuffer visibility_ring_buffer;
+#ifdef __SWITCH__
+    // copies of the uniform buffers that are not imported, as the game writes them again before the GPU reads them
+    vkutil::HostRingBuffer uniform_copy_ring_buffer;
+    vk::DeviceAddress uniform_copies_address = 0;
+    // the last copies, as draws often share a buffer
+    struct UniformCopy {
+        Address address = 0;
+        uint32_t size = 0;
+        uint64_t scene_timestamp = 0;
+        uint64_t hash_generation = 0;
+        vk::DeviceAddress copy = 0;
+    };
+    std::array<UniformCopy, 64> uniform_copies{};
+    // ranges the programs store to, which only the GPU has
+    std::vector<std::pair<uint64_t, uint64_t>> stored_ranges;
+    static constexpr size_t RING_COUNT = 8;
+#else
     static constexpr size_t RING_COUNT = 7;
+#endif
+
+    // uniform buffers of the next draw, and the block its registers are loaded from
+    struct DrawUniforms {
+        struct Buffer {
+            Address address = 0;
+            uint32_t size = 0;
+        };
+        std::array<Buffer, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> buffers{};
+        uint32_t set_buffers = 0;
+        // in the memory of a surface
+        uint32_t surface_buffers = 0;
+
+        // the last block, as consecutive draws often share it
+        bool in_block = false;
+        uint32_t block_offset = 0;
+        Sha256Hash block_program{};
+        std::array<Address, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> block_addresses{};
+        uint64_t scene_timestamp = 0;
+        uint64_t hash_generation = 0;
+    };
+    DrawUniforms vertex_uniforms;
+    DrawUniforms fragment_uniforms;
 
     // The last lookups of textures that are not surfaces, as draws often share them. One is
     // valid until the scene, the guest memory or the texture cache changes.
@@ -371,7 +411,11 @@ struct VKContext : public renderer::Context {
     void release_completed_submissions(const std::vector<vk::Fence> &fences);
     std::array<vkutil::RingBuffer *, RING_COUNT> rings() {
         return { &vertex_stream_ring_buffer, &index_stream_ring_buffer, &vertex_uniform_stream_ring_buffer,
-            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer, &visibility_ring_buffer };
+            &fragment_uniform_stream_ring_buffer, &vertex_info_uniform_buffer, &fragment_info_uniform_buffer, &visibility_ring_buffer,
+#ifdef __SWITCH__
+            &uniform_copy_ring_buffer
+#endif
+        };
     }
     std::array<uint64_t, RING_COUNT> ring_heads() {
         std::array<uint64_t, RING_COUNT> heads;

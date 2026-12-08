@@ -90,6 +90,9 @@ struct SpirvShaderParameters {
     uint32_t block_reg_start = 0;
     uint32_t block_reg_count = 0;
     uint32_t block_reg_word = 0;
+    // block with the secondary attributes themselves (Vulkan), a specialization constant tells if it is used
+    spv::Id register_block = 0;
+    spv::Id has_register_block_constant = 0;
     // storage buffers, with their number in the upper 4 bits of an address
     spv::Id storage_buffers = 0;
     uint32_t storage_buffer_count = 0;

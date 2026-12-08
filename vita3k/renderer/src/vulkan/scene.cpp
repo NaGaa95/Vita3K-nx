@@ -63,6 +63,156 @@ static void record_draw_rect(VKContext &context) {
     context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
 }
 
+#ifdef __SWITCH__
+// returns the address and the size of a copy, or no address if the program must read the buffer itself
+static std::pair<vk::DeviceAddress, uint32_t> copy_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram &program, const int block_num, const Address address, const uint32_t declared_size) {
+    VKState &state = context.state;
+    const uint64_t begin = address;
+
+    if (program.buffer_store) {
+        const uint64_t end = begin + declared_size;
+        const auto same = std::ranges::find_if(context.stored_ranges, [&](const auto &range) { return begin <= range.second && end >= range.first; });
+        if (same == context.stored_ranges.end())
+            context.stored_ranges.emplace_back(begin, end);
+        else
+            *same = { std::min(begin, same->first), std::max(end, same->second) };
+        return {};
+    }
+
+    const auto mapping = state.mapped_memories.lower_bound(address);
+    if (mapping == state.mapped_memories.end() || !std::holds_alternative<vkutil::Buffer>(mapping->second.buffer_impl)
+        || mapping->first + static_cast<uint64_t>(mapping->second.size) <= begin)
+        return {};
+    // the program cannot read past the mapping either
+    const uint64_t mapping_end = mapping->first + static_cast<uint64_t>(mapping->second.size);
+    const uint32_t size = static_cast<uint32_t>(std::min<uint64_t>(program.uniform_read_sizes.at(block_num), mapping_end - begin));
+    const uint64_t end = begin + size;
+    constexpr uint32_t max_size = KiB(64);
+    if (size == 0 || size > max_size || (address & 3) || !is_valid_addr_range_size(mem, address, size))
+        return {};
+    if (std::ranges::any_of(context.stored_ranges, [&](const auto &range) { return begin < range.second && end > range.first; }))
+        return {};
+
+    VKContext::UniformCopy &last = context.uniform_copies[(address >> 4) % context.uniform_copies.size()];
+    const uint64_t hash_generation = state.texture_cache.hash_generation;
+    if (last.address == address && last.size >= size && last.scene_timestamp == context.scene_timestamp && last.hash_generation == hash_generation)
+        return { last.copy, last.size };
+
+    vkutil::HostRingBuffer &ring = context.uniform_copy_ring_buffer;
+    if (!ring.allocate(size, false))
+        return {};
+    ring.copy(context.prerender_cmd, size, Ptr<const void>(address).get(mem));
+    last = { address, size, context.scene_timestamp, hash_generation, context.uniform_copies_address + ring.data_offset };
+    return { last.copy, last.size };
+}
+
+// fills a block with what the program loads into registers, false if it must read the buffers themselves
+static bool fill_register_block(VKContext &context, MemState &mem, const ShaderProgram &program, VKContext::DrawUniforms &uniforms) {
+    const shader::RegisterBlockLayout &layout = program.register_block;
+    if (layout.size == 0 || program.buffer_store)
+        return false;
+
+    VKState &state = context.state;
+    std::array<Address, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> addresses{};
+    std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> sizes{};
+    for (uint32_t i = 0; i < layout.sizes.size(); i++) {
+        if (layout.sizes[i] == 0)
+            continue;
+        if (!(uniforms.set_buffers & (1U << i)) || (uniforms.surface_buffers & (1U << i)))
+            return false;
+
+        const uint64_t begin = addresses[i] = uniforms.buffers[i].address;
+        const auto mapping = state.mapped_memories.lower_bound(addresses[i]);
+        if (mapping == state.mapped_memories.end())
+            return false;
+        const uint64_t mapping_end = mapping->first + static_cast<uint64_t>(mapping->second.size);
+        if (mapping_end <= begin || (begin & 3))
+            return false;
+        sizes[i] = static_cast<uint32_t>(std::min<uint64_t>(layout.sizes[i], mapping_end - begin));
+        if (!is_valid_addr_range_size(mem, addresses[i], sizes[i]))
+            return false;
+        const uint64_t end = begin + sizes[i];
+        if (std::ranges::any_of(context.stored_ranges, [&](const auto &range) { return begin < range.second && end > range.first; }))
+            return false;
+    }
+
+    const uint64_t hash_generation = state.texture_cache.hash_generation;
+    if (uniforms.in_block && !context.info_blocks_stale && uniforms.scene_timestamp == context.scene_timestamp && uniforms.hash_generation == hash_generation
+        && uniforms.block_addresses == addresses && uniforms.block_program == program.hash)
+        return true;
+
+    vkutil::HostRingBuffer &ring = context.uniform_copy_ring_buffer;
+    if (!ring.allocate(layout.size, false))
+        return false;
+    uint8_t *const block = static_cast<uint8_t *>(ring.mapped_data());
+    memset(block, 0, layout.size);
+    for (uint32_t i = 0; i < sizes.size(); i++) {
+        if (sizes[i])
+            memcpy(block + layout.offsets[i], Ptr<const void>(addresses[i]).get(mem), sizes[i]);
+    }
+    for (const auto &[offset, value] : layout.literals)
+        memcpy(block + offset, &value, sizeof(value));
+    ring.flush(layout.size);
+
+    uniforms.block_offset = ring.data_offset;
+    uniforms.block_program = program.hash;
+    uniforms.block_addresses = addresses;
+    uniforms.scene_timestamp = context.scene_timestamp;
+    uniforms.hash_generation = hash_generation;
+    return true;
+}
+#endif
+
+static void set_uniform_buffer_address(VKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, const uint32_t size, const Address address, const bool aliases_surface) {
+#ifdef __SWITCH__
+    const auto [copy, copy_size] = aliases_surface ? std::pair<vk::DeviceAddress, uint32_t>{} : copy_uniform_buffer(context, mem, program, block_num, address, size);
+    if (copy) {
+        const std::pair<int32_t, int32_t> bounds{ 0, static_cast<int32_t>(copy_size) };
+        if (vertex_shader) {
+            context.curr_vert_ublock.set_buffer_address(block_num, copy);
+            context.curr_vert_ublock.set_buffer_bounds(block_num, bounds);
+        } else {
+            context.curr_frag_ublock.set_buffer_address(block_num, copy);
+            context.curr_frag_ublock.set_buffer_bounds(block_num, bounds);
+        }
+        return;
+    }
+#endif
+    if (!aliases_surface && context.state.need_cpu_buffer_sync()) {
+        // we must always cover everything as some small part of the buffer may get changed only
+        context.state.buffer_trapping.access_buffer(address, size, mem, false, true);
+    }
+
+    const auto [buffer_address, lower_bound, upper_bound] = context.state.get_matching_device_address(address);
+    if (vertex_shader) {
+        context.curr_vert_ublock.set_buffer_address(block_num, buffer_address);
+        context.curr_vert_ublock.set_buffer_bounds(block_num, { lower_bound, upper_bound });
+    } else {
+        context.curr_frag_ublock.set_buffer_address(block_num, buffer_address);
+        context.curr_frag_ublock.set_buffer_bounds(block_num, { lower_bound, upper_bound });
+    }
+}
+
+#ifdef __SWITCH__
+// registers come from the block, only the other reads need the address of a buffer
+static void set_draw_uniforms(VKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader) {
+    VKContext::DrawUniforms &uniforms = vertex_shader ? context.vertex_uniforms : context.fragment_uniforms;
+    const bool in_block = fill_register_block(context, mem, program, uniforms);
+    for (uint32_t i = 0; i < uniforms.buffers.size(); i++) {
+        const uint32_t bit = 1U << i;
+        if ((uniforms.set_buffers & bit) && (!in_block || (program.register_block.addressed_buffers & bit)))
+            set_uniform_buffer_address(context, mem, program, vertex_shader, static_cast<int>(i), uniforms.buffers[i].size, uniforms.buffers[i].address, uniforms.surface_buffers & bit);
+    }
+    uniforms.set_buffers = 0;
+    uniforms.surface_buffers = 0;
+    // the pipeline is specialized on it
+    if (uniforms.in_block != in_block) {
+        uniforms.in_block = in_block;
+        context.refresh_pipeline = true;
+    }
+}
+#endif
+
 void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data) {
     auto offset = program->uniform_buffer_data_offsets.at(block_num);
     if (offset == static_cast<std::uint32_t>(-1)) {
@@ -72,19 +222,15 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
     const uint32_t data_size_upload = std::min<uint32_t>(size, program->uniform_buffer_sizes.at(block_num) * 4);
     if (context.state.features.enable_memory_mapping) {
         const bool aliases_surface = context.state.surface_cache.sync_surface_for_gpu_read(data.address(), data_size_upload);
-        if (!aliases_surface && context.state.need_cpu_buffer_sync()) {
-            // we must always cover everything as some small part of the buffer may get changed only
-            context.state.buffer_trapping.access_buffer(data.address(), data_size_upload, mem, false, true);
+        if (!context.state.features.use_register_block) {
+            set_uniform_buffer_address(context, mem, *program, vertex_shader, block_num, data_size_upload, data.address(), aliases_surface);
+            return;
         }
-
-        const auto [buffer_address, lower_bound, upper_bound] = context.state.get_matching_device_address(data.address());
-        if (vertex_shader) {
-            context.curr_vert_ublock.set_buffer_address(block_num, buffer_address);
-            context.curr_vert_ublock.set_buffer_bounds(block_num, { lower_bound, upper_bound });
-        } else {
-            context.curr_frag_ublock.set_buffer_address(block_num, buffer_address);
-            context.curr_frag_ublock.set_buffer_bounds(block_num, { lower_bound, upper_bound });
-        }
+        VKContext::DrawUniforms &uniforms = vertex_shader ? context.vertex_uniforms : context.fragment_uniforms;
+        const uint32_t bit = 1U << block_num;
+        uniforms.buffers[block_num] = { data.address(), data_size_upload };
+        uniforms.set_buffers |= bit;
+        uniforms.surface_buffers = aliases_surface ? uniforms.surface_buffers | bit : uniforms.surface_buffers & ~bit;
     } else {
         const uint32_t offset_start_upload = offset * 4;
 
@@ -272,16 +418,17 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
         state.device.updateDescriptorSets(fragment_texture_count, write_descrs.data(), 0, nullptr);
     }
 
-    const uint32_t dynamic_offset_count = state.features.enable_memory_mapping ? 2U : 4U;
+    const bool use_register_block = state.features.use_register_block;
+    const uint32_t dynamic_offset_count = state.features.enable_memory_mapping && !use_register_block ? 2U : 4U;
     const uint32_t dynamic_offsets[] = {
         // GXMRenderVertUniformBlock
         context.vertex_info_uniform_buffer.data_offset,
         // GXMRenderFragUniformBlock
         context.fragment_info_uniform_buffer.data_offset,
-        // vertex ssbo
-        context.vertex_uniform_stream_ring_buffer.data_offset,
-        // fragment ssbo
-        context.fragment_uniform_stream_ring_buffer.data_offset
+        // vertex ssbo or registers
+        use_register_block ? context.vertex_uniforms.block_offset : context.vertex_uniform_stream_ring_buffer.data_offset,
+        // fragment ssbo or registers
+        use_register_block ? context.fragment_uniforms.block_offset : context.fragment_uniform_stream_ring_buffer.data_offset
     };
 
     context.render_cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline_layout, 0,
@@ -554,6 +701,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         }
         context.vertex_uniform_storage_allocated = false;
         context.fragment_uniform_storage_allocated = false;
+        context.vertex_uniforms.set_buffers = 0;
+        context.fragment_uniforms.set_buffers = 0;
         return;
     }
 
@@ -602,6 +751,13 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     if (!maskupdate && context.current_visibility_buffer != nullptr && context.current_query_idx != -1 && !context.is_in_query) {
         context.begin_visibility_query();
     }
+
+#ifdef __SWITCH__
+    if (context.state.features.use_register_block) {
+        set_draw_uniforms(context, mem, *context.record.vertex_program.get(mem)->renderer_data, true);
+        set_draw_uniforms(context, mem, *gxm_fragment_program.renderer_data, false);
+    }
+#endif
 
     // do we need to check for a pipeline change?
     if (context.refresh_pipeline || type != context.last_primitive || context.current_pipeline == nullptr) {

@@ -196,23 +196,24 @@ void PipelineCache::init(bool support_rasterized_order_access) {
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eFragment,
         };
-        // GXM vertex uniform (if no memory mapping)
+        // GXM vertex uniform (if no memory mapping), or the registers of the vertex program
+        const vk::DescriptorType gxm_uniform_descriptor = state.features.use_register_block ? vk::DescriptorType::eUniformBufferDynamic : vk::DescriptorType::eStorageBufferDynamic;
         layout_bindings[2] = vk::DescriptorSetLayoutBinding{
             .binding = 2,
-            .descriptorType = vk::DescriptorType::eStorageBufferDynamic,
+            .descriptorType = gxm_uniform_descriptor,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eVertex,
         };
-        // GXM Fragment uniform (if no memory mapping)
+        // GXM Fragment uniform (if no memory mapping), or the registers of the fragment program
         layout_bindings[3] = vk::DescriptorSetLayoutBinding{
             .binding = 3,
-            .descriptorType = vk::DescriptorType::eStorageBufferDynamic,
+            .descriptorType = gxm_uniform_descriptor,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eFragment,
         };
 
         vk::DescriptorSetLayoutCreateInfo descriptor_info{
-            .bindingCount = state.features.enable_memory_mapping ? 2U : 4U,
+            .bindingCount = state.features.enable_memory_mapping && !state.features.use_register_block ? 2U : 4U,
             .pBindings = layout_bindings.data()
         };
         uniforms_layout = state.device.createDescriptorSetLayout(descriptor_info);
@@ -702,6 +703,7 @@ static const vk::SpecializationMapEntry frag_spec_entries[] = {
     { .constantID = shader::MASK_TEST_SPECIALIZATION_ID, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::ITERATOR_TEST_SPECIALIZATION_ID, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::TEXTURE_VIEWPORT_SPECIALIZATION_ID, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::REGISTER_BLOCK_SPECIALIZATION_ID, .offset = 6 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 };
 
 // what a fragment shader is specialized on, as an index in frag_spec_infos
@@ -712,7 +714,10 @@ enum FragmentSpecialization : uint32_t {
     FRAG_SPEC_MASK_TEST = 1 << 3,
     FRAG_SPEC_ITERATOR_TEST = 1 << 4,
     FRAG_SPEC_TEXTURE_VIEWPORT = 1 << 5,
-    FRAG_SPEC_COUNT = 1 << 6
+    FRAG_SPEC_REGISTER_BLOCK = 1 << 6,
+    FRAG_SPEC_COUNT = 1 << 7,
+    // the vertex shader loads its registers from the block
+    VERT_SPEC_REGISTER_BLOCK = FRAG_SPEC_COUNT
 };
 
 // in the order of frag_spec_entries
@@ -731,6 +736,10 @@ static const auto frag_spec_infos = []() {
         infos[spec] = { .mapEntryCount = static_cast<uint32_t>(std::size(frag_spec_entries)), .pMapEntries = frag_spec_entries, .dataSize = sizeof(frag_spec_data[spec]), .pData = frag_spec_data[spec].data() };
     return infos;
 }();
+
+static const vk::SpecializationMapEntry vert_spec_entry{ .constantID = shader::REGISTER_BLOCK_SPECIALIZATION_ID, .offset = 0, .size = sizeof(uint32_t) };
+static constexpr uint32_t vert_spec_data = 1;
+static const vk::SpecializationInfo vert_register_block_info{ .mapEntryCount = 1, .pMapEntries = &vert_spec_entry, .dataSize = sizeof(vert_spec_data), .pData = &vert_spec_data };
 
 vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints *hints, bool maskupdate) {
     const bool masked_fetch = program && program->get_type() == SceGxmProgramType::Fragment
@@ -810,7 +819,11 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
 vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, uint32_t specialization) {
 
     // Entries for constants a module does not declare are ignored.
-    const vk::SpecializationInfo *spec_info = is_vertex ? nullptr : &frag_spec_infos[specialization];
+    const vk::SpecializationInfo *spec_info = nullptr;
+    if (!is_vertex)
+        spec_info = &frag_spec_infos[specialization & (FRAG_SPEC_COUNT - 1)];
+    else if (specialization & VERT_SPEC_REGISTER_BLOCK)
+        spec_info = &vert_register_block_info;
     return vk::PipelineShaderStageCreateInfo{
         .stage = is_vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment,
         .module = load_shader_module(hash, program, &hints, maskupdate),
@@ -1266,7 +1279,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool maskupdate = fragment_program_gxm.is_maskupdate;
     const bool is_fragment_disabled = !maskupdate && (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || gxm_fragment_shader->has_no_effect());
-    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_shader_key(vertex_program_gxm, state.features), true, false, mem, hints);
+    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_shader_key(vertex_program_gxm, state.features), true, false, mem, hints, specialization);
     vk::PipelineShaderStageCreateInfo fragment_shader;
     const bool only_mask_test = is_fragment_disabled && (specialization & FRAG_SPEC_MASK_TEST);
     if (only_mask_test) {
@@ -1453,6 +1466,15 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     if ((context.curr_frag_ublock.viewport_bits & fragment_program.textures_used.to_ulong()) != 0) {
         specialization |= FRAG_SPEC_TEXTURE_VIEWPORT;
         key ^= 0x27D4EB2F165667C5ull;
+    }
+
+    if (context.fragment_uniforms.in_block) {
+        specialization |= FRAG_SPEC_REGISTER_BLOCK;
+        key ^= 0x94D049BB133111EBull;
+    }
+    if (context.vertex_uniforms.in_block) {
+        specialization |= VERT_SPEC_REGISTER_BLOCK;
+        key ^= 0xBF58476D1CE4E5B9ull;
     }
 
     // add the hash of the attribute and stream layout

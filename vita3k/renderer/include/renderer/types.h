@@ -247,6 +247,10 @@ struct ShaderProgram {
     UniformBufferSizes uniform_buffer_data_offsets; // Offset of the buffer in 4-bytes unit
     size_t max_total_uniform_buffer_storage;
     bool buffer_store = false;
+    // What a draw can read of each buffer in bytes, 0 when it is not known (Vulkan)
+    UniformBufferSizes uniform_read_sizes{};
+    // empty when the registers are loaded from the address of the buffers (Vulkan)
+    shader::RegisterBlockLayout register_block;
     uint16_t buffer_count; // max buffer index used by the shader + 1
 
     uint16_t texture_count; // max texture index used by the shader + 1

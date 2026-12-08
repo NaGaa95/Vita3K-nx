@@ -201,6 +201,23 @@ int get_uniform_buffer_sizes(const SceGxmProgram &program, UniformBufferSizes &s
     return max_used_idx;
 }
 
+UniformBufferSizes get_uniform_read_sizes(const SceGxmProgram &program) {
+    constexpr uint32_t register_count = 128;
+
+    UniformBufferSizes sizes{};
+    for (const auto &buffer : shader::get_program_input(program).uniform_buffers) {
+        if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.size == 0 || buffer.size >= SCE_GXM_MAX_UB_IN_FLOAT_UNIT)
+            continue;
+
+        // registers are loaded whole, even past the declared size, and indexed buffers can be read past it too
+        const uint32_t in_registers = buffer.reg_start_offset < register_count ? std::min<uint32_t>(buffer.reg_block_size, register_count - buffer.reg_start_offset) : 0;
+        const uint32_t size = buffer.size <= in_registers ? in_registers : static_cast<uint32_t>(SCE_GXM_MAX_UB_IN_FLOAT_UNIT);
+        const size_t index = buffer.index < SCE_GXM_MAX_UNIFORM_BUFFERS ? buffer.index + SCE_GXM_UNIFORM_BUFFER_OFFSET : SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+        sizes[index] = (size * 4 + 15) / 16 * 16;
+    }
+    return sizes;
+}
+
 void get_attribute_informations(const SceGxmProgram &program, AttributeInformationMap &locmap) {
     const SceGxmProgramParameter *const gxp_parameters = program.program_parameters();
     std::uint32_t fcount_allocated = 0;

@@ -1480,6 +1480,24 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
     spv_params.render_info_id = translation_state.render_info_id;
 
+    const RegisterBlockLayout register_layout = features.enable_memory_mapping && features.use_register_block ? get_register_block_layout(program) : RegisterBlockLayout{};
+    if (register_layout.size) {
+        const spv::Id registers_type = b.makeArrayType(f32_type, b.makeUintConstant(register_layout.size / 4), 4);
+        b.addDecoration(registers_type, spv::DecorationArrayStride, 4);
+        const spv::Id block_type = b.makeStructType({ registers_type }, "registerBlock");
+        b.addDecoration(block_type, spv::DecorationBlock);
+        b.addMemberDecoration(block_type, 0, spv::DecorationOffset, 0);
+        b.addMemberName(block_type, 0, "registers");
+        spv_params.register_block = b.createVariable(spv::NoPrecision, spv::StorageClassUniform, block_type, "registerUniforms");
+        b.addDecoration(spv_params.register_block, spv::DecorationBinding, program_type == SceGxmProgramType::Vertex ? 2 : 3);
+        b.addDecoration(spv_params.register_block, spv::DecorationDescriptorSet, 0);
+
+        // layout (constant_id = REGISTER_BLOCK_SPECIALIZATION_ID) const bool has_register_block = false;
+        spv_params.has_register_block_constant = b.makeBoolConstant(false, true);
+        b.addDecoration(spv_params.has_register_block_constant, spv::DecorationSpecId, static_cast<int>(REGISTER_BLOCK_SPECIALIZATION_ID));
+        b.addName(spv_params.has_register_block_constant, "has_register_block");
+    }
+
     uint32_t block_copies = 0;
     for (const auto &buffer : program_input.uniform_buffers) {
         if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.reg_start_offset >= REG_SA_COUNT)
@@ -1494,7 +1512,23 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                     .bank = RegisterBank::SECATTR,
                     .type = DataType::F32,
                 };
-                usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
+                if (register_layout.sizes[host_idx]) {
+                    spv::Builder::If from_block(spv_params.has_register_block_constant, spv::SelectionControlMaskNone, b);
+                    Operand block_dest = dest;
+                    for (uint32_t word = 0; word < copy_size; word += 4, block_dest.num += 4) {
+                        const uint32_t count = std::min<uint32_t>(copy_size - word, 4);
+                        std::vector<spv::Id> components;
+                        for (uint32_t i = 0; i < count; i++)
+                            components.push_back(b.createLoad(utils::create_access_chain(b, spv::StorageClassUniform, spv_params.register_block, { b.makeIntConstant(0), b.makeIntConstant(static_cast<int>(block_dest.num + i)) }), spv::NoPrecision));
+                        const spv::Id value = count == 1 ? components[0] : b.createCompositeConstruct(b.makeVectorType(f32_type, static_cast<int>(count)), components);
+                        usse::utils::store(b, spv_params, utils, features, block_dest, value, (1 << count) - 1, 0);
+                    }
+                    from_block.makeBeginElse();
+                    usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
+                    from_block.makeEndIf();
+                } else {
+                    usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
+                }
             } else {
                 const SpirvUniformBufferInfo &buffer_info = spv_params.buffers.at(host_idx);
                 const auto spv_buffer = utils::create_access_chain(b, utils::buffer_storage_class(spv_params), spv_params.buffer_container,
@@ -2760,6 +2794,32 @@ static spv::ImageFormat translate_color_format(const SceGxmColorBaseFormat forma
 
 static uint32_t get_host_buffer_index(const uint32_t index) {
     return index < SCE_GXM_MAX_UNIFORM_BUFFERS ? index + SCE_GXM_UNIFORM_BUFFER_OFFSET : SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+}
+
+RegisterBlockLayout get_register_block_layout(const SceGxmProgram &program) {
+    RegisterBlockLayout layout;
+    const auto program_input = get_program_input(program);
+    for (const auto &buffer : program_input.uniform_buffers) {
+        if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.size == 0 || buffer.reg_block_size == 0 || buffer.reg_start_offset >= REG_SA_COUNT)
+            continue;
+        const uint32_t host_index = get_host_buffer_index(buffer.index);
+        layout.offsets[host_index] = buffer.reg_start_offset * 4;
+        layout.sizes[host_index] = std::min<uint32_t>(buffer.reg_block_size, REG_SA_COUNT - buffer.reg_start_offset) * 4;
+        layout.size = std::max(layout.size, layout.offsets[host_index] + layout.sizes[host_index]);
+    }
+    if (layout.size == 0)
+        return layout;
+
+    for (const auto &input : program_input.inputs) {
+        if (const auto *const buffer = std::get_if<UniformBufferInputSource>(&input.source); buffer && buffer->index < SCE_GXM_REAL_MAX_UNIFORM_BUFFER)
+            layout.addressed_buffers |= 1u << get_host_buffer_index(buffer->index);
+        if (const auto *const literal = std::get_if<LiteralInputSource>(&input.source); literal && input.offset < REG_SA_COUNT) {
+            layout.literals.emplace_back(input.offset * 4, literal->data);
+            layout.size = std::max<uint32_t>(layout.size, input.offset * 4 + 4);
+        }
+    }
+    layout.size = (layout.size + 15) / 16 * 16;
+    return layout;
 }
 
 Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {

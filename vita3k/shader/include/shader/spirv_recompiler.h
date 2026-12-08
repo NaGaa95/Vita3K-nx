@@ -25,6 +25,7 @@
 
 #include <array>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace shader {
@@ -49,6 +50,8 @@ static constexpr uint32_t MASK_TEST_SPECIALIZATION_ID = 3;
 static constexpr uint32_t ITERATOR_TEST_SPECIALIZATION_ID = 4;
 // Setting this constant to false removes the texture viewport
 static constexpr uint32_t TEXTURE_VIEWPORT_SPECIALIZATION_ID = 5;
+// Setting this constant to true loads the registers from the uniform block
+static constexpr uint32_t REGISTER_BLOCK_SPECIALIZATION_ID = 6;
 
 // Bindings of the shaders made for deko3d, where each stage has its own
 static constexpr int DEKO3D_RENDER_INFO_BINDING = 0;
@@ -58,6 +61,20 @@ static constexpr int DEKO3D_STORAGE_BUFFER_BINDING = 0;
 // after the textures of the fragment program
 static constexpr int DEKO3D_COLOR_ATTACHMENT_TEXTURE_SLOT = 16;
 static constexpr int DEKO3D_MASK_TEXTURE_SLOT = 17;
+
+// Uniform block with the secondary attributes a program starts with (Vulkan), empty when none comes from a buffer
+struct RegisterBlockLayout {
+    // in bytes
+    uint32_t size = 0;
+    // what is loaded of each uniform buffer
+    std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> offsets{};
+    std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> sizes{};
+    std::vector<std::pair<uint32_t, float>> literals;
+    // buffers the program also reads through their address
+    uint32_t addressed_buffers = 0;
+};
+RegisterBlockLayout get_register_block_layout(const SceGxmProgram &program);
+static constexpr uint32_t MAX_REGISTER_BLOCK_SIZE = 512;
 
 // The uniform buffers of a program are in one uniform block. If they do not fit, or if the program writes to them, they are
 // storage buffers and the block only has the part loaded in registers.

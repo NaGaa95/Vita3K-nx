@@ -29,6 +29,7 @@ struct FeatureState {
     bool use_mask_bit = false; ///< Emulate the GXM mask bit used to reject fragments independently of depth/stencil.
     bool keep_unrounded_halves = false; ///< The GPU has no half operations: do not convert a half back for an operation whose result is a half again
     bool enable_memory_mapping = false; ///< Is the host GPU memory directly mapped with gxm memory?
+    bool use_register_block = false; ///< Vulkan with memory mapping: load the registers that hold uniforms from a uniform block, which is faster than through an address
     bool support_scaled_attribute_formats = true; // can we pass integer to the shader and read them as floats? This is not supported on some Android GPUs
     bool use_texture_viewport = false; ///< Are we using texture viewports in the shader
     bool support_clip_distance = false;

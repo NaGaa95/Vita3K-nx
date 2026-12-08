@@ -1341,6 +1341,7 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     features.saturate_f16 = cfg.current_config.force_full_precision;
 #ifdef __SWITCH__
     features.keep_unrounded_halves = !features.force_full_precision;
+    features.use_register_block = features.enable_memory_mapping;
 #endif
 
 #ifdef __ANDROID__
@@ -1677,7 +1678,8 @@ uint32_t VKState::get_features_mask() {
         | (uint32_t(features.support_gxm_clip_planes) << 12)
         | (uint32_t(support_native_unaligned_vertex_input) << 13)
         | (uint32_t(features.use_f16_conversion) << 14)
-        | (uint32_t(features.keep_unrounded_halves) << 15);
+        | (uint32_t(features.keep_unrounded_halves) << 15)
+        | (uint32_t(features.use_register_block) << 17);
 }
 
 int VKState::get_supported_filters() {

@@ -1112,6 +1112,12 @@ static spv::Id load_indexed_uniforms(spv::Builder &b, const SpirvShaderParameter
         return components.size() == 1 ? components[0] : b.createCompositeConstruct(b.makeVectorType(f32, static_cast<int>(components.size())), components);
     };
 
+    if (params.register_block) {
+        return read([&](const int delta) {
+            return b.createLoad(create_access_chain(b, spv::StorageClassUniform, params.register_block, { b.makeIntConstant(0), add(offset, delta) }), spv::NoPrecision);
+        });
+    }
+
     const auto read_block = [&](const int delta) {
         const spv::Id word = add(offset, delta + static_cast<int>(params.block_reg_word) - static_cast<int>(params.block_reg_start));
         const spv::Id vector = b.createBinOp(spv::OpShiftRightArithmetic, i32, word, b.makeIntConstant(2));
@@ -1615,8 +1621,21 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
             finalize_offset, extract_mask);
     };
 
-    const bool from_block = op.bank == RegisterBank::SECATTR && params.block_reg_count && !b.isConstant(finalize_offset) && !utils.secattr_written;
-    first_pass = from_block ? load_indexed_uniforms(b, params, finalize_offset, extract_swizz, extract_mask) : load_from_bank();
+    const bool from_block = op.bank == RegisterBank::SECATTR && (params.block_reg_count || params.register_block) && !b.isConstant(finalize_offset) && !utils.secattr_written;
+    if (from_block && params.register_block) {
+        const int component_count = static_cast<int>(dest_mask_to_comp_count(extract_mask));
+        const spv::Id loaded = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, make_vector_or_scalar_type(b, type_f32, component_count), "indexed");
+        spv::Builder::If block_or_bank(params.has_register_block_constant, spv::SelectionControlMaskNone, b);
+        b.createStore(load_indexed_uniforms(b, params, finalize_offset, extract_swizz, extract_mask), loaded);
+        block_or_bank.makeBeginElse();
+        b.createStore(load_from_bank(), loaded);
+        block_or_bank.makeEndIf();
+        first_pass = b.createLoad(loaded, spv::NoPrecision);
+    } else if (from_block) {
+        first_pass = load_indexed_uniforms(b, params, finalize_offset, extract_swizz, extract_mask);
+    } else {
+        first_pass = load_from_bank();
+    }
 
     if (first_pass == spv::NoResult) {
         return first_pass;
