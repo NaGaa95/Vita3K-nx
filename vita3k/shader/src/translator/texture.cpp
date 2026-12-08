@@ -189,6 +189,19 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         m_b.createStore(coord_xy, cast_coord);
         spv::Builder::If cast_branch(m_spirv_params.has_surface_casts_constant, spv::SelectionControlMaskNone, m_b);
 
+        // the offset of a projective read applies after the division
+        spv::Id projection = spv::NoResult;
+        if (has_extra_comps && lod_mode == 4 && extra1 == spv::NoResult) {
+            projection = utils::extract_vector_component(m_b, type_f32, coord_id, m_b.makeIntConstant(2));
+            coord_xy = m_b.createBinOp(spv::OpFDiv, type_f32_v[2], coord_xy, m_b.createCompositeConstruct(type_f32_v[2], { projection, projection }));
+        }
+        const auto store_cast_coord = [&](const spv::Id x, const spv::Id y) {
+            spv::Id coords = m_b.createCompositeConstruct(type_f32_v[2], { x, y });
+            if (projection != spv::NoResult)
+                coords = m_b.createBinOp(spv::OpVectorTimesScalar, type_f32_v[2], coords, projection);
+            m_b.createStore(coords, cast_coord);
+        };
+
         const auto load_frag_uniform = [&](FragUniformFieldId field) {
             const spv::Id ptr = utils::create_access_chain(m_b, spv::StorageClassUniform, m_spirv_params.render_info_id, { m_b.makeIntConstant(field) });
             return m_b.createLoad(ptr, spv::NoPrecision);
@@ -262,7 +275,7 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         const spv::Id y_ok = m_b.createBinOp(spv::OpFOrdLessThanEqual, type_bool, ady, threshold);
         const spv::Id new_y = m_b.createTriOp(spv::OpSelect, type_f32, y_ok, adj_y, coord_y);
 
-        m_b.createStore(m_b.createCompositeConstruct(type_f32_v[2], { new_x, new_y }), cast_coord);
+        store_cast_coord(new_x, new_y);
         active_branch.makeEndIf();
         spv::Id tie_phase = m_b.createUnaryOp(spv::OpConvertFToU, type_u32, phase_f);
         tie_phase = m_b.createBinOp(spv::OpShiftRightLogical, type_u32, tie_phase, m_b.makeUintConstant(texture_index));
@@ -283,8 +296,7 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
             utils::extract_vector_component(m_b, type_f32, coord_xy, m_b.makeIntConstant(0)),
             m_b.createBinOp(spv::OpFDiv, type_f32, m_b.makeFloatConstant(1.0f / 256.0f), tie_width));
         // Keep point reads on the lower side of a cast texel boundary.
-        m_b.createStore(m_b.createCompositeConstruct(type_f32_v[2], { tie_x,
-            utils::extract_vector_component(m_b, type_f32, coord_xy, m_b.makeIntConstant(1)) }), cast_coord);
+        store_cast_coord(tie_x, utils::extract_vector_component(m_b, type_f32, coord_xy, m_b.makeIntConstant(1)));
         tie_branch.makeEndIf();
         cast_branch.makeEndIf();
 
