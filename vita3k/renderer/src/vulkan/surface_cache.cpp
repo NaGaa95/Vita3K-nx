@@ -21,6 +21,7 @@
 #include <bit>
 #include <cmath>
 
+#include <renderer/texture/guest_surface.h>
 #include <renderer/texture/packed.h>
 #include <renderer/texture/readback.h>
 #include <mem/functions.h>
@@ -671,6 +672,59 @@ vk::ImageView VKSurfaceCache::retrieve_alternate_view(ColorSurfaceCacheInfo &inf
     return view;
 }
 
+bool VKSurfaceCache::load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, vk::CommandBuffer cmd_buffer) {
+    using renderer::texture::PackedColorOrder;
+    // old memory read as floats can be anything
+    if (info.format != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 || info.tiling == SurfaceTiling::Swizzled)
+        return false;
+    const bool is_tiled = info.tiling == SurfaceTiling::Tiled;
+    const uint32_t rows = is_tiled ? align<uint32_t>(info.original_height, renderer::texture::SURFACE_TILE_SIZE) : info.original_height;
+    if (!is_valid_addr_range_size(mem, info.data.address(), info.stride_bytes * rows))
+        return false;
+
+    PackedColorOrder order = PackedColorOrder::ABGR;
+    switch (info.swizzle.r) {
+    case vk::ComponentSwizzle::eB: order = PackedColorOrder::ARGB; break;
+    case vk::ComponentSwizzle::eA: order = PackedColorOrder::RGBA; break;
+    case vk::ComponentSwizzle::eG: order = PackedColorOrder::BGRA; break;
+    default: break;
+    }
+    const uint32_t width = info.original_width;
+    const uint32_t height = info.original_height;
+    vkutil::Buffer staging(vk::DeviceSize(width) * height * sizeof(uint32_t));
+    staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+    renderer::texture::read_rgba8_surface(static_cast<uint8_t *>(staging.mapped_data), info.data.cast<const uint8_t>().get(mem), info.stride_bytes, is_tiled, order, 0, 0, width, height);
+
+    const vk::BufferImageCopy region{
+        .imageSubresource = vkutil::color_subresource_layer,
+        .imageExtent = { width, height, 1 }
+    };
+    vkutil::DestroyQueue &destroy_queue = state.frame().destroy_queue;
+    if (info.width == width && info.height == height) {
+        cmd_buffer.copyBufferToImage(staging.buffer, info.texture.image, vk::ImageLayout::eTransferDstOptimal, region);
+    } else {
+        // scaled without a filter, as texels can hold numbers
+        vkutil::Image native;
+        native.width = width;
+        native.height = height;
+        native.format = info.texture.format;
+        native.init_image(vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc);
+        native.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst);
+        cmd_buffer.copyBufferToImage(staging.buffer, native.image, vk::ImageLayout::eTransferDstOptimal, region);
+        native.transition_to(cmd_buffer, vkutil::ImageLayout::TransferSrc);
+        const vk::ImageBlit blit{
+            .srcSubresource = vkutil::color_subresource_layer,
+            .srcOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ 0, 0, 0 }, vk::Offset3D{ static_cast<int32_t>(width), static_cast<int32_t>(height), 1 } },
+            .dstSubresource = vkutil::color_subresource_layer,
+            .dstOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ 0, 0, 0 }, vk::Offset3D{ info.width, info.height, 1 } }
+        };
+        cmd_buffer.blitImage(native.image, vk::ImageLayout::eTransferSrcOptimal, info.texture.image, vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eNearest);
+        destroy_queue.add_image(native);
+    }
+    destroy_queue.add_buffer(staging);
+    return true;
+}
+
 SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color) {
     // Create the key to access the cache struct
     const uint32_t address = color->data.address();
@@ -680,6 +734,15 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
 
     uint32_t width = static_cast<uint32_t>(original_width * state.res_multiplier);
     uint32_t height = static_cast<uint32_t>(original_height * state.res_multiplier);
+
+    // memory that was drawn to a few frames ago only has old data
+    constexpr uint64_t frames_between_draws = 4;
+    const uint64_t frame = state.frame_timestamp;
+    if (last_drawn_frames.size() > 1024)
+        std::erase_if(last_drawn_frames, [&](const auto &entry) { return entry.second + 3600 < frame; });
+    uint64_t &last_drawn = last_drawn_frames[address];
+    const bool drawn_recently = last_drawn != 0 && last_drawn + frames_between_draws >= frame;
+    last_drawn = frame;
 
     bool overlap = true;
 
@@ -858,8 +921,10 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     // must do a first transition to draw the placeholder color
     image.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst);
 
-    vk::ClearColorValue clear_color{ std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
-    cmd_buffer.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, clear_color, vkutil::color_subresource_range);
+    if (drawn_recently || !load_guest_content(mem, info_added, cmd_buffer)) {
+        vk::ClearColorValue clear_color{ std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
+        cmd_buffer.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, clear_color, vkutil::color_subresource_range);
+    }
     image.transition_to(cmd_buffer, vkutil::ImageLayout::ColorAttachmentReadWrite);
     if (info_added.mip_levels > 1)
         vkutil::transition_image_layout_discard(cmd_buffer, image.image, vkutil::ImageLayout::Undefined, vkutil::ImageLayout::ColorAttachmentReadWrite,

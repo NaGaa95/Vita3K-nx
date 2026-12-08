@@ -25,6 +25,7 @@
 
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 
 struct SwsContext;
 
@@ -259,6 +260,11 @@ private:
     static constexpr uint32_t max_surfaces_allowed = 64;
 
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
+    // last frame the surface of an address was drawn in, as games use the same memory for several surfaces
+    std::unordered_map<Address, uint64_t> last_drawn_frames;
+
+    // Fills a new image, in the transfer layout, with what the game wrote itself to the memory of the surface
+    bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, vk::CommandBuffer cmd_buffer);
 
     std::map<Address, DepthStencilSurfaceCacheInfo *> depth_address_lookup;
     std::map<Address, DepthStencilSurfaceCacheInfo *> stencil_address_lookup;
