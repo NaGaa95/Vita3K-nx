@@ -411,6 +411,15 @@ COMMAND(handle_transfer_fill) {
 
     const uint32_t bytes_per_pixel = (bpp + 7) >> 3;
     for (uint32_t y = 0; y < dest->height; y++) {
+        uint8_t *const row = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + (dest->x * bytes_per_pixel + (y + dest->y) * dest->stride);
+        if (bytes_per_pixel == 4) {
+            std::fill_n(reinterpret_cast<uint32_t *>(row), dest->width, fill_color);
+            continue;
+        }
+        if (bytes_per_pixel == 2) {
+            std::fill_n(reinterpret_cast<uint16_t *>(row), dest->width, static_cast<uint16_t>(fill_color));
+            continue;
+        }
         for (uint32_t x = 0; x < dest->width; x++) {
             // Set offset of destination
             const auto dest_offset = ((x + dest->x) * bytes_per_pixel) + ((y + dest->y) * dest->stride);
