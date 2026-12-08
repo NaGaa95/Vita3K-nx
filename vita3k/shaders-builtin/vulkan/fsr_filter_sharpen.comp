@@ -1,0 +1,73 @@
+// Vita3K emulator project
+// Copyright (C) 2026 Vita3K team
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+// The sharpening of FSR for a frame that does not need to be upscaled. It reads the frame itself at the pixels of the screen
+
+layout(push_constant) uniform viewport
+{
+	// the first and the last pixel in the frame
+	vec4 limits;
+	vec2 pixel_step;
+	uvec2 output_dim;
+	uvec2 offset;
+	float sharpening;
+};
+
+uvec4 con0;
+vec2 center;
+
+#define A_GPU 1
+#define A_GLSL 1
+
+#include "../../../external/GPUOpen/ffx_a.h"
+layout(set=0,binding=1) uniform texture2D InputTexture;
+layout(set=0,binding=2,rgba8) uniform image2D OutputTexture;
+layout(set=0,binding=3) uniform sampler InputSampler;
+#define FSR_RCAS_F
+// p is the distance to the pixel
+AF4 FsrRcasLoadF(ASU2 p) { return textureLod(sampler2D(InputTexture,InputSampler), clamp(center + vec2(p) * pixel_step, limits.xy, limits.zw), 0.0); }
+void FsrRcasInputF(inout AF1 r,inout AF1 g,inout AF1 b){}
+
+#include "../../../external/GPUOpen/ffx_fsr1.h"
+
+void CurrFilter(AU2 pos)
+{
+	if (any(greaterThanEqual(pos, output_dim)))
+		return;
+	center = limits.xy + vec2(pos) * pixel_step;
+	AF3 c;
+	FsrRcasF(c.r, c.g, c.b, AU2(0), con0);
+	imageStore(OutputTexture, ASU2(pos) + ASU2(offset), AF4(c, 1));
+}
+
+layout(local_size_x=64) in;
+void main()
+{
+	FsrRcasCon(con0, sharpening);
+	// Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
+	AU2 gxy = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+	CurrFilter(gxy);
+	gxy.x += 8u;
+	CurrFilter(gxy);
+	gxy.y += 8u;
+	CurrFilter(gxy);
+	gxy.x -= 8u;
+	CurrFilter(gxy);
+}

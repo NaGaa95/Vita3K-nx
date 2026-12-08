@@ -215,14 +215,19 @@ private:
 
     vk::ShaderModule easu_shader;
     vk::ShaderModule rcas_shader;
+    // instead of both when the frame does not need to be upscaled
+    vk::ShaderModule sharpen_shader;
 
     vk::DescriptorSetLayout descriptor_set_layout;
     vk::DescriptorPool descriptor_pool;
+    // easu and rcas for each swapchain image, then sharpen for each
     std::vector<vk::DescriptorSet> descriptor_sets;
     vk::PipelineLayout pipeline_layout_easu;
     vk::PipelineLayout pipeline_layout_rcas;
+    vk::PipelineLayout pipeline_layout_sharpen;
     vk::Pipeline pipeline_easu;
     vk::Pipeline pipeline_rcas;
+    vk::Pipeline pipeline_sharpen;
 
     vk::Extent2D output_offset;
     vk::Extent2D output_size;
