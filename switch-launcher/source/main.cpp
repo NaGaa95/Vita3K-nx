@@ -356,7 +356,14 @@ static const Choice C_backend[]  = { {DEKO3D_NAME,"Deko3D"}, {"Vulkan (NVK)","Vu
 static const Choice C_resmult[]  = {
   {"0.5x","0.5"},   {"0.75x","0.75"}, {"1.0x","1.0"},   {"1.25x","1.25"},
   {"1.5x","1.5"},   {"1.75x","1.75"}, {"2.0x","2.0"},   {"2.25x","2.25"},
-  {"2.5x","2.5"},   {"2.75x","2.75"}, {"3.0x","3.0"},
+  {"2.5x","2.5"},   {"2.75x","2.75"}, {"3.0x","3.0"},   {"3.25x","3.25"},
+  {"3.5x","3.5"},   {"3.75x","3.75"}, {"4.0x","4.0"},   {"4.25x","4.25"},
+  {"4.5x","4.5"},   {"4.75x","4.75"}, {"5.0x","5.0"},
+#ifdef __SWITCH2__
+  {"5.25x","5.25"}, {"5.5x","5.5"},   {"5.75x","5.75"}, {"6.0x","6.0"},
+  {"6.25x","6.25"}, {"6.5x","6.5"},   {"6.75x","6.75"}, {"7.0x","7.0"},
+  {"7.25x","7.25"}, {"7.5x","7.5"},   {"7.75x","7.75"}, {"8.0x","8.0"},
+#endif
 };
 static const Choice C_modules[]  = { {"Automatic","0"}, {"Auto + manual","1"}, {"Manual","2"} }; // matches ModulesMode enum
 static const Choice C_filter[]   = { {"Nearest","Nearest"}, {"Bilinear","Bilinear"}, {"Bicubic","Bicubic"}, {"FXAA","FXAA"}, {"FSR","FSR"} }; // Vulkan and Deko3D; GL exposes Bilinear/FXAA below
