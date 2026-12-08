@@ -430,11 +430,7 @@ add_library(uam INTERFACE)
 add_dependencies(uam uam_isolate)
 target_link_libraries(uam INTERFACE ${_uam_copies})
 
-find_path(DEKO3D_INCLUDE_DIR deko3d.hpp PATHS "${DEVKITPRO}/libnx/include" REQUIRED)
-set(DEKO3D_LIBRARY "${DEVKITPRO}/libnx/lib/libdeko3d.a")
-add_library(deko3d INTERFACE)
-target_include_directories(deko3d INTERFACE "${DEKO3D_INCLUDE_DIR}")
-target_compile_definitions(deko3d INTERFACE DK_HPP_SUPPORT_VECTOR)
-target_link_libraries(deko3d INTERFACE "${DEKO3D_LIBRARY}")
+# devkitPro's library leaks memory, among other bugs
+add_subdirectory("${CMAKE_SOURCE_DIR}/external/deko3d" "${CMAKE_BINARY_DIR}/external/deko3d")
 endif()
 
