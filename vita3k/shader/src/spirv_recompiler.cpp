@@ -1227,7 +1227,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
     if (program_type == SceGxmProgramType::Vertex) {
         // Create the default reg uniform buffer
-        std::vector<spv::Id> uniform_composition = { v4, f32, f32, f32, f32, f32 };
+        std::vector<spv::Id> uniform_composition = { v4, f32, f32, f32, f32, f32, f32 };
         if (uniform_buffer_count > 0) {
             uniform_composition.push_back(buffer_addresses_type);
             uniform_composition.push_back(buffer_bounds_type);
@@ -1253,6 +1253,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_VERT_UNIFORM_MEMBER(screen_height);
         ADD_VERT_UNIFORM_MEMBER(z_offset);
         ADD_VERT_UNIFORM_MEMBER(z_scale);
+        ADD_VERT_UNIFORM_MEMBER(point_scale);
 
 #undef ADD_VERT_UNIFORM_MEMBER
 #define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
@@ -2218,6 +2219,10 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                 }
             } else if (vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE) {
                 b.addDecoration(out_var, spv::DecorationBuiltIn, spv::BuiltInPointSize);
+                if (translation_state.render_info_id != spv::NoResult) {
+                    const spv::Id point_scale = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(VERT_UNIFORM_point_scale) });
+                    o_val = b.createBinOp(spv::OpFMul, out_type, o_val, b.createLoad(point_scale, spv::NoPrecision));
+                }
                 b.createStore(o_val, out_var);
             } else if (vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR0 || vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR1) {
                 const spv::Id zero = utils::make_uniform_vector_from_type(b, out_type, 0.0f);

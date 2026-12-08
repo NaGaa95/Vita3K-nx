@@ -662,11 +662,20 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.curr_frag_ublock.set_texture_count(frag_render_data->texture_count);
     }
 
+    const bool has_msaa = context.render_target->multisample_mode;
+    const bool has_downscale = context.record.color_surface.downscale;
+    float pixel_scale = context.state.res_multiplier;
+    if (has_msaa && !has_downscale)
+        pixel_scale *= 2;
+    else if (!has_msaa && has_downscale)
+        pixel_scale /= 2;
+
     auto &vert_ublock = context.curr_vert_ublock.base_block;
     vert_ublock.viewport_flip = context.record.viewport_flip;
     vert_ublock.viewport_flag = (context.record.viewport_flat) ? 0.0f : 1.0f;
     vert_ublock.z_offset = context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
+    vert_ublock.point_scale = pixel_scale;
     vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
     vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
 
@@ -685,14 +694,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
             && context.state.surface_cache.current_surface_raw_is_valid()
         ? 1.0f
         : 0.0f;
-    frag_ublock.res_multiplier = context.state.res_multiplier;
+    frag_ublock.res_multiplier = pixel_scale;
     frag_ublock.surface_lod = std::log2(context.state.res_multiplier);
-    const bool has_msaa = context.render_target->multisample_mode;
-    const bool has_downscale = context.record.color_surface.downscale;
-    if (has_msaa && !has_downscale)
-        frag_ublock.res_multiplier *= 2;
-    else if (!has_msaa && has_downscale)
-        frag_ublock.res_multiplier /= 2;
 
     frag_ublock.cast_sampler_mask = static_cast<float>(context.curr_frag_ublock.cast_sampler_bits);
     frag_ublock.cast_phase_mask = static_cast<float>(context.curr_frag_ublock.cast_phase_bits);

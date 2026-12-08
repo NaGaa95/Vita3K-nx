@@ -106,9 +106,13 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hint
 static Sha256Hash vertex_shader_key(const PipelineVertexProgram &vertex_program, const FeatureState &features) {
     const VertexProgram &data = vertex_program.renderer_data;
     const bool stripped = data.attribute_infos.empty() && vertex_program.program && vertex_program.program->primary_reg_count != 0;
-    if (!stripped && features.support_scaled_attribute_formats && features.support_rgb_attributes)
+    // the translation of points changed since the first caches
+    const bool draws_points = vertex_program.program && (gxp::get_vertex_outputs(*vertex_program.program) & SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE);
+    if (!draws_points && !stripped && features.support_scaled_attribute_formats && features.support_rgb_attributes)
         return data.hash;
     std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
+    if (draws_points)
+        keyed.push_back('P');
     keyed.push_back('A');
     for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
         keyed.push_back(static_cast<uint8_t>(attribute.regIndex & 0xff));
