@@ -23,6 +23,7 @@
 
 #include <features/state.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -45,10 +46,34 @@ static constexpr uint32_t SURFACE_FILTER_SPECIALIZATION_ID = 2;
 // Setting this constant to false removes the mask test
 static constexpr uint32_t MASK_TEST_SPECIALIZATION_ID = 3;
 
+// Bindings of the shaders made for deko3d, where each stage has its own
+static constexpr int DEKO3D_RENDER_INFO_BINDING = 0;
+static constexpr int DEKO3D_UNIFORM_BUFFER_BINDING = 1;
+// storage buffers are numbered on their own
+static constexpr int DEKO3D_STORAGE_BUFFER_BINDING = 0;
+// after the textures of the fragment program
+static constexpr int DEKO3D_COLOR_ATTACHMENT_TEXTURE_SLOT = 16;
+static constexpr int DEKO3D_MASK_TEXTURE_SLOT = 17;
+
+// The uniform buffers of a program are in one uniform block. If they do not fit, or if the program writes to them, they are
+// storage buffers and the block only has the part loaded in registers.
+struct Deko3DBufferLayout {
+    bool storage = false;
+    // numbered like the uniform buffers of the renderer
+    uint32_t storage_count = 0;
+    // in bytes, for programs with storage buffers
+    uint32_t block_size = 0;
+    std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> block_offsets{};
+    std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> block_sizes{};
+};
+Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program);
+
 enum struct Target {
     GLSLOpenGL,
     SpirVOpenGL,
-    SpirVVulkan
+    SpirVVulkan,
+    // GLSL for uam, like the Vulkan shaders
+    GLSLDeko3D
 };
 
 // Hints given while compiling the shader

@@ -83,6 +83,18 @@ struct SpirvShaderParameters {
 
     // when not using buffer device address, contains the storage buffer type
     spv::Id buffer_container;
+    // a uniform block instead (deko3d), with the buffers one after the other in an array
+    bool buffer_is_uniform_block = false;
+    // Secondary attributes that are a copy of the block, and the word they start at. Indexed ones are read from the block,
+    // as indexing the bank puts all of it in memory.
+    uint32_t block_reg_start = 0;
+    uint32_t block_reg_count = 0;
+    uint32_t block_reg_word = 0;
+    // storage buffers, with their number in the upper 4 bits of an address
+    spv::Id storage_buffers = 0;
+    uint32_t storage_buffer_count = 0;
+    // register and value of the literals, which can be indexed too
+    std::vector<std::pair<uint32_t, spv::Id>> literal_regs;
     int buffer_dirty_member = -1;
 
     // ids for the given fields in the uniform block container

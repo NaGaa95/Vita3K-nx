@@ -114,11 +114,12 @@ struct UniformBlockExtended {
         }
     }
 
-    static constexpr uint32_t get_buffer_addresses_offset(uint16_t buffer_count, uint16_t texture_count) {
+    // with std140, the texture viewport fields take 16 bytes each
+    static constexpr uint32_t get_buffer_addresses_offset(uint16_t buffer_count, uint16_t texture_count, bool std140 = false) {
         return align(sizeof(T), 8);
     }
 
-    static constexpr uint32_t get_buffer_bounds_offset(uint16_t buffer_count, uint16_t texture_count) {
+    static constexpr uint32_t get_buffer_bounds_offset(uint16_t buffer_count, uint16_t texture_count, bool std140 = false) {
         return get_buffer_addresses_offset(buffer_count, texture_count) + buffer_count * sizeof(uint64_t);
     }
 
@@ -129,8 +130,9 @@ struct UniformBlockExtended {
         }
     }
 
-    static uint32_t get_viewport_ratio_offset(uint16_t buffer_count, uint16_t texture_count) {
-        return get_buffer_bounds_offset(buffer_count, texture_count) + buffer_count * sizeof(buffer_bounds[0]);
+    static constexpr uint32_t get_viewport_ratio_offset(uint16_t buffer_count, uint16_t texture_count, bool std140 = false) {
+        const uint32_t offset = get_buffer_bounds_offset(buffer_count, texture_count) + buffer_count * sizeof(buffer_bounds[0]);
+        return std140 ? align(offset, 16) : offset;
     }
 
     uint16_t cast_sampler_bits = 0;
@@ -164,15 +166,32 @@ struct UniformBlockExtended {
         }
     }
 
-    static uint32_t get_viewport_offset_offset(uint16_t buffer_count, uint16_t texture_count) {
-        return get_viewport_ratio_offset(buffer_count, texture_count) + texture_count * sizeof(std::pair<float, float>);
+    static constexpr uint32_t get_viewport_offset_offset(uint16_t buffer_count, uint16_t texture_count, bool std140 = false) {
+        return get_viewport_ratio_offset(buffer_count, texture_count, std140) + texture_count * (std140 ? 16 : sizeof(std::pair<float, float>));
     }
 
-    static constexpr uint32_t get_size(const uint16_t buffer_count, const uint16_t texture_count) {
+    static constexpr uint32_t get_size(const uint16_t buffer_count, const uint16_t texture_count, bool std140 = false) {
+        if (std140)
+            return get_viewport_offset_offset(buffer_count, texture_count, true) + texture_count * 16;
         uint32_t size = align(sizeof(T), 8);
         size += buffer_count * sizeof(uint64_t);
         size += buffer_count * sizeof(buffer_bounds[0]);
         size += texture_count * 4 * sizeof(uint32_t);
+        return size;
+    }
+
+    // std140 layout, without buffer addresses
+    uint32_t copy_to_std140(uint8_t *buffer) {
+        const uint32_t size = get_size(0, texture_count, true);
+        memset(buffer, 0, size);
+        memcpy(buffer, &base_block, sizeof(T));
+        uint8_t *const ratios = buffer + get_viewport_ratio_offset(0, texture_count, true);
+        uint8_t *const offsets = buffer + get_viewport_offset_offset(0, texture_count, true);
+        for (uint16_t i = 0; i < texture_count; i++) {
+            memcpy(ratios + i * 16, &viewport_ratio[i], sizeof(viewport_ratio[i]));
+            memcpy(offsets + i * 16, &viewport_offset[i], sizeof(viewport_offset[i]));
+        }
+        changed = false;
         return size;
     }
 
