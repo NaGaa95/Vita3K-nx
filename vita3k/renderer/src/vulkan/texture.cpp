@@ -222,8 +222,12 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
             context.curr_vert_ublock.set_viewport_ratio(index - SCE_GXM_MAX_TEXTURE_UNITS, texture_viewport.ratio);
             context.curr_vert_ublock.set_viewport_offset(index - SCE_GXM_MAX_TEXTURE_UNITS, texture_viewport.offset);
         } else {
+            const uint16_t old_viewport_bits = context.curr_frag_ublock.viewport_bits;
             context.curr_frag_ublock.set_viewport_ratio(index, texture_viewport.ratio);
             context.curr_frag_ublock.set_viewport_offset(index, texture_viewport.offset);
+            // the pipeline is specialized on them
+            if (context.curr_frag_ublock.viewport_bits != old_viewport_bits)
+                context.refresh_pipeline = true;
         }
     }
 }

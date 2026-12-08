@@ -123,10 +123,20 @@ struct UniformBlockExtended {
         return get_buffer_addresses_offset(buffer_count, texture_count) + buffer_count * sizeof(uint64_t);
     }
 
+    // textures that are a part of a surface
+    uint16_t viewport_bits = 0;
+
+    void update_viewport_bit(int idx) {
+        const uint16_t bit = static_cast<uint16_t>(1u << idx);
+        const bool whole = viewport_ratio[idx] == std::pair(1.0f, 1.0f) && viewport_offset[idx] == std::pair(0.0f, 0.0f);
+        viewport_bits = whole ? static_cast<uint16_t>(viewport_bits & ~bit) : static_cast<uint16_t>(viewport_bits | bit);
+    }
+
     void set_viewport_ratio(int idx, const std::pair<float, float> &ratio) {
         if (viewport_ratio[idx] != ratio) {
             changed = true;
             viewport_ratio[idx] = ratio;
+            update_viewport_bit(idx);
         }
     }
 
@@ -163,6 +173,7 @@ struct UniformBlockExtended {
         if (viewport_offset[idx] != offset) {
             changed = true;
             viewport_offset[idx] = offset;
+            update_viewport_bit(idx);
         }
     }
 

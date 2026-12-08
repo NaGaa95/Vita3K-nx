@@ -532,5 +532,7 @@ struct VKRenderTarget : public renderer::RenderTarget {
 struct VKFragmentProgram : public renderer::FragmentProgram {
     vk::PipelineColorBlendAttachmentState blending;
     uint64_t blending_hash;
+    // the iterators it reads, numbered as in varying_location_mask
+    uint32_t read_location_mask = 0;
 };
 } // namespace renderer::vulkan

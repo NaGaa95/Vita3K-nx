@@ -700,6 +700,8 @@ static const vk::SpecializationMapEntry frag_spec_entries[] = {
     { .constantID = shader::SURFACE_CAST_SPECIALIZATION_ID, .offset = sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::SURFACE_FILTER_SPECIALIZATION_ID, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::MASK_TEST_SPECIALIZATION_ID, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::ITERATOR_TEST_SPECIALIZATION_ID, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::TEXTURE_VIEWPORT_SPECIALIZATION_ID, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 };
 
 // what a fragment shader is specialized on, as an index in frag_spec_infos
@@ -708,7 +710,9 @@ enum FragmentSpecialization : uint32_t {
     FRAG_SPEC_CASTS = 1 << 1,
     FRAG_SPEC_SURFACE_FILTER = 1 << 2,
     FRAG_SPEC_MASK_TEST = 1 << 3,
-    FRAG_SPEC_COUNT = 1 << 4
+    FRAG_SPEC_ITERATOR_TEST = 1 << 4,
+    FRAG_SPEC_TEXTURE_VIEWPORT = 1 << 5,
+    FRAG_SPEC_COUNT = 1 << 6
 };
 
 // in the order of frag_spec_entries
@@ -1445,8 +1449,17 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         key ^= 0x85EBCA77C2B2AE63ull;
     }
 
+    // and the texture viewport when no sampled unit holds a part of a surface
+    if ((context.curr_frag_ublock.viewport_bits & fragment_program.textures_used.to_ulong()) != 0) {
+        specialization |= FRAG_SPEC_TEXTURE_VIEWPORT;
+        key ^= 0x27D4EB2F165667C5ull;
+    }
+
     // add the hash of the attribute and stream layout
     SceGxmVertexProgram &vertex_program_gxm = *record.vertex_program.get(mem);
+    // the programs are in the key already
+    if (fragment_program.read_location_mask & ~vertex_program_gxm.renderer_data->varying_location_mask)
+        specialization |= FRAG_SPEC_ITERATOR_TEST;
     vertex_input_layout(vertex_program_gxm);
     key ^= vertex_program_gxm.key_hash;
 

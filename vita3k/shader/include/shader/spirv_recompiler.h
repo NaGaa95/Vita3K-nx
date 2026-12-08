@@ -45,6 +45,10 @@ static constexpr uint32_t SURFACE_CAST_SPECIALIZATION_ID = 1;
 static constexpr uint32_t SURFACE_FILTER_SPECIALIZATION_ID = 2;
 // Setting this constant to false removes the mask test
 static constexpr uint32_t MASK_TEST_SPECIALIZATION_ID = 3;
+// Setting this constant to false removes the test of the iterators the vertex program does not write
+static constexpr uint32_t ITERATOR_TEST_SPECIALIZATION_ID = 4;
+// Setting this constant to false removes the texture viewport
+static constexpr uint32_t TEXTURE_VIEWPORT_SPECIALIZATION_ID = 5;
 
 // Bindings of the shaders made for deko3d, where each stage has its own
 static constexpr int DEKO3D_RENDER_INFO_BINDING = 0;

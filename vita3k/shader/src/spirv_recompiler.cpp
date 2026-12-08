@@ -1464,6 +1464,18 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             b.addDecoration(spv_params.has_surface_filter_constant, spv::DecorationSpecId, static_cast<int>(SURFACE_FILTER_SPECIALIZATION_ID));
             b.addName(spv_params.has_surface_filter_constant, "has_surface_filter");
         }
+
+        if (translation_state.is_vulkan && !translation_state.is_deko3d) {
+            // layout (constant_id = ITERATOR_TEST_SPECIALIZATION_ID) const bool has_iterator_test = true;
+            spv_params.has_iterator_test_constant = b.makeBoolConstant(true, true);
+            b.addDecoration(spv_params.has_iterator_test_constant, spv::DecorationSpecId, static_cast<int>(ITERATOR_TEST_SPECIALIZATION_ID));
+            b.addName(spv_params.has_iterator_test_constant, "has_iterator_test");
+
+            // layout (constant_id = TEXTURE_VIEWPORT_SPECIALIZATION_ID) const bool has_texture_viewport = true;
+            spv_params.has_texture_viewport_constant = b.makeBoolConstant(true, true);
+            b.addDecoration(spv_params.has_texture_viewport_constant, spv::DecorationSpecId, static_cast<int>(TEXTURE_VIEWPORT_SPECIALIZATION_ID));
+            b.addName(spv_params.has_texture_viewport_constant, "has_texture_viewport");
+        }
     }
 
     spv_params.render_info_id = translation_state.render_info_id;
@@ -2560,7 +2572,9 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
                 const spv::Id v4 = b.makeVectorType(b.makeFloatType(32), 4);
                 const spv::Id bool_type = b.makeBoolType();
                 const spv::Id bit = b.createBinOp(spv::OpBitwiseAnd, u32, iterator_mask, b.makeUintConstant(1u << var_to_reg.location));
-                const spv::Id written = b.createBinOp(spv::OpINotEqual, bool_type, bit, b.makeUintConstant(0));
+                spv::Id written = b.createBinOp(spv::OpINotEqual, bool_type, bit, b.makeUintConstant(0));
+                if (parameters.has_iterator_test_constant)
+                    written = b.createBinOp(spv::OpLogicalOr, bool_type, written, b.createUnaryOp(spv::OpLogicalNot, bool_type, parameters.has_iterator_test_constant));
                 const spv::Id written_v4 = b.createCompositeConstruct(b.makeVectorType(bool_type, 4), { written, written, written, written });
                 const spv::Id zero = b.makeFloatConstant(0.0f);
                 const spv::Id fallback = b.makeCompositeConstant(v4, { zero, zero, zero, b.makeFloatConstant(1.0f) });

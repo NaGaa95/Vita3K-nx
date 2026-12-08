@@ -329,6 +329,26 @@ bool create(std::unique_ptr<FragmentProgram> &fp, VKState &state, const SceGxmPr
     fp = std::make_unique<VKFragmentProgram>();
 
     VKFragmentProgram *fp_vk = reinterpret_cast<VKFragmentProgram *>(fp.get());
+    const uint32_t inputs = gxp::get_fragment_inputs(program);
+    constexpr SceGxmFragmentProgramInputs locations[] = {
+        _SCE_GXM_FRAGMENT_PROGRAM_INPUT_NONE,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_COLOR0,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_COLOR1,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_FOG,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD0,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD1,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD2,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD3,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD4,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD5,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD6,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD7,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD8,
+        SCE_GXM_FRAGMENT_PROGRAM_INPUT_TEXCOORD9
+    };
+    for (uint32_t location = 0; location < std::size(locations); ++location)
+        if (inputs & locations[location])
+            fp_vk->read_location_mask |= 1U << location;
 
     // Translate blending.
     // programs using native color can't use traditional blending

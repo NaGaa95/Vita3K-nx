@@ -321,10 +321,19 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         spv::Id viewport_offset = utils::create_access_chain(m_b, spv::StorageClassUniform, m_spirv_params.render_info_id, { m_b.makeIntConstant(m_spirv_params.viewport_offset_id), m_b.makeIntConstant(texture_index) });
         viewport_offset = m_b.createLoad(viewport_offset, spv::NoPrecision);
 
+        const auto apply_viewport = [&](const spv::Id coord_xy, const spv::Id offset) {
+            const spv::Id moved = m_b.createBuiltinCall(type_f32_v[2], std_builtins, GLSLstd450Fma, { coord_xy, viewport_ratio, offset });
+            const spv::Id has_viewport = m_spirv_params.has_texture_viewport_constant;
+            if (!has_viewport)
+                return moved;
+            const spv::Id condition = m_b.createCompositeConstruct(m_b.makeVectorType(m_b.makeBoolType(), 2), { has_viewport, has_viewport });
+            return m_b.createTriOp(spv::OpSelect, type_f32_v[2], condition, moved, coord_xy);
+        };
+
         if (extra1 != spv::NoResult || lod_mode != 4) {
             // only keep the first two coordinates (x,y)
             coord_id = m_b.createOp(spv::OpVectorShuffle, type_f32_v[2], { { true, coord_id }, { true, coord_id }, { false, 0 }, { false, 1 } });
-            coord_id = m_b.createBuiltinCall(m_b.getTypeId(coord_id), std_builtins, GLSLstd450Fma, { coord_id, viewport_ratio, viewport_offset });
+            coord_id = apply_viewport(coord_id, viewport_offset);
         } else {
             // extract the x,y and proj coordinate
             spv::Id coord_xy = m_b.createOp(spv::OpVectorShuffle, type_f32_v[2], { { true, coord_id }, { true, coord_id }, { false, 0 }, { false, 1 } });
@@ -335,7 +344,7 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
             viewport_offset = m_b.createBinOp(spv::OpFMul, type_f32_v[2], viewport_offset, third_comp);
 
             // do the fma
-            coord_xy = m_b.createBuiltinCall(m_b.getTypeId(coord_xy), std_builtins, GLSLstd450Fma, { coord_xy, viewport_ratio, viewport_offset });
+            coord_xy = apply_viewport(coord_xy, viewport_offset);
 
             // add back the proj component
             coord_id = m_b.createOp(spv::OpVectorShuffle, type_f32_v[3], { { true, coord_xy }, { true, coord_id }, { false, 0 }, { false, 1 }, { false, 4 } });
