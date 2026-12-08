@@ -25,6 +25,10 @@
 #include <renderer/gl/state.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/state.h>
+#ifdef __SWITCH__
+#include <renderer/deko3d/functions.h>
+#include <renderer/deko3d/state.h>
+#endif
 
 #include <gxm/functions.h>
 #include <renderer/functions.h>
@@ -68,6 +72,13 @@ COMMAND(handle_create_context) {
         result = vulkan::create(dynamic_cast<vulkan::VKState &>(renderer), *ctx, mem);
         break;
     }
+
+#ifdef __SWITCH__
+    case Backend::Deko3D: {
+        result = deko3d::create(dynamic_cast<deko3d::DKState &>(renderer), *ctx, mem);
+        break;
+    }
+#endif
 
     default: {
         REPORT_MISSING(renderer.current_backend);
@@ -115,6 +126,12 @@ COMMAND(handle_create_render_target) {
         result = vulkan::create(dynamic_cast<vulkan::VKState &>(renderer), *render_target, *params, features);
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        result = deko3d::create(dynamic_cast<deko3d::DKState &>(renderer), *render_target, *params, features);
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -146,6 +163,12 @@ COMMAND(handle_destroy_render_target) {
         vulkan::destroy(dynamic_cast<vulkan::VKState &>(renderer), *render_target);
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::destroy(dynamic_cast<deko3d::DKState &>(renderer), *render_target);
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -161,9 +184,8 @@ COMMAND(handle_memory_map) {
     const Ptr<void> addr = helper.pop<Ptr<void>>();
     const uint32_t size = helper.pop<uint32_t>();
 
-    if (renderer.current_backend == Backend::Vulkan) {
-        dynamic_cast<vulkan::VKState &>(renderer).map_memory(mem, addr, size);
-    }
+    if (renderer.current_backend != Backend::OpenGL)
+        renderer.map_memory(mem, addr, size);
 
     complete_command(renderer, helper, 0);
 }
@@ -173,9 +195,8 @@ COMMAND(handle_memory_unmap) {
 
     const Ptr<void> addr = helper.pop<Ptr<void>>();
 
-    if (renderer.current_backend == Backend::Vulkan) {
-        dynamic_cast<vulkan::VKState &>(renderer).unmap_memory(mem, addr);
-    }
+    if (renderer.current_backend != Backend::OpenGL)
+        renderer.unmap_memory(mem, addr);
 
     complete_command(renderer, helper, 0);
 }
@@ -190,6 +211,12 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     case Backend::Vulkan:
         vulkan::create(fp, dynamic_cast<vulkan::VKState &>(state), program, blend);
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::create(fp, dynamic_cast<deko3d::DKState &>(state), program, blend);
+        break;
+#endif
 
     default:
         REPORT_MISSING(state.current_backend);
@@ -225,6 +252,12 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
     case Backend::Vulkan:
         vulkan::create(vp, dynamic_cast<vulkan::VKState &>(state), program);
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::create(vp, dynamic_cast<deko3d::DKState &>(state), program);
+        break;
+#endif
 
     default:
         REPORT_MISSING(state.current_backend);
@@ -266,6 +299,16 @@ void destroy(SceGxmSyncObject *sync, State &state, const std::function<void()> &
         // Queued wait requests may still reference the sync object.
         auto &vk_state = dynamic_cast<vulkan::VKState &>(state);
         vk_state.request_queue.push(vulkan::CallbackRequest{ new vulkan::CallbackRequestFunction(dealloc) });
+#ifdef __SWITCH__
+    } else if (state.current_backend == Backend::Deko3D) {
+        auto &dk_state = dynamic_cast<deko3d::DKState &>(state);
+        auto callback = std::make_unique<deko3d::CallbackRequestFunction>(dealloc);
+        // the queue only refuses requests once aborted: nothing can reference the sync object then
+        if (dk_state.request_queue.push(deko3d::CallbackRequest{ callback.get() }))
+            callback.release();
+        else
+            dealloc();
+#endif
     } else {
         dealloc();
     }
@@ -290,6 +333,17 @@ bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, cons
         if (!vulkan::create(state, config))
             return false;
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        state = std::make_unique<deko3d::DKState>();
+        state->frame = &frame;
+        state->init_paths(root_paths);
+        state->sys_lang = config.current_config.sys_lang;
+        if (!deko3d::create(state, config))
+            return false;
+        break;
+#endif
 
     default:
         LOG_ERROR("Cannot create a renderer with unsupported backend {}.", static_cast<int>(backend));

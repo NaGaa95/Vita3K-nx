@@ -26,6 +26,10 @@
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/state.h>
 #include <renderer/vulkan/types.h>
+#ifdef __SWITCH__
+#include <renderer/deko3d/functions.h>
+#include <renderer/deko3d/state.h>
+#endif
 
 #include <renderer/functions.h>
 #include <util/tracy.h>
@@ -88,6 +92,12 @@ COMMAND(handle_signal_sync_object) {
     const uint32_t timestamp = helper.pop<uint32_t>();
 
     if (features.enable_memory_mapping && config.current_config.high_accuracy) {
+#ifdef __SWITCH__
+        if (renderer.current_backend == Backend::Deko3D) {
+            deko3d::signal_sync_object(dynamic_cast<deko3d::DKState &>(renderer), sync, timestamp);
+            return;
+        }
+#endif
         assert(renderer.current_backend == renderer::Backend::Vulkan);
         vulkan::signal_sync_object(dynamic_cast<vulkan::VKState &>(renderer), sync, timestamp);
     } else {
@@ -140,6 +150,10 @@ COMMAND(handle_set_screen_filter) {
     case Backend::Vulkan:
         dynamic_cast<vulkan::VKState &>(renderer).screen_renderer.set_filter(*filter);
         break;
+
+    case Backend::Deko3D:
+        renderer.set_screen_filter(*filter);
+        break;
     }
 }
 
@@ -151,6 +165,13 @@ COMMAND(new_frame) {
             vulkan::new_frame(*reinterpret_cast<vulkan::VKContext *>(active_context));
         }
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D) {
+        renderer::Context *active_context = helper.pop<renderer::Context *>();
+        if (active_context)
+            deko3d::new_frame(*static_cast<deko3d::DKContext *>(active_context));
+    }
+#endif
 }
 
 // Client side function
@@ -165,6 +186,10 @@ void finish(State &state, Context *context, bool wait_for_gpu) {
     // Wait for the VK wait thread to finish processing all pending requests.
     if (state.current_backend == Backend::Vulkan && state.features.enable_memory_mapping)
         static_cast<vulkan::VKState &>(state).drain_request_queue(wait_for_gpu);
+#ifdef __SWITCH__
+    if (state.current_backend == Backend::Deko3D)
+        static_cast<deko3d::DKState &>(state).drain_request_queue(wait_for_gpu);
+#endif
 }
 
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal) {

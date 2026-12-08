@@ -430,7 +430,7 @@ ExitCode init_config(Config &cfg, int argc, char **argv, const Root &root_paths,
     const auto backend_option = config->add_option("--backend-renderer,-B", command_line.backend_renderer, "Renderer backend to use")
         ->ignore_case()->check(CLI::IsMember(std::set<std::string>{ "OpenGL", "Vulkan"
 #ifdef __SWITCH__
-            , "Zink"
+            , "Zink", "Deko3D"
 #endif
         }))->group("Vita Emulation");
     config->add_flag("--color-surface-debug,-C", command_line.color_surface_debug, "Save color surfaces")

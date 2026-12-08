@@ -169,6 +169,12 @@ static overlay::button_states poll_overlay_input(EmuEnvState &emuenv) {
 static void set_backend_renderer(EmuEnvState &emuenv, const std::string &backend_renderer) {
 #ifndef __APPLE__
     const std::string normalized_backend = string_utils::toupper(backend_renderer);
+#ifdef __SWITCH__
+    if (normalized_backend == "DEKO3D") {
+        emuenv.backend_renderer = renderer::Backend::Deko3D;
+        return;
+    }
+#endif
     emuenv.backend_renderer = (normalized_backend == "OPENGL"
 #ifdef __SWITCH__
                                   || normalized_backend == "ZINK"

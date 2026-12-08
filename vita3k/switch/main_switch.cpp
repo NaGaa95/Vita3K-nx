@@ -44,6 +44,7 @@
 #include <overlay/pause_overlay.h>
 #include <renderer/functions.h>
 #include <renderer/vulkan/lsfg.h>
+#include <renderer/deko3d/lsfg_session.h>
 #include <renderer/frame_host.h>
 #include <renderer/state.h>
 #include <touch/functions.h>
@@ -105,7 +106,9 @@ public:
             destroy_render_context();
 #ifdef __SWITCH2__
         // (after the launcher, a previous session or the Vulkan device probe)
-        nx2MesaGpuRecover();
+        // The Deko3D renderer takes the GPU from Mesa itself
+        if (backend != renderer::Backend::Deko3D)
+            nx2MesaGpuRecover();
 #endif
 
         if (backend != renderer::Backend::OpenGL) {
@@ -1616,6 +1619,21 @@ static std::vector<overlay::list_row> build_cheat_rows(EmuEnvState &emuenv, cons
     return rows;
 }
 
+static bool switch_lsfg_available(const EmuEnvState &emuenv) {
+    if (emuenv.backend_renderer == renderer::Backend::Deko3D)
+        return renderer::deko3d::lsfg::is_available();
+    return emuenv.backend_renderer == renderer::Backend::Vulkan && renderer::vulkan::lsfg::is_available();
+}
+
+static bool switch_lsfg_enabled(const EmuEnvState &emuenv) {
+    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::is_enabled() : renderer::vulkan::lsfg::is_enabled();
+}
+
+static bool switch_request_lsfg(const EmuEnvState &emuenv, const bool enabled) {
+    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::request_enabled(enabled)
+                                                                : renderer::vulkan::lsfg::request_enabled(enabled);
+}
+
 static std::shared_ptr<overlay::pause_overlay> show_switch_quick_menu(EmuEnvState &emuenv,
     app::AppSessionController &controller, SwitchTouchTracker &touch_tracker, int selection,
     int virtual_mouse) {
@@ -1631,11 +1649,10 @@ static std::shared_ptr<overlay::pause_overlay> show_switch_quick_menu(EmuEnvStat
     if (!menu)
         menu = manager->create<overlay::pause_overlay>();
     menu->visible = true;
-    const bool lsfg_available = emuenv.backend_renderer == renderer::Backend::Vulkan
-        && renderer::vulkan::lsfg::is_available();
+    const bool lsfg_available = switch_lsfg_available(emuenv);
     menu->set_switch_menu(true, selection,
         lsfg_available,
-        lsfg_available && renderer::vulkan::lsfg::is_enabled(),
+        lsfg_available && switch_lsfg_enabled(emuenv),
         virtual_mouse);
     menu->set_switch_menu_cheats(!cheat::snapshot(emuenv.cheat).cheats.empty());
     clear_switch_controller_input(emuenv);
@@ -1791,7 +1808,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 #ifdef __SWITCH2__
         // GameShare: the session the launcher asked for starts with the game paused while the matchmaking
         // applet runs. The guest gets a screen of its own on Vulkan (a copy of this one), or mirrors this
-        // console on OpenGL and Zink. Cancelled: back to the launcher; failed: the game runs without it.
+        // console with the other renderers. Cancelled: back to the launcher; failed: the game runs without it.
         if (running && nx2GameShareRequested() && !nx2GameShareActive()) {
             static const Nx2GameShareScreen gameshare_screen = {
                 [](void *window, int, int, void *user) {
@@ -1991,8 +2008,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                     quick_menu_open = static_cast<bool>(quick_menu_overlay);
                 }
             } else if (quick_menu_open) {
-                const bool lsfg_available = emuenv->backend_renderer == renderer::Backend::Vulkan
-                    && renderer::vulkan::lsfg::is_available();
+                const bool lsfg_available = switch_lsfg_available(*emuenv);
                 const bool cheats_available = !cheat::snapshot(emuenv->cheat).cheats.empty();
                 const bool in_list = quick_menu_screen != QuickMenuScreen::Menu;
                 const QuickMenuScreen entry_screen = quick_menu_screen;
@@ -2112,11 +2128,9 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                             close_menu();
                             break;
                         case QUICK_MENU_FRAME_GEN: {
-                            const bool next = !renderer::vulkan::lsfg::is_enabled();
-                            if (renderer::vulkan::lsfg::request_enabled(next) && quick_menu_overlay)
+                            if (switch_request_lsfg(*emuenv, !switch_lsfg_enabled(*emuenv)) && quick_menu_overlay)
                                 quick_menu_overlay->set_switch_menu_lsfg(
-                                    renderer::vulkan::lsfg::is_available(),
-                                    renderer::vulkan::lsfg::is_enabled());
+                                    switch_lsfg_available(*emuenv), switch_lsfg_enabled(*emuenv));
                             break;
                         }
                         case QUICK_MENU_VIRTUAL_MOUSE:

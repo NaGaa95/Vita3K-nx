@@ -28,6 +28,10 @@
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/state.h>
 #include <renderer/vulkan/types.h>
+#ifdef __SWITCH__
+#include <renderer/deko3d/functions.h>
+#include <renderer/deko3d/state.h>
+#endif
 
 #include <util/align.h>
 #include <util/log.h>
@@ -71,6 +75,12 @@ COMMAND_SET_STATE(region_clip) {
         vulkan::sync_clipping(*static_cast<vulkan::VKContext *>(render_context));
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::sync_clipping(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -96,6 +106,11 @@ COMMAND_SET_STATE(program) {
         case Backend::Vulkan:
             break;
 
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            break;
+#endif
+
         default:
             REPORT_MISSING(renderer.current_backend);
             break;
@@ -109,6 +124,10 @@ COMMAND_SET_STATE(program) {
     if (renderer.current_backend == Backend::Vulkan) {
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D)
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+#endif
 }
 
 COMMAND_SET_STATE(uniform_buffer) {
@@ -129,6 +148,12 @@ COMMAND_SET_STATE(uniform_buffer) {
     case Backend::Vulkan:
         vulkan::set_uniform_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, program, is_vertex, block_num, size, data);
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::set_uniform_buffer(*static_cast<deko3d::DKContext *>(render_context), mem, program, is_vertex, block_num, size, data);
+        break;
+#endif
 
     default:
         REPORT_MISSING(renderer.current_backend);
@@ -187,6 +212,12 @@ COMMAND_SET_STATE(viewport) {
             vulkan::sync_viewport_real(*reinterpret_cast<vulkan::VKContext *>(render_context), xOffset, yOffset, zOffset, xScale, yScale, zScale);
             break;
 
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            deko3d::sync_viewport_real(*static_cast<deko3d::DKContext *>(render_context), xOffset, yOffset, zOffset, xScale, yScale, zScale);
+            break;
+#endif
+
         default:
             REPORT_MISSING(renderer.current_backend);
             break;
@@ -208,6 +239,12 @@ COMMAND_SET_STATE(viewport) {
             vulkan::sync_viewport_flat(*reinterpret_cast<vulkan::VKContext *>(render_context));
             break;
 
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            deko3d::sync_viewport_flat(*static_cast<deko3d::DKContext *>(render_context));
+            break;
+#endif
+
         default:
             REPORT_MISSING(renderer.current_backend);
             break;
@@ -226,6 +263,13 @@ COMMAND_SET_STATE(viewport) {
             // We need to sync again state that uses the flip
             vulkan::sync_clipping(*reinterpret_cast<vulkan::VKContext *>(render_context));
             break;
+
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            // We need to sync again state that uses the flip
+            deko3d::sync_clipping(*static_cast<deko3d::DKContext *>(render_context));
+            break;
+#endif
 
         default:
             REPORT_MISSING(renderer.current_backend);
@@ -255,6 +299,13 @@ COMMAND_SET_STATE(depth_bias) {
             vulkan::sync_depth_bias(*reinterpret_cast<vulkan::VKContext *>(render_context));
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        if (is_front)
+            deko3d::sync_depth_bias(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -281,6 +332,12 @@ COMMAND_SET_STATE(depth_func) {
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -306,6 +363,12 @@ COMMAND_SET_STATE(depth_write_enable) {
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -330,6 +393,12 @@ COMMAND_SET_STATE(polygon_mode) {
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -351,6 +420,12 @@ COMMAND_SET_STATE(point_line_width) {
     case Backend::Vulkan:
         vulkan::sync_point_line_width(*reinterpret_cast<vulkan::VKContext *>(render_context), is_front);
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::sync_point_line_width(*static_cast<deko3d::DKContext *>(render_context), is_front);
+        break;
+#endif
 
     default:
         REPORT_MISSING(renderer.current_backend);
@@ -393,6 +468,13 @@ COMMAND_SET_STATE(stencil_func) {
         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), !is_front);
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(dynamic_cast<deko3d::DKContext &>(*render_context));
+        deko3d::sync_stencil_func(dynamic_cast<deko3d::DKContext &>(*render_context), !is_front);
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -417,6 +499,12 @@ COMMAND_SET_STATE(stencil_ref) {
         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), !is_front);
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::sync_stencil_func(dynamic_cast<deko3d::DKContext &>(*render_context), !is_front);
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -438,6 +526,13 @@ COMMAND_SET_STATE(texture) {
         vulkan::sync_texture(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, texture_index, texture,
             config);
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::sync_texture(*static_cast<deko3d::DKContext *>(render_context), mem, texture_index, texture,
+            config);
+        break;
+#endif
 
     default:
         REPORT_MISSING(renderer.current_backend);
@@ -464,6 +559,15 @@ COMMAND_SET_STATE(two_sided) {
         vulkan::sync_stencil_func(dynamic_cast<vulkan::VKContext &>(*render_context), true);
         break;
 
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+        deko3d::sync_stencil_func(dynamic_cast<deko3d::DKContext &>(*render_context), false);
+        // this second call is useless if two_sided is disabled
+        deko3d::sync_stencil_func(dynamic_cast<deko3d::DKContext &>(*render_context), true);
+        break;
+#endif
+
     default:
         REPORT_MISSING(renderer.current_backend);
         break;
@@ -482,6 +586,12 @@ COMMAND_SET_STATE(cull_mode) {
     case Backend::Vulkan:
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
         break;
+
+#ifdef __SWITCH__
+    case Backend::Deko3D:
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+        break;
+#endif
 
     default:
         REPORT_MISSING(renderer.current_backend);
@@ -513,6 +623,10 @@ COMMAND_SET_STATE(fragment_program_enable) {
     if (renderer.current_backend == Backend::Vulkan) {
         vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D)
+        deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
+#endif
 }
 
 COMMAND_SET_STATE(visibility_buffer) {
@@ -522,6 +636,10 @@ COMMAND_SET_STATE(visibility_buffer) {
 
     if (renderer.current_backend == Backend::Vulkan) {
         vulkan::sync_visibility_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), buffer, stride);
+#ifdef __SWITCH__
+    } else if (renderer.current_backend == Backend::Deko3D) {
+        deko3d::sync_visibility_buffer(*static_cast<deko3d::DKContext *>(render_context), buffer, stride);
+#endif
     } else if (renderer.current_backend == Backend::OpenGL) {
         static_cast<gl::GLContext *>(render_context)->visibility_queries.set_buffer(buffer, stride);
     }
@@ -535,6 +653,10 @@ COMMAND_SET_STATE(visibility_index) {
 
     if (renderer.current_backend == Backend::Vulkan) {
         vulkan::sync_visibility_index(*reinterpret_cast<vulkan::VKContext *>(render_context), enable, index, is_increment);
+#ifdef __SWITCH__
+    } else if (renderer.current_backend == Backend::Deko3D) {
+        deko3d::sync_visibility_index(*static_cast<deko3d::DKContext *>(render_context), enable, index, is_increment);
+#endif
     } else if (renderer.current_backend == Backend::OpenGL) {
         static_cast<gl::GLContext *>(render_context)->visibility_queries.set_index(enable, index, is_increment);
     }

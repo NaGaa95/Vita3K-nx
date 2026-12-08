@@ -31,6 +31,9 @@
 #include <util/tracy.h>
 
 #include <renderer/vulkan/state.h>
+#ifdef __SWITCH__
+#include <renderer/deko3d/state.h>
+#endif
 
 // keywords.h must be after tracy.h for msvc compiler
 #include <util/keywords.h>
@@ -218,6 +221,15 @@ COMMAND(handle_transfer_copy) {
             return;
         }
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D) {
+        auto &dk_state = dynamic_cast<deko3d::DKState &>(renderer);
+        if (dk_state.surface_cache.try_transfer_depth_gpu(images[0].address.address(), images[1].address.address(),
+                images[0].width, images[0].height)) {
+            return;
+        }
+    }
+#endif
 
     if (src_fmt != dst_fmt) {
         LOG_ERROR_ONCE("Unhandled format conversion from 0x{:0X} to 0x{:0X}", fmt::underlying(src_fmt), fmt::underlying(dst_fmt));
@@ -241,6 +253,22 @@ COMMAND(handle_transfer_copy) {
             return;
         }
     }
+
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && renderer.disable_surface_sync
+        && src_type == SCE_GXM_TRANSFER_LINEAR && dst_type == SCE_GXM_TRANSFER_LINEAR) {
+        auto &cache = static_cast<deko3d::DKState &>(renderer).surface_cache;
+        if (const auto *source = cache.prepare_color_transfer(images[0], images[1], colorKeyMode)) {
+            if (src_fmt == SCE_GXM_TRANSFER_FORMAT_U8_R)
+                perform_transfer_copy_src_type<uint8_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, images[0], images[1], src_type, dst_type,
+                    colorKeyValue, colorKeyMask, source);
+            else
+                perform_transfer_copy_mode<uint32_t>(mem, images[0], images[1], src_type, dst_type,
+                    colorKeyValue, colorKeyMask, colorKeyMode, reinterpret_cast<const uint32_t *>(source));
+            return;
+        }
+    }
+#endif
 
     vulkan::CallbackRequestFunction copy_operation = [=, &mem]() {
         const SceGxmTransferImage &src = images[0];
@@ -277,6 +305,12 @@ COMMAND(handle_transfer_copy) {
             // let the vulkan surface cache handle it
             return;
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync) {
+        if (dynamic_cast<deko3d::DKState &>(renderer).surface_cache.check_for_surface(mem, images[0].address.address(), copy_operation, images[1].address.address()))
+            return;
+    }
+#endif
 
     copy_operation();
 }
@@ -398,6 +432,14 @@ COMMAND(handle_transfer_downscale) {
             // let the vulkan surface cache handle it
             return;
     }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync) {
+        const uint64_t read_size = transfer_region_bytes(*src, pixel_bytes);
+        if (dynamic_cast<deko3d::DKState &>(renderer).surface_cache.check_for_surface(mem, src->address.address(), downscale_operation, dst->address.address(),
+                static_cast<uint32_t>(std::min<uint64_t>(read_size, UINT32_MAX))))
+            return;
+    }
+#endif
 
     downscale_operation();
 }
@@ -434,6 +476,10 @@ COMMAND(handle_transfer_fill) {
 
     if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync)
         dynamic_cast<vulkan::VKState &>(renderer).surface_cache.note_cpu_write(dest->address.address());
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync)
+        dynamic_cast<deko3d::DKState &>(renderer).surface_cache.note_cpu_write(dest->address.address());
+#endif
 
     delete dest;
 }

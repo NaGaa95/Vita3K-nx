@@ -110,6 +110,32 @@ if(SWITCH)
 	)
 	target_link_libraries(vita3k_switch_lsfg PRIVATE vulkan)
 	target_link_libraries(renderer PRIVATE vita3k_switch_lsfg)
+
+	# deko3d on the Switch, drako3d on the Switch 2 (cmake/switch_deko3d.cmake)
+	target_sources(renderer PRIVATE
+		src/deko3d/context.cpp
+		src/deko3d/creation.cpp
+		src/deko3d/gxm_to_deko3d.cpp
+		src/deko3d/lsfg.cpp
+		src/deko3d/memory.cpp
+		src/deko3d/overlay_renderer.cpp
+		src/deko3d/queue.cpp
+		src/deko3d/renderer.cpp
+		src/deko3d/scene.cpp
+		src/deko3d/screen_renderer.cpp
+		src/deko3d/shader_cache.cpp
+		src/deko3d/surface_cache.cpp
+		src/deko3d/surface_sync.cpp
+		src/deko3d/sync_state.cpp
+		src/deko3d/texture.cpp
+	)
+	# versions in the name of its shader cache
+	set(LSFG_SPIRV_CROSS_COMMIT "vulkan-sdk-1.4.321.0")
+	set(LSFG_UAM_COMMIT "${VITA3K_UAM_REVISION}")
+	set(LSFG_UAM_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/renderer/deko3d")
+	add_subdirectory("${CMAKE_SOURCE_DIR}/external/lsfg-deko3d" "${CMAKE_BINARY_DIR}/external/lsfg-deko3d")
+	target_link_libraries(renderer PRIVATE deko3d uam lsfg-deko3d)
+	target_compile_definitions(renderer PRIVATE VITA3K_UAM_REVISION="${VITA3K_UAM_REVISION}")
 endif()
 
 if(ANDROID)

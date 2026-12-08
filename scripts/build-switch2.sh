@@ -15,7 +15,7 @@
 #                              build-switch-deps/openssl-4.0.1-armv8-crypto; plain ARMv8 code shared with the Switch build)
 #   JOBS                       parallel jobs (default: all CPUs)
 #
-# There is no drako3d renderer in Vita3K: the core renders with NVK (Vulkan) or Mesa's GL.
+# The core renders with NVK (Vulkan), Mesa's GL or drako3d (its shaders are compiled by the SDK's uam2rt).
 set -euo pipefail
 
 # MSYS2's cmake, ninja and make (devkitPro's CMake files refuse a CLANGARM64 shell's).

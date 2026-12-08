@@ -149,6 +149,10 @@ bool get_shaders_cache_hashs(State &renderer) {
 #ifdef __SWITCH__
     shader_cache_index.reset();
 #endif
+    // its compiled shaders are read when a draw first needs them
+    if (renderer.current_backend == Backend::Deko3D)
+        return false;
+
     const std::string hash_file_name = fmt::format("hashs-{}.dat", (renderer.current_backend == Backend::OpenGL) ? "gl" : "vk");
 
     const auto hash_path = renderer.shaders_path / hash_file_name;

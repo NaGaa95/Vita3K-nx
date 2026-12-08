@@ -486,6 +486,9 @@ void destroy_render_target_during_shutdown(State &state, std::unique_ptr<RenderT
     case Backend::Vulkan:
         vulkan::destroy(dynamic_cast<vulkan::VKState &>(state), rt);
         break;
+
+    case Backend::Deko3D:
+        break;
     }
 
     rt.reset();

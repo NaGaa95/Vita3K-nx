@@ -65,7 +65,9 @@ struct UniformSetRequest {
 
 enum class Backend : uint32_t {
     OpenGL,
-    Vulkan
+    Vulkan,
+    // deko3d on the Switch, drako3d on the Switch 2
+    Deko3D
 };
 
 enum class GXMState : std::uint16_t {
@@ -251,6 +253,7 @@ struct ShaderProgram {
     UniformBufferSizes uniform_read_sizes{};
     // empty when the registers are loaded from the address of the buffers (Vulkan)
     shader::RegisterBlockLayout register_block;
+    shader::Deko3DBufferLayout deko3d_buffers;
     uint16_t buffer_count; // max buffer index used by the shader + 1
 
     uint16_t texture_count; // max texture index used by the shader + 1

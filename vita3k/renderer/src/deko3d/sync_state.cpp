@@ -1,0 +1,239 @@
+// Vita3K emulator project
+// Copyright (C) 2026 Vita3K team
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#include <renderer/deko3d/functions.h>
+
+#include <gxm/functions.h>
+#include <renderer/functions.h>
+#include <util/log.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace renderer::deko3d {
+
+// The queue keeps this state between command lists, flush_dynamic_state records what changed
+
+void sync_clipping(DKContext &context) {
+    if (!context.render_target)
+        return;
+
+    const float res_multiplier = context.state.res_multiplier * context.surface_downscale;
+
+    const int scissor_x = context.record.region_clip_min.x;
+    const int scissor_y = context.record.region_clip_min.y;
+
+    const unsigned int scissor_w = std::max(context.record.region_clip_max.x - context.record.region_clip_min.x + 1, 0);
+    const unsigned int scissor_h = std::max(context.record.region_clip_max.y - context.record.region_clip_min.y + 1, 0);
+
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = context.render_target->width;
+    uint32_t height = context.render_target->height;
+
+    switch (context.record.region_clip_mode) {
+    case SCE_GXM_REGION_CLIP_NONE:
+        // make the scissor the size of the framebuffer
+        break;
+    case SCE_GXM_REGION_CLIP_ALL:
+        width = 0;
+        height = 0;
+        break;
+    case SCE_GXM_REGION_CLIP_OUTSIDE:
+        x = static_cast<int32_t>(scissor_x * res_multiplier);
+        y = static_cast<int32_t>(scissor_y * res_multiplier);
+        width = static_cast<uint32_t>(scissor_w * res_multiplier);
+        height = static_cast<uint32_t>(scissor_h * res_multiplier);
+        break;
+    case SCE_GXM_REGION_CLIP_INSIDE:
+        // TODO: Implement SCE_GXM_REGION_CLIP_INSIDE
+        LOG_WARN("STUB SCE_GXM_REGION_CLIP_INSIDE");
+        break;
+    }
+
+    // the offset cannot be negative
+    if (x < 0) {
+        width = static_cast<uint32_t>(std::max<int64_t>(static_cast<int64_t>(width) + x, 0));
+        x = 0;
+    }
+    if (y < 0) {
+        height = static_cast<uint32_t>(std::max<int64_t>(static_cast<int64_t>(height) + y, 0));
+        y = 0;
+    }
+
+    context.scissor = DkScissor{ static_cast<uint32_t>(x), static_cast<uint32_t>(y), width, height };
+    context.scissor_dirty = true;
+}
+
+void sync_stencil_func(DKContext &context, const bool is_back) {
+    context.stencil_dirty = true;
+}
+
+void sync_depth_bias(DKContext &context) {
+    context.depth_bias_dirty = true;
+}
+
+void sync_point_line_width(DKContext &context, const bool is_front) {
+    if (is_front)
+        context.line_width_dirty = true;
+}
+
+// Y points up in the clip space and viewports have no negative height: the viewport swizzle flips it
+static void set_viewport(DKContext &context, float x, float y, float width, float height) {
+    context.viewport_flip_y = height >= 0.0f;
+    if (height < 0.0f) {
+        y += height;
+        height = -height;
+    }
+    context.viewport = DkViewport{ x, y, width, height, 0.0f, 1.0f };
+    context.viewport_dirty = true;
+}
+
+void sync_viewport_flat(DKContext &context) {
+    context.viewport_is_flat = true;
+    set_viewport(context, 0.0f, 0.0f, static_cast<float>(context.render_target->width), static_cast<float>(context.render_target->height));
+}
+
+static void apply_viewport_real(DKContext &context) {
+    const float xScale = context.viewport_x_scale;
+    const float yScale = context.viewport_y_scale;
+
+    const float w = std::abs(2 * xScale);
+    const float h = 2 * yScale;
+    const float x = context.viewport_x_offset - std::abs(xScale);
+    const float y = context.viewport_y_offset - yScale;
+
+    const float res_multiplier = context.state.res_multiplier * context.surface_downscale;
+
+    // on gxm: x_f = xOffset + xScale * (x / w)
+    // the depth viewport is applied directly in the shader
+    set_viewport(context, x * res_multiplier, y * res_multiplier, w * res_multiplier, h * res_multiplier);
+}
+
+void sync_viewport_real(DKContext &context, const float xOffset, const float yOffset, const float zOffset,
+    const float xScale, const float yScale, const float zScale) {
+    if (xScale < 0)
+        LOG_ERROR("Game is using a viewport with negative width!");
+
+    context.viewport_is_flat = false;
+    context.viewport_x_offset = xOffset;
+    context.viewport_y_offset = yOffset;
+    context.viewport_x_scale = xScale;
+    context.viewport_y_scale = yScale;
+
+    apply_viewport_real(context);
+}
+
+// Unchanged guest viewport and clip values are not resent when the scene scale changes.
+void refresh_viewport_and_clipping(DKContext &context) {
+    if (context.viewport_is_flat)
+        sync_viewport_flat(context);
+    else
+        apply_viewport_real(context);
+    sync_clipping(context);
+}
+
+void flush_dynamic_state(DKContext &context) {
+    const DkCmdBuf cmd = context.state.cmd;
+    const GxmRecordState &record = context.record;
+
+    if (context.viewport_dirty) {
+        dkCmdBufSetViewports(cmd, 0, &context.viewport, 1);
+        const DkViewportSwizzle swizzle{ DkSwizzle_PositiveX, context.viewport_flip_y ? DkSwizzle_NegativeY : DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW };
+        dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
+        context.viewport_dirty = false;
+    }
+
+    if (context.scissor_dirty) {
+        dkCmdBufSetScissors(cmd, 0, &context.scissor, 1);
+        context.scissor_dirty = false;
+    }
+
+    if (context.stencil_dirty) {
+        const GxmStencilStateValues &front = record.front_stencil_state_values;
+        if (record.two_sided == SCE_GXM_TWO_SIDED_DISABLED) {
+            // the back state is not used when two sided is disabled
+            dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, front.write_mask, front.ref, front.compare_mask);
+        } else {
+            // GXM's front state is for clockwise triangles, which are the back faces here
+            const GxmStencilStateValues &back = record.back_stencil_state_values;
+            dkCmdBufSetStencil(cmd, DkFace_Back, front.write_mask, front.ref, front.compare_mask);
+            dkCmdBufSetStencil(cmd, DkFace_Front, back.write_mask, back.ref, back.compare_mask);
+        }
+        context.stencil_dirty = false;
+    }
+
+    if (context.depth_bias_dirty) {
+        // the slope factor applies per pixel, so it scales with the resolution
+        const float raster_scale = context.state.res_multiplier * context.surface_downscale;
+        dkCmdBufSetDepthBias(cmd, static_cast<float>(record.depth_bias_unit), 0.0f, static_cast<float>(record.depth_bias_slope) * raster_scale);
+        context.depth_bias_dirty = false;
+    }
+
+    if (context.line_width_dirty) {
+        dkCmdBufSetLineWidth(cmd, record.line_width * context.state.res_multiplier);
+        context.line_width_dirty = false;
+    }
+}
+
+void sync_visibility_buffer(DKContext &context, Ptr<uint32_t> buffer, uint32_t stride) {
+    context.end_visibility_query();
+    if (!buffer) {
+        context.current_visibility_buffer = nullptr;
+        return;
+    }
+
+    auto ite = context.visibility_buffers.find(buffer.address());
+    if (ite == context.visibility_buffers.end()) {
+        VisibilityBuffer visibility{ buffer.address(), static_cast<uint32_t>(stride / sizeof(uint32_t)) };
+        visibility.result_scenes.resize(std::max(visibility.size, 1U));
+        ite = context.visibility_buffers.emplace(buffer.address(), std::move(visibility)).first;
+    }
+
+    context.current_visibility_buffer = &ite->second;
+}
+
+void sync_visibility_index(DKContext &context, bool enable, uint32_t index, bool is_increment) {
+    if (context.current_visibility_buffer == nullptr) {
+        context.current_query_idx = enable ? index : -1;
+        context.is_query_op_increment = is_increment;
+        return;
+    }
+
+    if (index >= context.current_visibility_buffer->size) {
+        LOG_WARN_ONCE("Using visibility index {} which is too big for the buffer", index);
+        index = 0;
+    }
+
+    if (!enable) {
+        context.end_visibility_query();
+
+        context.current_query_idx = -1;
+        return;
+    }
+
+    if (context.current_query_idx != index || context.is_query_op_increment != is_increment)
+        context.end_visibility_query();
+    context.current_query_idx = index;
+    context.is_query_op_increment = is_increment;
+}
+
+void refresh_pipeline(DKContext &context) {
+    context.refresh_pipeline = true;
+}
+
+} // namespace renderer::deko3d
