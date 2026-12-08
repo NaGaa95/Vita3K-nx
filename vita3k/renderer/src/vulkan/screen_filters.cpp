@@ -961,11 +961,9 @@ void FSRScreenFilter::init() {
 
     fs::path builtin_shaders_path = screen.state.static_assets / "shaders-builtin/vulkan";
 
-    const auto easu_shader_path = builtin_shaders_path / "fsr_filter_easu.comp.spv";
-    const auto frcas_shader_path = builtin_shaders_path / "fsr_filter_rcas.comp.spv";
-
-    easu_shader = vkutil::load_shader(screen.state.device, easu_shader_path);
-    rcas_shader = vkutil::load_shader(screen.state.device, frcas_shader_path);
+    const bool use_float16 = screen.state.support_float16;
+    easu_shader = vkutil::load_shader(device, builtin_shaders_path / (use_float16 ? "fsr_filter_easu.comp.spv" : "fsr_filter_easu_fp32.comp.spv"));
+    rcas_shader = vkutil::load_shader(device, builtin_shaders_path / (use_float16 ? "fsr_filter_rcas.comp.spv" : "fsr_filter_rcas_fp32.comp.spv"));
 
     std::array<vk::DescriptorSetLayoutBinding, 3> layout_bindings = {
         // src img
@@ -1168,6 +1166,13 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
     screen.state.device.updateDescriptorSets(write_descr, {});
 
     vk::CommandBuffer cmd_buffer = screen.current_cmd_buffer;
+    // the game's frame was just rendered
+    const vk::MemoryBarrier frame_barrier{
+        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eComputeShader, {}, frame_barrier, {}, {});
+
     // first, make a barrier to make sure we can write to the intermediate texture
     // we don't care about the previous content
     intermediate_images[screen.swapchain_image_idx].transition_to_discard(cmd_buffer, vkutil::ImageLayout::StorageImage);

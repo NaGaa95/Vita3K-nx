@@ -921,8 +921,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             // 1.0/1.1 drivers this extension must be enabled explicitly.
             { vk::KHRTimelineSemaphoreExtensionName, &support_timeline_semaphore },
 #endif
-            // needed for FSR
-            { vk::KHRShaderFloat16Int8ExtensionName, &support_fsr },
+            // makes FSR faster
+            { vk::KHRShaderFloat16Int8ExtensionName, &support_float16 },
             { vk::EXTPipelineCreationCacheControlExtensionName, &support_pipeline_creation_cache_control },
             // used for accurate programmable blending on desktop GPUs
             { vk::EXTFragmentShaderInterlockExtensionName, &support_shader_interlock },
@@ -1037,14 +1037,13 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             }
         }
 
-        support_fsr &= static_cast<bool>(physical_device_features.shaderInt16);
-        if (support_fsr) {
+        support_float16 &= static_cast<bool>(physical_device_features.shaderInt16);
+        if (support_float16) {
             // double check for FP16 support
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFloat16Int8Features>();
-            support_fsr = static_cast<bool>(props.get<vk::PhysicalDeviceShaderFloat16Int8Features>().shaderFloat16);
+            support_float16 = static_cast<bool>(props.get<vk::PhysicalDeviceShaderFloat16Int8Features>().shaderFloat16);
         }
-        // shaderFloat16 is only enabled along with FSR
-        features.use_f16_conversion = support_fsr && physical_device_properties.vendorID == 0x1002;
+        features.use_f16_conversion = support_float16 && physical_device_properties.vendorID == 0x1002;
 
         if (support_rasterized_order_access) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT>();
@@ -1132,7 +1131,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         if (!support_rasterized_order_access)
             device_info.unlink<vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT>();
 
-        if (!support_fsr)
+        if (!support_float16)
             device_info.unlink<vk::PhysicalDeviceShaderFloat16Int8Features>();
 
         if (!support_pipeline_creation_cache_control)
@@ -1276,7 +1275,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         LOG_WARN("Failed to initialize Vulkan overlay renderer, overlays will be disabled");
     }
 
-    support_fsr &= screen_renderer.swapchain_supports_fsr;
+    support_fsr = screen_renderer.swapchain_supports_fsr;
     support_fsr &= static_cast<bool>(screen_renderer.surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage);
     // The FSR storage shaders write rgba8; BGRA8 swapchain views are not format-compatible.
     support_fsr &= screen_renderer.surface_format.format == vk::Format::eR8G8B8A8Unorm;

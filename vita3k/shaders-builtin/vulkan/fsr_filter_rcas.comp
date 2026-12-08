@@ -31,22 +31,37 @@ uvec4 con0;
 #define A_GPU 1
 #define A_GLSL 1
 
+// fsr_filter_rcas_fp32.comp.spv is this file with FSR_FP32 defined, for GPUs without half floats
+#ifndef FSR_FP32
 #define A_HALF
+#endif
 #include "../../../external/GPUOpen/ffx_a.h"
 layout(set=0,binding=1) uniform texture2D InputTexture;
 layout(set=0,binding=2,rgba8) uniform image2D OutputTexture;
 layout(set=0,binding=3) uniform sampler InputSampler;
+#ifdef FSR_FP32
+#define FSR_RCAS_F
+AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(sampler2D(InputTexture,InputSampler), p, 0); }
+void FsrRcasInputF(inout AF1 r,inout AF1 g,inout AF1 b){}
+#else
 #define FSR_RCAS_H
 AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(sampler2D(InputTexture,InputSampler), ASU2(p), 0)); }
 void FsrRcasInputH(inout AH1 r,inout AH1 g,inout AH1 b){}
+#endif
 
 #include "../../../external/GPUOpen/ffx_fsr1.h"
 
 void CurrFilter(AU2 pos)
 {
+#ifdef FSR_FP32
+	AF3 c;
+	FsrRcasF(c.r, c.g, c.b, pos, con0);
+	imageStore(OutputTexture, ASU2(pos) + ASU2(offset), AF4(c, 1));
+#else
 	AH3 c;
 	FsrRcasH(c.r, c.g, c.b, pos, con0);
 	imageStore(OutputTexture, ASU2(pos) + ASU2(offset), AH4(c, 1));
+#endif
 }
 
 layout(local_size_x=64) in;
