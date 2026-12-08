@@ -243,7 +243,7 @@ void PipelineCache::init(bool support_rasterized_order_access) {
         if (state.features.preserve_f16_nan_as_u16)
             layout_binding[binding_count++] = vk::DescriptorSetLayoutBinding{
                 .binding = 2,
-                .descriptorType = vk::DescriptorType::eStorageImage,
+                .descriptorType = intput_image_descriptor,
                 .descriptorCount = 1,
                 .stageFlags = vk::ShaderStageFlagBits::eFragment
             };
@@ -704,6 +704,7 @@ static const vk::SpecializationMapEntry frag_spec_entries[] = {
     { .constantID = shader::ITERATOR_TEST_SPECIALIZATION_ID, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::TEXTURE_VIEWPORT_SPECIALIZATION_ID, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t) },
     { .constantID = shader::REGISTER_BLOCK_SPECIALIZATION_ID, .offset = 6 * sizeof(uint32_t), .size = sizeof(uint32_t) },
+    { .constantID = shader::RAW_COLOR_SPECIALIZATION_ID, .offset = 7 * sizeof(uint32_t), .size = sizeof(uint32_t) },
 };
 
 // what a fragment shader is specialized on, as an index in frag_spec_infos
@@ -715,7 +716,8 @@ enum FragmentSpecialization : uint32_t {
     FRAG_SPEC_ITERATOR_TEST = 1 << 4,
     FRAG_SPEC_TEXTURE_VIEWPORT = 1 << 5,
     FRAG_SPEC_REGISTER_BLOCK = 1 << 6,
-    FRAG_SPEC_COUNT = 1 << 7,
+    FRAG_SPEC_RAW_COLOR = 1 << 7,
+    FRAG_SPEC_COUNT = 1 << 8,
     // the vertex shader loads its registers from the block
     VERT_SPEC_REGISTER_BLOCK = FRAG_SPEC_COUNT
 };
@@ -905,8 +907,7 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool depth
 
         subpass.colorAttachmentCount = with_raw ? 2 : 1;
         subpass.pColorAttachments = color_refs;
-        // Framebuffer fetch reads only the float attachment.
-        subpass.inputAttachmentCount = 1;
+        subpass.inputAttachmentCount = with_raw && !state.features.support_shader_interlock ? 2 : 1;
         subpass.pInputAttachments = color_refs;
     }
 
@@ -1482,6 +1483,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     // the programs are in the key already
     if (fragment_program.read_location_mask & ~vertex_program_gxm.renderer_data->varying_location_mask)
         specialization |= FRAG_SPEC_ITERATOR_TEST;
+    if (render_pass_has_raw_attachment(context.current_render_pass) && fragment_program_gxm.program.get(mem)->is_frag_color_used())
+        specialization |= FRAG_SPEC_RAW_COLOR;
     vertex_input_layout(vertex_program_gxm);
     key ^= vertex_program_gxm.key_hash;
 

@@ -314,7 +314,7 @@ void VKSurfaceCache::create_raw_alias(ColorSurfaceCacheInfo &info) {
     info.raw_image = std::make_unique<vkutil::Image>(info.width, info.height, vk::Format::eR16G16B16A16Uint);
     vkutil::Image &raw = *info.raw_image;
     raw.layout = vkutil::ImageLayout::Undefined;
-    raw.init_image(vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled
+    raw.init_image(vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment | vk::ImageUsageFlagBits::eSampled
             | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
         vkutil::default_comp_mapping, vk::ImageCreateFlagBits::eMutableFormat);
     raw.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst);

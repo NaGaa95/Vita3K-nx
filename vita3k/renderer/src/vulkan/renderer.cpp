@@ -1233,7 +1233,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 
         if (features.preserve_f16_nan_as_u16) {
             default_raw_image = vkutil::Image(1, 1, vk::Format::eR16G16B16A16Uint);
-            default_raw_image.init_image(vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
+            default_raw_image.init_image(vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eInputAttachment | vk::ImageUsageFlagBits::eTransferDst);
             default_raw_image.transition_to(cmd_buffer, vkutil::ImageLayout::StorageImage);
         }
         submit_one_time_command(std::move(one_time_command));

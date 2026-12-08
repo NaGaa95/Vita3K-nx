@@ -439,13 +439,13 @@ static vk::DescriptorSet retrieve_color_descriptor(VKState &state, FrameDescript
     if (frame_descriptor.descriptors_idx < frame_descriptor.sets.size())
         return frame_descriptor.sets[frame_descriptor.descriptors_idx++];
 
-    uint32_t storage_images_per_set = state.features.support_shader_interlock ? 1 : 0;
+    const uint32_t color_images_per_set = state.features.preserve_f16_nan_as_u16 ? 2 : 1;
+    uint32_t storage_images_per_set = state.features.support_shader_interlock ? color_images_per_set : 0;
     storage_images_per_set += state.features.use_mask_bit ? 1 : 0;
-    storage_images_per_set += state.features.preserve_f16_nan_as_u16 ? 1 : 0;
 
     std::vector<vk::DescriptorPoolSize> pool_sizes;
     if (!state.features.support_shader_interlock)
-        pool_sizes.push_back({ vk::DescriptorType::eInputAttachment, DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
+        pool_sizes.push_back({ vk::DescriptorType::eInputAttachment, color_images_per_set * DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
     if (storage_images_per_set)
         pool_sizes.push_back({ vk::DescriptorType::eStorageImage, storage_images_per_set * DESCRIPTOR_PACK_SIZE * MAX_FRAMES_RENDERING });
     if (state.features.use_mask_bit && state.features.support_shader_interlock)
@@ -592,7 +592,7 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
             .dstSet = rendertarget_set,
             .dstBinding = 2,
             .dstArrayElement = 0,
-            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorType = input_type,
         };
         write_raw_descr.setImageInfo(descr_raw_info);
         const std::array<vk::WriteDescriptorSet, 2> writes = { write_descr, write_raw_descr };

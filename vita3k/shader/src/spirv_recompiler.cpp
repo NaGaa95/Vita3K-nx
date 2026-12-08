@@ -582,10 +582,34 @@ static void create_fragment_color_load(spv::Builder &b, SpirvShaderParameters &p
             b.setPrecision(source, precision);
         };
 
-        read_color();
-        if (is_raw) {
+        if (translation_state.is_vulkan && !translation_state.is_deko3d && features.preserve_f16_nan_as_u16 && !features.support_shader_interlock) {
+            // layout (constant_id = RAW_COLOR_SPECIALIZATION_ID) const bool has_raw_color = false;
+            const spv::Id has_raw_color = b.makeBoolConstant(false, true);
+            b.addDecoration(has_raw_color, spv::DecorationSpecId, static_cast<int>(RAW_COLOR_SPECIALIZATION_ID));
+            b.addName(has_raw_color, "has_raw_color");
+
+            const spv::Id raw_type = b.makeImageType(u32, spv::DimSubpassData, false, false, false, 2, spv::ImageFormatUnknown);
+            const spv::Id last_frag_data_raw = b.createVariable(spv::NoPrecision, spv::StorageClassUniformConstant, raw_type, "last_frag_data_raw");
+            b.addDecoration(last_frag_data_raw, spv::DecorationInputAttachmentIndex, 1);
+            b.addDecoration(last_frag_data_raw, spv::DecorationBinding, 2);
+            b.addDecoration(last_frag_data_raw, spv::DecorationDescriptorSet, 1);
+
+            const spv::Id use_raw_ptr = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_use_raw_image) });
+            const spv::Id use_raw = b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), b.createLoad(use_raw_ptr, spv::NoPrecision), b.makeFloatConstant(0.5f));
+            spv::Builder::If raw_or_float(b.createBinOp(spv::OpLogicalAnd, b.makeBoolType(), has_raw_color, use_raw), spv::SelectionControlMaskNone, b);
+            source = b.createOp(spv::OpImageRead, b.makeVectorType(u32, 4), { b.createLoad(last_frag_data_raw, spv::NoPrecision), coord_0 });
             store_raw_source();
+            raw_or_float.makeBeginElse();
+            read_color();
+            store_source_result();
+            raw_or_float.makeEndIf();
             source = spv::NoResult;
+        } else {
+            read_color();
+            if (is_raw) {
+                store_raw_source();
+                source = spv::NoResult;
+            }
         }
 
         translation_state.last_frag_data_id = last_frag_data;

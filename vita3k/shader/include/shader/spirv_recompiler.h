@@ -52,6 +52,8 @@ static constexpr uint32_t ITERATOR_TEST_SPECIALIZATION_ID = 4;
 static constexpr uint32_t TEXTURE_VIEWPORT_SPECIALIZATION_ID = 5;
 // Setting this constant to true loads the registers from the uniform block
 static constexpr uint32_t REGISTER_BLOCK_SPECIALIZATION_ID = 6;
+// Setting this constant to true reads the color from the integer copy of a F16F16F16F16 surface, which keeps its bits
+static constexpr uint32_t RAW_COLOR_SPECIALIZATION_ID = 7;
 
 // Bindings of the shaders made for deko3d, where each stage has its own
 static constexpr int DEKO3D_RENDER_INFO_BINDING = 0;
