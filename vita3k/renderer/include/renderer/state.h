@@ -131,7 +131,7 @@ struct State {
 
     std::atomic<bool> async_flip_requested{ false };
     std::atomic<int> pending_vsync{ -1 };
-    std::atomic<float> fsr_sharpness{ 0.2f };
+    std::atomic<float> fsr_sharpness{ 0.8f };
 
     std::unique_ptr<std::thread> render_thread;
     // Set by the render loop itself, so that other threads can tell whether they are on it without

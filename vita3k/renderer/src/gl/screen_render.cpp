@@ -419,7 +419,7 @@ void ScreenRenderer::render_fsr(const SceFVector2 &viewport_pos, const SceFVecto
     setup_vertex_attributes(*m_fsr_shader_rcas);
     glUniform2f(glGetUniformLocation(*m_fsr_shader_rcas, "output_origin"), static_cast<float>(origin_x), static_cast<float>(origin_y));
     // in stops, same default as the vulkan backend
-    glUniform1f(glGetUniformLocation(*m_fsr_shader_rcas, "sharpness"), 0.2f);
+    glUniform1f(glGetUniformLocation(*m_fsr_shader_rcas, "sharpness"), 0.8f);
     glDrawArrays(GL_TRIANGLE_FAN, 0, screen_vertex_count);
 }
 

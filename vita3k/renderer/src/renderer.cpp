@@ -40,7 +40,7 @@
 namespace renderer {
 
 void State::set_fsr_sharpness(float sharpness) {
-    fsr_sharpness.store(std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 2.0f) : 0.2f, std::memory_order_relaxed);
+    fsr_sharpness.store(std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 2.0f) : 0.8f, std::memory_order_relaxed);
 }
 
 // The higher on this list the higher the priority of input
