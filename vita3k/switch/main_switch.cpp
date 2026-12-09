@@ -2415,8 +2415,11 @@ int main(int argc, char *argv[]) {
             if (auto logger = spdlog::default_logger())
                 logger->flush();
 
-            // A successful restart does not return.
+            // A successful restart returns too, and Horizon ends the process moments later
             const Result restart_rc = appletRestartProgram(nullptr, 0);
+            if (R_SUCCEEDED(restart_rc))
+                while (true)
+                    svcSleepThread(86400000000000ULL);
             LOG_WARN("Installer done; RestartProgram returned {}, trying RequestLaunchApplication", log_hex(restart_rc));
 
             const Result request_rc = appletRequestLaunchApplication(0, nullptr);
@@ -2545,11 +2548,14 @@ int main(int argc, char *argv[]) {
             if (auto logger = spdlog::default_logger())
                 logger->flush();
 
-            // This enters an infinite sleep on success while Horizon replaces the
-            // current Application. A return means this command was unavailable;
-            // try the older request-launch API before considering an in-process
-            // hbloader transition.
+            // A successful restart returns too, and Horizon replaces the current
+            // Application moments later: sleep until it does. A failure means this
+            // command was unavailable; try the older request-launch API before
+            // considering an in-process hbloader transition.
             const Result restart_rc = appletRestartProgram(nullptr, 0);
+            if (R_SUCCEEDED(restart_rc))
+                while (true)
+                    svcSleepThread(86400000000000ULL);
             LOG_WARN("RestartProgram returned {}; trying RequestLaunchApplication", log_hex(restart_rc));
 
             const Result request_rc = appletRequestLaunchApplication(0, nullptr);
