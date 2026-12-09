@@ -71,6 +71,8 @@ struct Atrac9LogicalState : public ModuleLogicalState {
     PCMFrameQueue decoded_pcm;
     StereoRateResampler rate_resampler;
     std::vector<uint8_t> superframe_staging;
+    // superframes that failed to decode in a row
+    uint32_t failed_superframes = 0;
     // INTERNAL
     int8_t current_loop_count = 0;
     // tracks which config the saved decoder history belongs to

@@ -31,6 +31,9 @@ namespace ngs {
 SwrContext *Atrac9Module::swr_mono_to_stereo = nullptr;
 SwrContext *Atrac9Module::swr_stereo = nullptr;
 
+// After this many failures in a row, the data is damaged and not just badly cut.
+static constexpr uint32_t MIN_DAMAGED_SUPERFRAMES = 4;
+
 // Returns the first buffer with data in the chain that starts after an empty one, or -1.
 static int32_t next_buffer_with_data(const SceNgsAT9Params &params, int32_t index) {
     for (int visited = 0; visited < SCE_NGS_AT9_MAX_BUFFER_PARAMS; visited++) {
@@ -64,6 +67,7 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
         logical->decoded_pcm.clear();
         logical->rate_resampler.reset();
         logical->superframe_staging.clear();
+        logical->failed_superframes = 0;
         std::memset(&logical->saved_state, 0, sizeof(logical->saved_state));
     } else if (data.parent->is_keyed_off) {
         state->current_byte_position_in_buffer = 0;
@@ -262,10 +266,11 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
         state->current_byte_position_in_buffer += runtime->decoder->get_es_size();
     }
 
-    if (got_decode_error) {
-        std::fill(runtime->decoded_superframe_samples.begin() + decoded_superframe_pos,
-            runtime->decoded_superframe_samples.end(), 0);
-    }
+    // In damaged data, what still decodes is noise: the start of a superframe that fails,
+    // or a lone superframe after a run of failures.
+    if (got_decode_error || logical->failed_superframes >= MIN_DAMAGED_SUPERFRAMES)
+        std::ranges::fill(runtime->decoded_superframe_samples, 0);
+    logical->failed_superframes = got_decode_error ? logical->failed_superframes + 1 : 0;
 
     const int32_t sample_rate = data.parent->rack->system->sample_rate;
     const uint8_t *const decoded_frames = runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2;
