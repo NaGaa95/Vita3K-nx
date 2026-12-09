@@ -18,9 +18,12 @@
 #include <module/module.h>
 
 #include <codec/state.h>
+#include <display/state.h>
 #include <kernel/state.h>
 #include <mem/functions.h>
 #include <util/lock_and_find.h>
+
+#include <chrono>
 
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceVideodecUser);
@@ -286,7 +289,10 @@ EXPORT(int, sceAvcdecDecode, SceAvcdecCtrl *decoder, const SceAvcdecAu *au, Ptr<
 
     if (!au)
         return RET_ERROR(SCE_AVCDEC_ERROR_INVALID_POINTER);
-    return decode_picture(emuenv, decoder, au, picture);
+    const int result = decode_picture(emuenv, decoder, au, picture);
+    // A faster vblank rests meanwhile (display.cpp)
+    emuenv.display.last_video_decode_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return result;
 }
 
 EXPORT(int, sceAvcdecDecodeAuInternal) {

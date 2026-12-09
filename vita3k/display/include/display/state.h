@@ -71,6 +71,9 @@ struct DisplayState {
     // The vblank the last set framebuffer is shown from, the current one for an immediate set and the
     // next one for a set for the next frame
     std::atomic<uint64_t> last_setframe_vblank_count = 0;
+    // When the game last decoded a video frame itself (sceAvcdecDecode), in steady-clock microseconds; 0 = never.
+    // A faster vblank rests while that is recent.
+    std::atomic<uint64_t> last_video_decode_us{ 0 };
 
     void deinit(KernelState &kernel);
 };

@@ -46,9 +46,18 @@ static int64_t vblank_period_ns(const DisplayState &display, const int rate) {
     return (display.vblank_rate.load() > 0 ? 1'001'000'000LL : 1'000'000'000LL) / rate;
 }
 
+// A game that plays a video with its own player often shows one frame per 2 vblanks, so a faster vblank would play it too
+// fast. The console's rate is kept while the game decodes video frames, until half a second after the last one.
+static bool game_video_playing(const DisplayState &display) {
+    const uint64_t last = display.last_video_decode_us.load(std::memory_order_relaxed);
+    const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return last != 0 && now - last < 500000;
+}
+
 static int current_vblank_rate(const DisplayState &display) {
-    const int rate = display.vblank_rate.load();
-    return std::clamp(rate > 0 ? rate : display.host_refresh_rate.load(), MIN_VBLANK_RATE, MAX_VBLANK_RATE);
+    const int setting = display.vblank_rate.load();
+    const int rate = std::clamp(setting > 0 ? setting : display.host_refresh_rate.load(), MIN_VBLANK_RATE, MAX_VBLANK_RATE);
+    return rate > NATIVE_VBLANK_RATE && game_video_playing(display) ? NATIVE_VBLANK_RATE : rate;
 }
 
 static void vblank_sync_thread(EmuEnvState &emuenv) {
@@ -204,6 +213,7 @@ void DisplayState::deinit(KernelState &kernel) {
     vblank_count = 0;
     vcount_60hz = 0;
     last_setframe_vblank_count = 0;
+    last_video_decode_us = 0;
 
     vblank_rate = 60;
 }
