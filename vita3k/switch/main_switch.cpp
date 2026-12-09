@@ -1440,6 +1440,7 @@ static std::vector<overlay::list_row> build_trophy_rows(const SwitchTrophyGroup 
 // owns config.yml and rewrites it on every launch.
 enum LiveSetting {
     LIVE_SCREEN_FILTER = 0,
+    LIVE_FSR_SHARPNESS,
     LIVE_VSYNC,
     LIVE_STRETCH,
     LIVE_VBLANK_RATE,
@@ -1485,6 +1486,9 @@ static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuen
 
     rows[LIVE_SCREEN_FILTER].primary = "Screen filter";
     rows[LIVE_SCREEN_FILTER].value = cc.screen_filter.empty() ? "None" : cc.screen_filter;
+    rows[LIVE_FSR_SHARPNESS].primary = "FSR sharpness";
+    rows[LIVE_FSR_SHARPNESS].value = fmt::format("{:.1f}", cc.fsr_sharpness);
+    rows[LIVE_FSR_SHARPNESS].dimmed = cc.screen_filter != "FSR";
     rows[LIVE_VSYNC].primary = "VSync";
     rows[LIVE_VSYNC].toggle = cc.v_sync;
     rows[LIVE_STRETCH].primary = "Stretch to screen";
@@ -1539,6 +1543,14 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
             renderer->set_screen_filter(cc.screen_filter);
         break;
     }
+    case LIVE_FSR_SHARPNESS:
+        // only while the filter is FSR
+        if (cc.screen_filter != "FSR")
+            return false;
+        cc.fsr_sharpness = static_cast<float>(std::clamp(static_cast<int>(std::lround(cc.fsr_sharpness * 10.f)) + direction, 0, 20)) / 10.f;
+        if (renderer)
+            renderer->set_fsr_sharpness(cc.fsr_sharpness);
+        break;
     case LIVE_VSYNC:
         cc.v_sync = !cc.v_sync;
         if (renderer)
