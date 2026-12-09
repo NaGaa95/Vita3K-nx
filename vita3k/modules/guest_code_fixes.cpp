@@ -16,16 +16,21 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <modules/guest_code_fixes.h>
+#include <modules/module_parent.h>
 
+#include <cpu/state.h>
 #include <display/state.h>
 #include <emuenv/state.h>
 #include <kernel/state.h>
 #include <kernel/types.h>
 #include <mem/functions.h>
 #include <mem/ptr.h>
+#include <module/module.h>
 #include <util/log.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -196,11 +201,88 @@ void find_nfs_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &module)
         LOG_ERROR("{}: writing the guest code at 0x{:08X} failed", module.module_name, step);
 }
 
+// Where a Thumb bl goes
+Address call_target(const MemState &mem, Address address) {
+    uint16_t code[2];
+    std::memcpy(code, Ptr<const uint8_t>(address).get(mem), sizeof(code));
+    const uint32_t sign = code[0] >> 10 & 1;
+    const uint32_t i1 = ~(code[1] >> 13 ^ sign) & 1;
+    const uint32_t i2 = ~(code[1] >> 11 ^ sign) & 1;
+    const uint32_t offset = (sign ? 0xFF000000 : 0) | i1 << 23 | i2 << 22 | (code[0] & 0x3FF) << 12 | (code[1] & 0x7FF) << 1;
+    return address + 4 + offset;
+}
+
+// Thumb code that jumps to ARM code or calls it, through ip
+std::array<uint16_t, 5> branch_code(Address target, bool call) {
+    const auto mov = [](uint32_t opcode, uint32_t value) {
+        return std::array{ static_cast<uint16_t>(opcode | (value >> 11 & 1) << 10 | value >> 12), static_cast<uint16_t>((value >> 8 & 7) << 12 | 12 << 8 | (value & 0xFF)) };
+    };
+    const auto low = mov(0xF240, target & 0xFFFF);
+    const auto high = mov(0xF2C0, target >> 16);
+    return { low[0], low[1], high[0], high[1], static_cast<uint16_t>(call ? 0x47E0 : 0x4760) }; // movw ip; movt ip; blx ip or bx ip
+}
+
+// ARM code that calls one of our functions
+Address make_stub(MemState &mem, uint32_t nid) {
+    return *create_vtable({ nid }, mem).cast<const Address>().get(mem);
+}
+
+constexpr auto TICK_60HZ = std::chrono::microseconds(16683);
+
+// Ratchet & Clank 1 to 3 run 60 ticks a second and hide every second one, so a faster vblank also ran the games twice as
+// fast. The end of a tick asks three times whether the next one is hidden: an even tick before it shows its picture, every
+// tick that shows one, and an odd tick after it.
+struct {
+    Address hide = 0; // the flag of the game, off while it plays its videos
+    Address decides = 0; // the second question, the answer holds until it comes again
+    bool hidden = true;
+    bool even = false;
+    std::chrono::steady_clock::time_point due;
+} ratchet;
+
+void find_ratchet_ticks(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    MemState &mem = emuenv.mem;
+    const std::vector<Address> sites = find_code(mem, module, parse_bytes("70 69 10 F0 01 00 04 D1 ?? ?? ?? ?? 00 28 40 F0 ?? 80")); // ldr r0,[r6,#0x14]; ands.w r0,r0,#1; bne odd; bl hidden; cmp r0,#0; bne.w end
+    if (sites.size() != 1)
+        return;
+    const Address hidden = call_target(mem, sites.front() + 8); // movw r0,flag; movt r0,flag; ldrb r0,[r0]; bx lr
+    constexpr uint16_t end[] = { 0x7800, 0x4770 };
+    if (!is_valid_addr_range_size(mem, hidden, 12) || std::memcmp(Ptr<const uint8_t>(hidden + 8).get(mem), end, sizeof(end)) != 0)
+        return;
+    const Address flag = mov_value(mem, hidden, hidden + 4);
+    const Address stub = make_stub(mem, 0x795231B8);
+    const auto jump = branch_code(stub, false);
+    if (!stub || !write_code(emuenv, hidden, jump.data(), sizeof(jump)))
+        return;
+    ratchet = { .hide = flag, .decides = sites.front() + 22 };
+    LOG_INFO("{}: 60 fps with the vblank above 60 Hz (guest code fix at 0x{:08X})", module.module_name, hidden);
+}
+
 } // namespace
+
+EXPORT(int, ratchetHideNextTick) {
+    const Address from = emuenv.kernel.get_thread(thread_id)->cpu->get_lr() & ~1u;
+    if (from == ratchet.decides - 10) {
+        ratchet.even = !ratchet.hidden;
+    } else if (from == ratchet.decides) {
+        const bool hide = *Ptr<const uint8_t>(ratchet.hide).get(emuenv.mem) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        const auto late = now - ratchet.due;
+        if (late > 4 * TICK_60HZ || late < -4 * TICK_60HZ)
+            ratchet.due = now;
+        // With a fast vblank every tick shows a picture, unless the game falls behind. Only an even tick can be hidden.
+        ratchet.hidden = hide && (emuenv.display.vblank_rate <= 60 || (!ratchet.even && late > TICK_60HZ));
+        ratchet.due += ratchet.hidden ? 2 * TICK_60HZ : TICK_60HZ;
+        ratchet.even = false;
+    }
+    return ratchet.hidden;
+}
 
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
     if (is_module(module, NFS_MOST_WANTED))
         find_nfs_frame_rate(emuenv, module);
+    if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
+        find_ratchet_ticks(emuenv, module);
 
     for (const GuestCodeFix &fix : fixes) {
         if (std::strcmp(module.module_name, fix.module) != 0)

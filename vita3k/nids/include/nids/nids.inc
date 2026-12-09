@@ -7756,3 +7756,5 @@ NID(sceWlanGetWakeOnTargetProcess, 0x18E6AFB2)
 NID(sceWlanRegisterCallback, 0xAA2E46F6)
 NID(sceWlanSetConfiguration, 0xDBE8AEF2)
 NID(sceWlanUnregisterCallback, 0x826DC04F)
+// Not from the Vita: for the code that modules/guest_code_fixes.cpp changes
+NID(ratchetHideNextTick, 0x795231B8)
