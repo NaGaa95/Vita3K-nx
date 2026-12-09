@@ -56,15 +56,33 @@ namespace renderer {
 // one global lock. Recycle them through a lock-free pool instead.
 static moodycamel::ConcurrentQueue<Command *> command_pool;
 
+// Each thread takes and returns them in batches, as a visit to the pool costs more than the command
+struct CommandBatch {
+    std::array<Command *, 64> commands;
+    size_t count = 0;
+
+    void give_back() {
+        if (count > 0)
+            command_pool.enqueue_bulk(commands.begin(), count);
+        count = 0;
+    }
+    ~CommandBatch() {
+        give_back();
+    }
+};
+
 Command *generic_command_allocate() {
-    Command *command = nullptr;
-    if (command_pool.try_dequeue(command))
-        return command;
-    return new Command;
+    static thread_local CommandBatch available;
+    if (available.count == 0)
+        available.count = command_pool.try_dequeue_bulk(available.commands.begin(), available.commands.size());
+    return available.count > 0 ? available.commands[--available.count] : new Command;
 }
 
 void generic_command_free(Command *cmd) {
-    command_pool.enqueue(cmd);
+    static thread_local CommandBatch freed;
+    freed.commands[freed.count++] = cmd;
+    if (freed.count == freed.commands.size())
+        freed.give_back();
 }
 #else
 Command *generic_command_allocate() {
