@@ -76,6 +76,8 @@ struct RegisterBlockLayout {
     uint32_t addressed_buffers = 0;
 };
 RegisterBlockLayout get_register_block_layout(const SceGxmProgram &program);
+// if the program sets an index register and has a secondary program, which can write to the registers with the uniforms
+bool may_index_written_uniforms(const SceGxmProgram &program);
 static constexpr uint32_t MAX_REGISTER_BLOCK_SIZE = 512;
 
 // The uniform buffers of a program are in one uniform block. If they do not fit, or if the program writes to them, they are

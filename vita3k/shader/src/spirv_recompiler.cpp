@@ -41,6 +41,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <span>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -2844,6 +2845,19 @@ RegisterBlockLayout get_register_block_layout(const SceGxmProgram &program) {
     }
     layout.size = (layout.size + 15) / 16 * 16;
     return layout;
+}
+
+bool may_index_written_uniforms(const SceGxmProgram &program) {
+    if (program.secondary_program_end() <= program.secondary_program_start())
+        return false;
+    const std::span<const uint64_t> secondary(program.secondary_program_start(), program.secondary_program_end());
+    const std::span<const uint64_t> primary(program.primary_program_start(), program.primary_program_instr_count);
+    // VMOV to I32MAD2 have the bank of the destination at the same place
+    const auto sets_index = [](const uint64_t instruction) {
+        const uint64_t opcode = instruction >> 59;
+        return opcode >= 0b00111 && opcode <= 0b11010 && (instruction >> 51 & 1) && (instruction >> 32 & 3) == 2;
+    };
+    return std::ranges::any_of(primary, sets_index) || std::ranges::any_of(secondary, sets_index);
 }
 
 Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {

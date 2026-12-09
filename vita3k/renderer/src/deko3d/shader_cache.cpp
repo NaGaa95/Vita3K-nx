@@ -120,16 +120,21 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
 // program's colour target when it has one channel or two F32 channels (where the colour
 // is read from, and F16 results kept at F32), and a vertex program's attributes when its
 // GXP declares none (stripped symbols). Those draws get their own key.
-static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hints &hints) {
+static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints &hints) {
     const int one_channel = gxm::one_channel_source_component(hints.color_format);
     const bool f32f32 = gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
-    if (one_channel <= 0 && !f32f32)
+    // how they are translated has changed since the first caches
+    const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
+    if (one_channel <= 0 && !f32f32 && !indexes_uniforms)
         return hash;
-    std::array<uint8_t, sizeof(Sha256Hash) + 3> keyed{};
-    std::copy(hash.begin(), hash.end(), keyed.begin());
-    keyed[sizeof(Sha256Hash)] = 'C';
-    keyed[sizeof(Sha256Hash) + 1] = static_cast<uint8_t>(std::max(one_channel, 0));
-    keyed[sizeof(Sha256Hash) + 2] = f32f32 ? 1 : 0;
+    std::vector<uint8_t> keyed(hash.begin(), hash.end());
+    if (one_channel > 0 || f32f32) {
+        keyed.push_back('C');
+        keyed.push_back(static_cast<uint8_t>(std::max(one_channel, 0)));
+        keyed.push_back(f32f32 ? 1 : 0);
+    }
+    if (indexes_uniforms)
+        keyed.push_back('I');
     return sha256(keyed.data(), keyed.size());
 }
 
@@ -138,11 +143,14 @@ static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, c
     const bool stripped = data.attribute_infos.empty() && program && program->primary_reg_count != 0;
     // how they are translated has changed since the first caches
     const bool draws_points = program && (gxp::get_vertex_outputs(*program) & SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE);
-    if (!draws_points && !stripped)
+    const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
+    if (!draws_points && !stripped && !indexes_uniforms)
         return data.hash;
     std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
     if (draws_points)
         keyed.push_back('P');
+    if (indexes_uniforms)
+        keyed.push_back('I');
     keyed.push_back('A');
     for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
         keyed.push_back(static_cast<uint8_t>(attribute.regIndex & 0xff));
@@ -894,7 +902,7 @@ const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimiti
         // depth-only draws still need the mask test before depth/stencil updates
         pipeline.fragment = (variant & FRAG_SPEC_MASK_TEST) ? &mask_test_shader : nullptr;
     } else {
-        pipeline.fragment = retrieve_shader({ fragment_shader_key(fragment_program.hash, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
+        pipeline.fragment = retrieve_shader({ fragment_shader_key(fragment_program.hash, fragment_gxp, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
         ready = ready && pipeline.fragment != nullptr;
     }
 

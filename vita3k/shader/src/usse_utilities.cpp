@@ -1090,8 +1090,11 @@ static spv::Id apply_modifiers(spv::Builder &b, const SpirvUtilFunctions &utils,
     return result;
 }
 
-// reads secondary attributes from the uniform block, with an offset known at run time
-static spv::Id load_indexed_uniforms(spv::Builder &b, const SpirvShaderParameters &params, const spv::Id offset, const Swizzle4 &swizz, const Imm4 dest_mask) {
+// an index outside of the array is compared with each register that the program wrote to
+constexpr size_t MAX_INDEXED_WRITTEN = 32;
+
+// reads secondary attributes from the uniform block, with an offset known at run time, in the array that starts at base
+static spv::Id load_indexed_uniforms(spv::Builder &b, const SpirvShaderParameters &params, const SpirvUtilFunctions &utils, const spv::Id offset, const int base, const Swizzle4 &swizz, const Imm4 dest_mask) {
     const spv::Id i32 = b.makeIntType(32);
     const spv::Id f32 = b.makeFloatType(32);
     const spv::Id bool_type = b.makeBoolType();
@@ -1125,25 +1128,55 @@ static spv::Id load_indexed_uniforms(spv::Builder &b, const SpirvShaderParameter
         const spv::Id pointer = create_access_chain(b, buffer_storage_class(params), params.buffer_container, { b.makeIntConstant(0), vector, component });
         return b.createLoad(pointer, spv::NoPrecision);
     };
-    if (params.literal_regs.empty())
+    if (params.literal_regs.empty() && !utils.secattr_written)
         return read(read_block);
 
-    const spv::Id reg = add(offset, -static_cast<int>(params.block_reg_start));
-    const spv::Id in_block = b.createBinOp(spv::OpULessThan, bool_type, reg, b.makeIntConstant(static_cast<int>(params.block_reg_count)));
+    const int block_start = static_cast<int>(params.block_reg_start);
+    const int block_count = static_cast<int>(params.block_reg_count);
+    const auto is_uniform = [&](const int reg) {
+        return reg >= block_start && reg < block_start + block_count && !utils.written_secattrs.contains(reg);
+    };
+    // the registers around the first one that still hold the uniforms
+    int start = block_start;
+    int count = block_count;
+    if (utils.secattr_written) {
+        start = base;
+        while (is_uniform(base) && is_uniform(start - 1))
+            start--;
+        int end = base;
+        while (is_uniform(end))
+            end++;
+        int last_channel = 0;
+        for (int i = 0; i < 4; i++) {
+            const int channel = static_cast<int>(swizz[i]) - static_cast<int>(SwizzleChannel::C_X);
+            if ((dest_mask & (1 << i)) && channel < 4)
+                last_channel = std::max(last_channel, channel);
+        }
+        count = std::max(end - start - last_channel, 0);
+    }
+
+    const spv::Id in_block = b.createBinOp(spv::OpULessThan, bool_type, add(offset, -start), b.makeIntConstant(count));
     const int component_count = static_cast<int>(dest_mask_to_comp_count(dest_mask));
     const spv::Id result = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, component_count == 1 ? f32 : b.makeVectorType(f32, component_count), "indexed");
-    spv::Builder::If block_or_literals(in_block, spv::SelectionControlMaskNone, b);
+    spv::Builder::If block_or_others(in_block, spv::SelectionControlMaskNone, b);
     b.createStore(read(read_block), result);
-    block_or_literals.makeBeginElse();
+    block_or_others.makeBeginElse();
     b.createStore(read([&](const int delta) {
-        const spv::Id literal_reg = add(offset, delta);
+        const spv::Id reg = add(offset, delta);
         spv::Id value = b.makeFloatConstant(0.0f);
+        const auto replace = [&](const int number, const spv::Id other) {
+            value = b.createTriOp(spv::OpSelect, f32, b.createBinOp(spv::OpIEqual, bool_type, reg, b.makeIntConstant(number)), other, value);
+        };
+        if (utils.secattr_written)
+            value = b.createTriOp(spv::OpSelect, f32, b.createBinOp(spv::OpULessThan, bool_type, add(reg, -block_start), b.makeIntConstant(block_count)), read_block(delta), value);
         for (const auto &[number, literal] : params.literal_regs)
-            value = b.createTriOp(spv::OpSelect, f32, b.createBinOp(spv::OpIEqual, bool_type, literal_reg, b.makeIntConstant(static_cast<int>(number))), literal, value);
+            replace(static_cast<int>(number), literal);
+        for (const int number : utils.written_secattrs)
+            replace(number, b.createLoad(create_access_chain(b, spv::StorageClassPrivate, params.uniforms, { b.makeIntConstant(number >> 2), b.makeIntConstant(number & 3) }), spv::NoPrecision));
         return value;
     }),
         result);
-    block_or_literals.makeEndIf();
+    block_or_others.makeEndIf();
     return b.createLoad(result, spv::NoPrecision);
 }
 
@@ -1474,11 +1507,13 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
     spv::Id idx_in_arr_2 = spv::NoResult;
 
     spv::Id finalize_offset = b.makeIntConstant(op.num + shift_offset);
+    int indexed_base = 0;
     if (op.bank == RegisterBank::INDEXED1 || op.bank == RegisterBank::INDEXED2) {
         // Decode the info. Usually the number of bits in a INDEXED number is 7.
         // TODO: Fix the assumption
         const Imm2 bank_enc = (op.num >> 5) & 0b11;
         const Imm5 add_off = (op.num & 0b11111) + shift_offset;
+        indexed_base = add_off;
 
         const std::int8_t idx_off = static_cast<int>(op.bank) - static_cast<int>(RegisterBank::INDEXED1);
 
@@ -1621,18 +1656,19 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
             finalize_offset, extract_mask);
     };
 
-    const bool from_block = op.bank == RegisterBank::SECATTR && (params.block_reg_count || params.register_block) && !b.isConstant(finalize_offset) && !utils.secattr_written;
+    const bool knows_written = params.block_reg_count && !utils.secattr_written_indexed && utils.written_secattrs.size() <= MAX_INDEXED_WRITTEN;
+    const bool from_block = op.bank == RegisterBank::SECATTR && (params.block_reg_count || params.register_block) && !b.isConstant(finalize_offset) && (!utils.secattr_written || knows_written);
     if (from_block && params.register_block) {
         const int component_count = static_cast<int>(dest_mask_to_comp_count(extract_mask));
         const spv::Id loaded = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, make_vector_or_scalar_type(b, type_f32, component_count), "indexed");
         spv::Builder::If block_or_bank(params.has_register_block_constant, spv::SelectionControlMaskNone, b);
-        b.createStore(load_indexed_uniforms(b, params, finalize_offset, extract_swizz, extract_mask), loaded);
+        b.createStore(load_indexed_uniforms(b, params, utils, finalize_offset, indexed_base, extract_swizz, extract_mask), loaded);
         block_or_bank.makeBeginElse();
         b.createStore(load_from_bank(), loaded);
         block_or_bank.makeEndIf();
         first_pass = b.createLoad(loaded, spv::NoPrecision);
     } else if (from_block) {
-        first_pass = load_indexed_uniforms(b, params, finalize_offset, extract_swizz, extract_mask);
+        first_pass = load_indexed_uniforms(b, params, utils, finalize_offset, indexed_base, extract_swizz, extract_mask);
     } else {
         first_pass = load_from_bank();
     }
@@ -1697,9 +1733,16 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         dest.type = DataType::UINT16;
 
     // the bank of an indexed destination is in its number
-    if (dest.bank == RegisterBank::SECATTR
-        || ((dest.bank == RegisterBank::INDEXED1 || dest.bank == RegisterBank::INDEXED2) && ((dest.num >> 5) & 0b11) == 3))
+    if ((dest.bank == RegisterBank::INDEXED1 || dest.bank == RegisterBank::INDEXED2) && ((dest.num >> 5) & 0b11) == 3) {
         utils.secattr_written = true;
+        utils.secattr_written_indexed = true;
+    } else if (dest.bank == RegisterBank::SECATTR) {
+        utils.secattr_written = true;
+        for (int i = 0; i < 4; i++) {
+            if (dest_mask & (1 << i))
+                utils.written_secattrs.insert(dest.num + off + i / get_packed_component_count(dest.type));
+        }
+    }
 
     // Check for INDEX bank. INDEX bank are optimized to store an integer
     if (dest.bank == RegisterBank::INDEX || dest.bank == RegisterBank::PREDICATE) {

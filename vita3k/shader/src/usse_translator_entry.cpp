@@ -1109,6 +1109,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     usse::USSERecompiler recomp(b, program, features, parameters, utils, nullptr, queries, render_info_id);
     recomp.visitor.seed_entry_populated_pa(parameters.frag_input_pa_regs);
     utils.secattr_written = false;
+    utils.secattr_written_indexed = false;
+    utils.written_secattrs.clear();
 
     for (uint32_t phase = 0; phase < static_cast<uint32_t>(ShaderPhase::Max); ++phase) {
         const auto cur_phase_code = shader_code[phase];

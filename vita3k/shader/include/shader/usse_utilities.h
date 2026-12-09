@@ -60,8 +60,10 @@ struct SpirvUtilFunctions {
     spv::Function *store_memory{ nullptr };
     spv::Function *unpack_fx10{ nullptr };
     spv::Function *pack_fx10{ nullptr };
-    // the program wrote to the secondary attributes
+    // the program wrote to the secondary attributes: to these, or to any with an index
     bool secattr_written = false;
+    bool secattr_written_indexed = false;
+    std::set<int> written_secattrs;
 
     // buffer_address_vec[i][1] contains the buffer pointer with an array of vec_i and stride 16 bytes
     // 0 in the last index is for the read buffer, 1 is for the write buffer
