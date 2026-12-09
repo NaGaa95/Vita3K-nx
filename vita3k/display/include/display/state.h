@@ -74,6 +74,8 @@ struct DisplayState {
     // When the game last decoded a video frame itself (sceAvcdecDecode), in steady-clock microseconds; 0 = never.
     // A faster vblank rests while that is recent.
     std::atomic<uint64_t> last_video_decode_us{ 0 };
+    // Off for a game whose videos keep to the clock by themselves
+    std::atomic<bool> rest_in_videos{ true };
 
     void deinit(KernelState &kernel);
 };

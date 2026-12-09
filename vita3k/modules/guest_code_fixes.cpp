@@ -17,14 +17,19 @@
 
 #include <modules/guest_code_fixes.h>
 
+#include <display/state.h>
 #include <emuenv/state.h>
 #include <kernel/state.h>
 #include <kernel/types.h>
+#include <mem/functions.h>
 #include <mem/ptr.h>
 #include <util/log.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +42,8 @@ struct GuestCodeFix {
     const char *pattern; // hex bytes to find; ?? matches any byte
     const char *replacement; // hex bytes written over the start of the match; ?? keeps the byte that is there
 };
+
+constexpr const char *NFS_MOST_WANTED = "Hawaii_VITA";
 
 // clang-format off
 constexpr GuestCodeFix fixes[] = {
@@ -89,25 +96,119 @@ std::vector<int> parse_bytes(std::string_view text) {
     return bytes;
 }
 
+// Where the executable segments of a module hold a pattern
+std::vector<Address> find_code(const MemState &mem, const SceKernelModuleInfo &module, const std::vector<int> &pattern) {
+    std::vector<Address> sites;
+    for (const SceKernelSegmentInfo &segment : module.segments) {
+        // executable segments only (perms holds the ELF flags; 1 = X)
+        if ((segment.perms & 1) == 0 || !segment.vaddr || segment.memsz < pattern.size())
+            continue;
+        const uint8_t *const code = segment.vaddr.cast<const uint8_t>().get(mem);
+        const auto matches = [](uint8_t byte, int expected) { return expected < 0 || byte == expected; };
+        for (const uint8_t *it = code; (it = std::search(it, code + segment.memsz, pattern.begin(), pattern.end(), matches)) != code + segment.memsz; ++it)
+            sites.push_back(segment.vaddr.address() + static_cast<Address>(it - code));
+    }
+    return sites;
+}
+
+// The 16 bits that a Thumb movw or movt loads
+uint32_t mov_immediate(const MemState &mem, Address address) {
+    uint16_t code[2];
+    std::memcpy(code, Ptr<const uint8_t>(address).get(mem), sizeof(code));
+    return (code[0] & 0xF) << 12 | (code[0] >> 10 & 1) << 11 | (code[1] >> 12 & 7) << 8 | (code[1] & 0xFF);
+}
+
+// The 32 bits that a Thumb movw and a movt load
+uint32_t mov_value(const MemState &mem, Address low, Address high) {
+    return mov_immediate(mem, low) | mov_immediate(mem, high) << 16;
+}
+
+// Writes over code of a module that has not run yet. Anything already translated from it is dropped.
+bool write_code(EmuEnvState &emuenv, Address address, const void *code, size_t size) {
+    uint8_t *const destination = Ptr<uint8_t>(address).get(emuenv.mem);
+    if (!destination)
+        return false;
+    std::memcpy(destination, code, size);
+    emuenv.kernel.invalidate_jit_cache(address, size);
+    return std::memcmp(destination, code, size) == 0;
+}
+
+bool is_module(const SceKernelModuleInfo &module, std::string_view name) {
+    return std::string_view(module.module_name).starts_with(name);
+}
+
+// The frame limiter of Need for Speed Most Wanted (CgsSystem::FrameRateManager), times in microseconds
+struct NfsFrameLimiter {
+    uint32_t mode;
+    uint32_t pad;
+    uint64_t last_time;
+    uint64_t elapsed;
+    uint64_t tolerance;
+    uint64_t step;
+    int32_t last_steps;
+    int32_t steps;
+    int32_t extra_steps;
+    uint32_t pad2;
+};
+static_assert(offsetof(NfsFrameLimiter, step) == 32 && offsetof(NfsFrameLimiter, extra_steps) == 48);
+
+// Where this version of the game keeps its frame rate, read from its code
+struct {
+    Address modules = 0; // its table of modules
+    uint32_t steps[2] = {}; // the length of a step, normal and catching up, in its system module
+    uint32_t limiter = 0; // in the game object
+    uint32_t most_steps = 0; // in a frame, in the game object
+} nfs;
+
+// The limiter waits for one step of the game, 1/30 s, on the clock, so a faster vblank alone changed nothing. The engine
+// also takes steps of 1/60 s. With 2 of them a frame at most, it would run in slow motion below 30 fps.
+void find_nfs_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    MemState &mem = emuenv.mem;
+    const auto find_one = [&](std::string_view pattern) {
+        const std::vector<Address> sites = find_code(mem, module, parse_bytes(pattern));
+        return sites.size() == 1 ? sites.front() : 0;
+    };
+    // movw r0,#0x8889; movt r0,#0x3d08; vmov s16,r0; movw r0,#0x8889; movt r0,#0x3d08; str.w r0,[r4,step]; movs r5,#1; str.w r0,[r4,step]
+    const Address step = find_one("48 F6 89 00 C3 F6 08 50 08 EE 10 0A 48 F6 89 00 C3 F6 08 50 C4 F8 ?? ?? 01 25 C4 F8 ?? ??");
+    // movw r0,x; movt r0,x; movs r1,#2; str.w r1,[r9,r0]; movw r0,most_steps; movt r0,most_steps; strb.w r1,[r9,r0]
+    const Address most = find_one("?? ?? ?? ?? C0 F2 ?? 00 02 21 49 F8 00 10 ?? ?? ?? ?? C0 F2 ?? 00 09 F8 00 10");
+    // movw r1,modules; adds.w r0,r0,x; movt r1,modules; str r0,[r1,#0x38]; movw r0,x; str r5,[r1,#0x70]; movt r0,x
+    const Address modules = find_one("?? ?? ?? ?? 10 F5 ?? ?? ?? ?? ?? ?? 88 63 ?? ?? ?? ?? 0D 67 C0 F2 ?? 00");
+    const uint32_t x = most ? mov_value(mem, most, most + 4) : 0;
+    const uint32_t most_steps = most ? mov_value(mem, most + 14, most + 18) : 0;
+    if (!step || !most || !modules || most_steps != x + 5) {
+        LOG_WARN("{}: another version, it stays at 30 fps", module.module_name);
+        return;
+    }
+    const auto stored_at = [&mem](Address store) { return *Ptr<const uint16_t>(store + 2).get(mem) & 0xFFFu; };
+    nfs = { .modules = mov_value(mem, modules, modules + 8), .steps = { stored_at(step + 20), stored_at(step + 26) }, .limiter = x - 60, .most_steps = most_steps };
+    // Each step waits for a vblank (sceTouchRead), and its videos keep to the clock: with the vblank at 60 Hz they fell to 20 fps
+    emuenv.display.rest_in_videos = false;
+    if (emuenv.display.vblank_rate <= 60)
+        return;
+
+    constexpr uint16_t one_60th = 0x4088; // movt r0,#0x3c88
+    constexpr uint16_t three_steps[] = { 0x3005, 0x2103, 0xF809, 0x1000, 0xF3AF, 0x8000 }; // adds r0,#5; movs r1,#3; strb.w r1,[r9,r0]; nop.w
+    if (write_code(emuenv, most + 14, three_steps, sizeof(three_steps)) && write_code(emuenv, step + 6, &one_60th, sizeof(one_60th))
+        && write_code(emuenv, step + 18, &one_60th, sizeof(one_60th)))
+        LOG_INFO("{}: 60 fps (guest code fix at 0x{:08X})", module.module_name, step);
+    else
+        LOG_ERROR("{}: writing the guest code at 0x{:08X} failed", module.module_name, step);
+}
+
 } // namespace
 
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    if (is_module(module, NFS_MOST_WANTED))
+        find_nfs_frame_rate(emuenv, module);
+
     for (const GuestCodeFix &fix : fixes) {
         if (std::strcmp(module.module_name, fix.module) != 0)
             continue;
         const std::vector<int> pattern = parse_bytes(fix.pattern);
         const std::vector<int> replacement = parse_bytes(fix.replacement);
 
-        std::vector<Address> sites;
-        for (const SceKernelSegmentInfo &segment : module.segments) {
-            // executable segments only (perms holds the ELF flags; 1 = X)
-            if ((segment.perms & 1) == 0 || !segment.vaddr || segment.memsz < pattern.size())
-                continue;
-            const uint8_t *const code = segment.vaddr.cast<const uint8_t>().get(emuenv.mem);
-            const auto matches = [](uint8_t byte, int expected) { return expected < 0 || byte == expected; };
-            for (const uint8_t *it = code; (it = std::search(it, code + segment.memsz, pattern.begin(), pattern.end(), matches)) != code + segment.memsz; ++it)
-                sites.push_back(segment.vaddr.address() + static_cast<Address>(it - code));
-        }
+        const std::vector<Address> sites = find_code(emuenv.mem, module, pattern);
         if (sites.empty())
             continue;
         if (sites.size() > 1) {
@@ -115,8 +216,7 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
             continue;
         }
 
-        // Each run of replaced bytes is written and read back. The module has not run yet, but
-        // anything already translated from these bytes is dropped.
+        // each run of replaced bytes is written and read back
         const Address site = sites.front();
         bool applied = true;
         for (size_t start = 0; start < replacement.size() && applied;) {
@@ -128,19 +228,50 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
             std::vector<uint8_t> run;
             while (end < replacement.size() && replacement[end] >= 0)
                 run.push_back(static_cast<uint8_t>(replacement[end++]));
-            uint8_t *const destination = Ptr<uint8_t>(site + static_cast<Address>(start)).get(emuenv.mem);
-            if (destination) {
-                std::memcpy(destination, run.data(), run.size());
-                applied = std::memcmp(destination, run.data(), run.size()) == 0;
-            } else {
-                applied = false;
-            }
+            applied = write_code(emuenv, site + static_cast<Address>(start), run.data(), run.size());
             start = end;
         }
-        emuenv.kernel.invalidate_jit_cache(site, replacement.size());
         if (applied)
             LOG_INFO("{}: {} (guest code fix at 0x{:08X})", module.module_name, fix.description, site);
         else
             LOG_ERROR("{}: {}: writing the guest code at 0x{:08X} failed", module.module_name, fix.description, site);
     }
+}
+
+void update_guest_frame_rate(EmuEnvState &emuenv) {
+    MemState &mem = emuenv.mem;
+    {
+        const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
+        if (!nfs.modules || std::ranges::none_of(emuenv.kernel.loaded_modules, [](const auto &module) { return is_module(module.second->info, NFS_MOST_WANTED); }))
+            return;
+    }
+
+    const auto read_address = [&mem](Address address) {
+        return is_valid_addr_range_size(mem, address, sizeof(Address)) ? *Ptr<const Address>(address).get(mem) : 0;
+    };
+    const Address system_state = read_address(nfs.modules + 12);
+    const Address system = system_state ? read_address(system_state + 4) : 0;
+    const Address game = system - 16; // the system module is its first part
+    if (!system || !is_valid_addr_range_size(mem, game, nfs.most_steps + 1))
+        return;
+    float &step = *Ptr<float>(system + nfs.steps[0]).get(mem);
+    float &catching_up = *Ptr<float>(system + nfs.steps[1]).get(mem);
+    NfsFrameLimiter limiter;
+    if (!copy_from_guest(mem, &limiter, game + nfs.limiter, sizeof(limiter)))
+        return;
+    if (step != catching_up || std::abs(step * 1e6f - static_cast<float>(limiter.step)) > 2.f) {
+        LOG_WARN("Need for Speed Most Wanted: frame rate not found, the vblank rate counts from the next start");
+        return;
+    }
+
+    const bool fast = emuenv.display.vblank_rate > 60;
+    step = catching_up = fast ? 1.f / 60.f : 1.f / 30.f;
+    *Ptr<uint8_t>(game + nfs.most_steps).get(mem) = fast ? 3 : 2;
+    // It counts from zero again, as when the game starts
+    limiter.step = fast ? 16666 : 33333;
+    limiter.tolerance = limiter.step / 10;
+    limiter.last_time = limiter.elapsed = 0;
+    limiter.last_steps = limiter.steps = limiter.extra_steps = 0;
+    copy_to_guest(mem, game + nfs.limiter, &limiter, sizeof(limiter));
+    LOG_INFO("Need for Speed Most Wanted: {} fps", fast ? 60 : 30);
 }

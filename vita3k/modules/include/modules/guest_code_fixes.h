@@ -24,3 +24,7 @@ struct SceKernelModuleInfo;
 // timing hides, applied to a module's code as it loads. Each fix names its module and the
 // exact bytes it replaces, so a different build of the library is left alone.
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module);
+
+// Need for Speed Most Wanted runs at 60 fps with the vblank above 60 Hz: after the
+// rate changed, with the game paused.
+void update_guest_frame_rate(EmuEnvState &emuenv);

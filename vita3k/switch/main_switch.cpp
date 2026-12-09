@@ -32,6 +32,7 @@
 #include <emuenv/state.h>
 #include <ime/keyboard.h>
 #include <mem/functions.h>
+#include <modules/guest_code_fixes.h>
 #include <motion/event_handler.h>
 #include <motion/state.h>
 #include <audio/state.h>
@@ -1555,6 +1556,7 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
         const int position = current == std::end(rates) ? 0 : static_cast<int>(current - std::begin(rates));
         cc.vblank_rate = rates[cycle(position, 3)];
         emuenv.display.vblank_rate = cc.vblank_rate;
+        update_guest_frame_rate(emuenv);
         break;
     }
     case LIVE_SURFACE_SYNC:

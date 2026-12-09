@@ -49,6 +49,8 @@ static int64_t vblank_period_ns(const DisplayState &display, const int rate) {
 // A game that plays a video with its own player often shows one frame per 2 vblanks, so a faster vblank would play it too
 // fast. The console's rate is kept while the game decodes video frames, until half a second after the last one.
 static bool game_video_playing(const DisplayState &display) {
+    if (!display.rest_in_videos)
+        return false;
     const uint64_t last = display.last_video_decode_us.load(std::memory_order_relaxed);
     const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     return last != 0 && now - last < 500000;
@@ -216,4 +218,5 @@ void DisplayState::deinit(KernelState &kernel) {
     last_video_decode_us = 0;
 
     vblank_rate = 60;
+    rest_in_videos = true;
 }
