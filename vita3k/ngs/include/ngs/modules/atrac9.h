@@ -69,8 +69,7 @@ namespace ngs {
 
 struct Atrac9LogicalState : public ModuleLogicalState {
     PCMFrameQueue decoded_pcm;
-    // preserve enough recent resampler input to rebuild the swresample state later
-    StereoRateResamplerLogicalState rate_resampler;
+    StereoRateResampler rate_resampler;
     std::vector<uint8_t> superframe_staging;
     // INTERNAL
     int8_t current_loop_count = 0;
@@ -82,7 +81,6 @@ struct Atrac9LogicalState : public ModuleLogicalState {
 
 struct Atrac9RuntimeState : public ModuleRuntimeState {
     std::unique_ptr<Atrac9DecoderState> decoder;
-    StereoRateResamplerRuntimeState rate_resampler;
     std::vector<uint8_t> decoded_superframe_samples;
     std::vector<uint8_t> temporary_bytes;
 };

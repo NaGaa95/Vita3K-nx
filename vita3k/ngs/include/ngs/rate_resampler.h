@@ -19,36 +19,30 @@
 
 #include <ngs/system.h>
 
-struct SwrContext;
-
 namespace ngs {
 
-struct StereoRateResamplerLogicalState {
-    PCMFrameQueue input_history;
-    bool needs_reset = false;
-
-    void clear() {
-        input_history.clear();
-        needs_reset = false;
-    }
+// Plays stereo sound at any rate. The rate can change at any time without a click: the place
+// between two frames where the next one is read from is kept.
+struct StereoRateResampler {
+    // The frames before the next one to produce, then those it can be made from
+    PCMFrameQueue history;
+    double position = 0.0;
+    // Left the rate of the system since the voice started
+    bool active = false;
 
     void reset() {
-        input_history.clear();
-        needs_reset = true;
+        history.clear();
+        position = 0.0;
+        active = false;
     }
-};
 
-struct StereoRateResamplerRuntimeState {
-    SwrContext *context = nullptr;
-    int source_rate = 0;
-    int dest_rate = 0;
-    std::vector<uint8_t> scratch_buffer;
-};
+    // Sound that is played as it is, which what is resampled next follows
+    void pass_through(const uint8_t *input, uint32_t input_frames);
+    // Returns how many frames were added to output
+    uint32_t process(const uint8_t *input, uint32_t input_frames, double source_rate, double dest_rate, PCMFrameQueue &output);
 
-void destroy_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime);
-bool ensure_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical,
-    int source_rate, int dest_rate);
-uint32_t process_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical,
-    const uint8_t *input, uint32_t input_frames, PCMFrameQueue &output);
+private:
+    void start();
+};
 
 } // namespace ngs

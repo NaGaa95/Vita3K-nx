@@ -76,8 +76,7 @@ namespace ngs {
 
 struct PlayerLogicalState : public ModuleLogicalState {
     PCMFrameQueue decoded_pcm;
-    // preserve enough recent resampler input to rebuild the swresample state later
-    StereoRateResamplerLogicalState rate_resampler;
+    StereoRateResampler rate_resampler;
     std::vector<uint8_t> adpcm_buffer;
     // INTERNAL
     int8_t current_loop_count = 0;
@@ -88,7 +87,6 @@ struct PlayerLogicalState : public ModuleLogicalState {
 
 struct PlayerRuntimeState : public ModuleRuntimeState {
     std::unique_ptr<PCMDecoderState> decoder;
-    StereoRateResamplerRuntimeState rate_resampler;
     std::vector<uint8_t> decoded_chunk;
 };
 

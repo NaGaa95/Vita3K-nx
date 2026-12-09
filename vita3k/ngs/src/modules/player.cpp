@@ -367,7 +367,7 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
 
         // Playback rate scaling
         float src_sample_rate = params->playback_frequency;
-        if ((src_sample_rate >= 1.f) && ((params->playback_scalar != 1.f) || (static_cast<int>(src_sample_rate) != sample_rate))) {
+        if ((src_sample_rate >= 1.f) && (logical->rate_resampler.active || (params->playback_scalar != 1.f) || (static_cast<int>(src_sample_rate) != sample_rate))) {
             runtime->decoded_chunk.resize(static_cast<size_t>(samples_count.samples) * sizeof(float) * 2);
             runtime->decoder->receive(runtime->decoded_chunk.data(), nullptr);
 
@@ -375,14 +375,12 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
                 src_sample_rate *= params->playback_scalar;
             }
 
-            ensure_stereo_rate_resampler(runtime->rate_resampler, logical->rate_resampler,
-                static_cast<int>(src_sample_rate), sample_rate);
-            process_stereo_rate_resampler(runtime->rate_resampler, logical->rate_resampler,
-                runtime->decoded_chunk.data(), samples_count.samples, logical->decoded_pcm);
+            logical->rate_resampler.process(runtime->decoded_chunk.data(), samples_count.samples, src_sample_rate, sample_rate, logical->decoded_pcm);
 
         } else {
             uint8_t *decoded_dest = logical->decoded_pcm.append_uninitialized_bytes(samples_count.samples);
             runtime->decoder->receive(decoded_dest, nullptr);
+            logical->rate_resampler.pass_through(decoded_dest, samples_count.samples);
         }
     }
 
@@ -408,9 +406,6 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
 }
 
 void PlayerModule::cleanup_voice_state(ModuleData &data) {
-    if (auto *runtime = static_cast<PlayerRuntimeState *>(data.runtime_state.get())) {
-        destroy_stereo_rate_resampler(runtime->rate_resampler);
-    }
     data.runtime_state.reset();
 }
 

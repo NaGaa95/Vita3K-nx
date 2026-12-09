@@ -268,22 +268,18 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
     }
 
     const int32_t sample_rate = data.parent->rack->system->sample_rate;
-    if (params->playback_scalar != 1 || static_cast<int>(std::round(params->playback_frequency)) != sample_rate) {
-        LOG_INFO_ONCE("The currently running game requests playback rate scaling when decoding audio. Audio might crackle.");
+    const uint8_t *const decoded_frames = runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2;
+    if (logical->rate_resampler.active || params->playback_scalar != 1 || static_cast<int>(std::round(params->playback_frequency)) != sample_rate) {
         double src_sample_rate = params->playback_frequency;
         if (params->playback_scalar != 1.0f) {
             src_sample_rate *= params->playback_scalar;
         }
 
-        ensure_stereo_rate_resampler(runtime->rate_resampler, logical->rate_resampler,
-            static_cast<int>(src_sample_rate), sample_rate);
         // sssume skipped samples happen before playback-rate scaling
-        decoded_size = process_stereo_rate_resampler(runtime->rate_resampler, logical->rate_resampler,
-            runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2, decoded_size,
-            logical->decoded_pcm);
-
+        decoded_size = logical->rate_resampler.process(decoded_frames, decoded_size, src_sample_rate, sample_rate, logical->decoded_pcm);
     } else {
-        logical->decoded_pcm.append_bytes(runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2, decoded_size);
+        logical->decoded_pcm.append_bytes(decoded_frames, decoded_size);
+        logical->rate_resampler.pass_through(decoded_frames, decoded_size);
     }
 
     if (got_decode_error) {
@@ -391,9 +387,6 @@ void Atrac9Module::free_swr_contexts() {
 }
 
 void Atrac9Module::cleanup_voice_state(ModuleData &data) {
-    if (auto *runtime = static_cast<Atrac9RuntimeState *>(data.runtime_state.get())) {
-        destroy_stereo_rate_resampler(runtime->rate_resampler);
-    }
     data.runtime_state.reset();
 }
 

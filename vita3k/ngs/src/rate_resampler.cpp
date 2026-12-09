@@ -17,193 +17,183 @@
 
 #include <ngs/rate_resampler.h>
 
-#include <util/log.h>
-
-extern "C" {
-#include <libavutil/channel_layout.h>
-#include <libavutil/opt.h>
-#include <libavutil/samplefmt.h>
-#include <libswresample/swresample.h>
-}
-
 #include <algorithm>
-#include <cstdint>
+#include <array>
+#include <cmath>
+#include <mutex>
+#include <numbers>
+#include <vector>
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 namespace ngs {
 namespace {
-constexpr uint32_t stereo_channels = 2;
-constexpr uint32_t history_safety_margin_frames = 128;
-constexpr uint32_t history_compact_threshold_frames = 1024;
+constexpr uint32_t PHASES = 128;
+constexpr uint32_t MIN_TAPS = 16;
+// The lowest pass band is 1/8: sound played more than 8 times faster has some aliasing
+constexpr uint32_t BANKS_PER_OCTAVE = 4;
+constexpr uint32_t BANK_COUNT = 3 * BANKS_PER_OCTAVE + 1;
+constexpr uint32_t MAX_HALF_TAPS = MIN_TAPS * 8 / 2;
 
-// swresample's defaults build a 1024-phase, 32-tap Kaiser bank; every tap costs
-// a bessel() series, which a pitch-modulated voice pays on every update. 64
-// phases with linear interpolation is inaudible here and far cheaper to build.
-constexpr int64_t resampler_filter_size = 16;
-constexpr int64_t resampler_phase_shift = 6;
+constexpr double MIN_STEP = 1.0 / 256.0;
+constexpr double MAX_STEP = 64.0;
 
-bool create_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime, const int source_rate,
-    const int dest_rate) {
-    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    const int alloc_result = swr_alloc_set_opts2(&runtime.context,
-        &stereo, AV_SAMPLE_FMT_FLT, dest_rate,
-        &stereo, AV_SAMPLE_FMT_FLT, source_rate,
-        0, nullptr);
-    if (alloc_result < 0) {
-        LOG_ERROR("Failed to allocate stereo rate SwrContext for {} -> {} Hz (error {}).",
-            source_rate, dest_rate, alloc_result);
-        runtime.context = nullptr;
-        return false;
+// A windowed sinc for each phase, and the difference with the next phase
+struct FilterBank {
+    uint32_t taps = 0;
+    std::vector<float> coefficients;
+    std::vector<float> differences;
+};
+
+double bessel_i0(const double x) {
+    double term = 1.0;
+    double sum = 1.0;
+    for (int k = 1; term > sum * 1e-12; k++) {
+        term *= (x * 0.5 / k) * (x * 0.5 / k);
+        sum += term;
     }
-
-    av_opt_set_int(runtime.context, "filter_size", resampler_filter_size, 0);
-    av_opt_set_int(runtime.context, "phase_shift", resampler_phase_shift, 0);
-    av_opt_set_int(runtime.context, "linear_interp", 1, 0);
-
-    const int init_result = swr_init(runtime.context);
-    if (init_result < 0) {
-        LOG_ERROR("Failed to initialize stereo rate SwrContext for {} -> {} Hz (error {}).",
-            source_rate, dest_rate, init_result);
-        swr_free(&runtime.context);
-        return false;
-    }
-
-    runtime.source_rate = source_rate;
-    runtime.dest_rate = dest_rate;
-    return true;
+    return sum;
 }
 
-void compact_history_if_needed(StereoRateResamplerLogicalState &logical) {
-    if (logical.input_history.read_offset_frames == 0) {
-        return;
+FilterBank design_bank(const uint32_t index) {
+    constexpr double beta = 8.0;
+    const double band = std::exp2(-static_cast<double>(index) / BANKS_PER_OCTAVE);
+    FilterBank bank;
+    bank.taps = std::min<uint32_t>((static_cast<uint32_t>(std::ceil(MIN_TAPS / band)) + 3) & ~3u, MAX_HALF_TAPS * 2);
+    const double half = bank.taps / 2.0;
+    const double cutoff = 0.95 * band;
+    const double window_scale = 1.0 / bessel_i0(beta);
+
+    std::vector<double> phases((PHASES + 1) * bank.taps);
+    for (uint32_t phase = 0; phase <= PHASES; phase++) {
+        double *const filter = phases.data() + static_cast<size_t>(phase) * bank.taps;
+        double sum = 0.0;
+        for (uint32_t tap = 0; tap < bank.taps; tap++) {
+            const double x = tap - (half - 1.0) - static_cast<double>(phase) / PHASES;
+            const double edge = x / half;
+            const double window = std::abs(edge) < 1.0 ? bessel_i0(beta * std::sqrt(1.0 - edge * edge)) * window_scale : 0.0;
+            const double angle = std::numbers::pi * cutoff * x;
+            filter[tap] = (std::abs(angle) < 1e-9 ? 1.0 : std::sin(angle) / angle) * window;
+            sum += filter[tap];
+        }
+        for (uint32_t tap = 0; tap < bank.taps; tap++)
+            filter[tap] /= sum;
     }
 
-    const uint32_t total_frames = logical.input_history.total_frames();
-    if (logical.input_history.read_offset_frames >= history_compact_threshold_frames
-        || logical.input_history.read_offset_frames >= (total_frames / 2)) {
-        logical.input_history.compact();
+    bank.coefficients.resize(PHASES * bank.taps);
+    bank.differences.resize(PHASES * bank.taps);
+    for (size_t i = 0; i < bank.coefficients.size(); i++) {
+        bank.coefficients[i] = static_cast<float>(phases[i]);
+        bank.differences[i] = static_cast<float>(phases[i + bank.taps] - phases[i]);
     }
+    return bank;
 }
 
-void trim_history(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical) {
-    if (!runtime.context) {
-        logical.input_history.clear();
-        return;
-    }
-
-    const int64_t delay = swr_get_delay(runtime.context, runtime.source_rate);
-    const uint32_t keep_frames = static_cast<uint32_t>(std::max<int64_t>(delay, 0)) + history_safety_margin_frames;
-    const uint32_t available_frames = logical.input_history.available_frames();
-
-    if (available_frames > keep_frames) {
-        logical.input_history.consume_frames(available_frames - keep_frames);
-        compact_history_if_needed(logical);
-    }
+const FilterBank &bank_for(const double step) {
+    static std::array<FilterBank, BANK_COUNT> banks;
+    static std::array<std::once_flag, BANK_COUNT> designed;
+    const double octaves = step > 1.0 ? std::log2(step) : 0.0;
+    const uint32_t index = std::min<uint32_t>(static_cast<uint32_t>(std::ceil(octaves * BANKS_PER_OCTAVE - 1e-6)), BANK_COUNT - 1);
+    std::call_once(designed[index], [index]() { banks[index] = design_bank(index); });
+    return banks[index];
 }
 
-bool replay_history(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical) {
-    logical.input_history.compact();
-
-    const uint32_t history_frames = logical.input_history.available_frames();
-    if (history_frames == 0) {
-        return true;
+void interpolate(const FilterBank &bank, const float *frames, const double fraction, float *output) {
+    const double phase = fraction * PHASES;
+    const uint32_t phase_index = std::min(static_cast<uint32_t>(phase), PHASES - 1);
+    const float between = static_cast<float>(phase - phase_index);
+    const float *const coefficients = bank.coefficients.data() + static_cast<size_t>(phase_index) * bank.taps;
+    const float *const differences = bank.differences.data() + static_cast<size_t>(phase_index) * bank.taps;
+#ifdef __ARM_NEON
+    float32x4_t left = vdupq_n_f32(0.0f);
+    float32x4_t right = vdupq_n_f32(0.0f);
+    const float32x4_t weight = vdupq_n_f32(between);
+    for (uint32_t tap = 0; tap < bank.taps; tap += 4) {
+        const float32x4_t filter = vfmaq_f32(vld1q_f32(coefficients + tap), vld1q_f32(differences + tap), weight);
+        const float32x4x2_t input = vld2q_f32(frames + tap * 2);
+        left = vfmaq_f32(left, input.val[0], filter);
+        right = vfmaq_f32(right, input.val[1], filter);
     }
-
-    const int out_samples = swr_get_out_samples(runtime.context, static_cast<int>(history_frames));
-    if (out_samples < 0) {
-        LOG_ERROR("Failed to query stereo rate resampler replay output size for {} history frames (error {}).",
-            history_frames, out_samples);
-        return false;
+    const float32x2_t left_sums = vadd_f32(vget_low_f32(left), vget_high_f32(left));
+    const float32x2_t right_sums = vadd_f32(vget_low_f32(right), vget_high_f32(right));
+    vst1_f32(output, vpadd_f32(left_sums, right_sums));
+#else
+    float left = 0.0f;
+    float right = 0.0f;
+    for (uint32_t tap = 0; tap < bank.taps; tap++) {
+        const float filter = coefficients[tap] + differences[tap] * between;
+        left += frames[tap * 2] * filter;
+        right += frames[tap * 2 + 1] * filter;
     }
-
-    runtime.scratch_buffer.resize(static_cast<size_t>(out_samples) * sizeof(float) * stereo_channels);
-
-    uint8_t *discard_output = runtime.scratch_buffer.empty() ? nullptr : runtime.scratch_buffer.data();
-    const uint8_t *history_input = logical.input_history.read_bytes();
-    const int result = swr_convert(runtime.context, &discard_output, out_samples, &history_input,
-        static_cast<int>(history_frames));
-    if (result < 0) {
-        LOG_ERROR("Failed to replay {} history frames into stereo rate resampler (error {}).",
-            history_frames, result);
-        return false;
-    }
-    return true;
+    output[0] = left;
+    output[1] = right;
+#endif
 }
 } // namespace
 
-void destroy_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime) {
-    if (runtime.context) {
-        swr_free(&runtime.context);
+void StereoRateResampler::start() {
+    // Silence comes before the sound
+    if (history.empty()) {
+        history.clear();
+        history.ensure_available_frames(MAX_HALF_TAPS);
+        position = MAX_HALF_TAPS;
     }
-
-    runtime.source_rate = 0;
-    runtime.dest_rate = 0;
-    runtime.scratch_buffer.clear();
 }
 
-bool ensure_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical,
-    const int source_rate, const int dest_rate) {
-    if (source_rate <= 0 || dest_rate <= 0) {
-        LOG_ERROR("Invalid stereo rate resampler configuration {} -> {} Hz.", source_rate, dest_rate);
-        return false;
-    }
+void StereoRateResampler::pass_through(const uint8_t *input, const uint32_t input_frames) {
+    if (!input || input_frames == 0)
+        return;
 
-    // A reset means the playback parameters moved, but the resampler only cares
-    // about the rates they resolve to. If neither changed, the filter bank would
-    // be rebuilt identically; only the history has to go.
-    const bool rates_changed = runtime.source_rate != source_rate || runtime.dest_rate != dest_rate;
-    if (!rates_changed && runtime.context) {
-        logical.needs_reset = false;
-        return true;
-    }
-
-    destroy_stereo_rate_resampler(runtime);
-    if (!create_stereo_rate_resampler(runtime, source_rate, dest_rate)) {
-        return false;
-    }
-
-    if (!replay_history(runtime, logical)) {
-        destroy_stereo_rate_resampler(runtime);
-        return false;
-    }
-
-    logical.needs_reset = false;
-    return true;
+    start();
+    const uint32_t kept = std::min(input_frames, MAX_HALF_TAPS);
+    history.append_bytes(input + static_cast<size_t>(input_frames - kept) * sizeof(float) * 2, kept);
+    history.consume_frames(kept);
+    history.compact();
+    position = MAX_HALF_TAPS;
 }
 
-uint32_t process_stereo_rate_resampler(StereoRateResamplerRuntimeState &runtime, StereoRateResamplerLogicalState &logical,
-    const uint8_t *input, const uint32_t input_frames, PCMFrameQueue &output) {
-    if (!input || input_frames == 0 || !runtime.context) {
+uint32_t StereoRateResampler::process(const uint8_t *input, const uint32_t input_frames, const double source_rate, const double dest_rate, PCMFrameQueue &output) {
+    if (!input || input_frames == 0 || !(dest_rate > 0.0) || !std::isfinite(source_rate))
         return 0;
+
+    start();
+    active = true;
+    history.append_bytes(input, input_frames);
+
+    const double step = std::clamp(source_rate / dest_rate, MIN_STEP, MAX_STEP);
+    const FilterBank &bank = bank_for(step);
+    const uint32_t half_taps = bank.taps / 2;
+    const uint32_t available = history.available_frames();
+    const float *const frames = reinterpret_cast<const float *>(history.read_bytes());
+
+    // A frame is made from as many of those after it as before it
+    uint32_t produced = 0;
+    if (position + half_taps < available) {
+        const uint32_t room = static_cast<uint32_t>((available - half_taps - position) / step) + 2;
+        const size_t old_samples = output.samples.size();
+        output.samples.resize(old_samples + static_cast<size_t>(room) * 2);
+        float *destination = output.samples.data() + old_samples;
+        while (produced < room) {
+            const uint32_t frame = static_cast<uint32_t>(position);
+            if (frame + half_taps >= available)
+                break;
+            interpolate(bank, frames + static_cast<size_t>(frame + 1 - half_taps) * 2, position - frame, destination);
+            destination += 2;
+            position += step;
+            produced++;
+        }
+        output.samples.resize(old_samples + static_cast<size_t>(produced) * 2);
     }
 
-    const int out_samples = swr_get_out_samples(runtime.context, static_cast<int>(input_frames));
-    if (out_samples < 0) {
-        LOG_ERROR("Failed to query stereo rate resampler output size for {} input frames (error {}).",
-            input_frames, out_samples);
-        return 0;
-    }
+    const uint32_t next_frame = static_cast<uint32_t>(position);
+    const uint32_t unused = std::min(next_frame > MAX_HALF_TAPS ? next_frame - MAX_HALF_TAPS : 0, available);
+    history.consume_frames(unused);
+    history.compact();
+    position -= unused;
 
-    const size_t old_samples = output.samples.size();
-    output.samples.resize(old_samples + static_cast<size_t>(out_samples) * stereo_channels);
-
-    uint8_t *output_bytes = reinterpret_cast<uint8_t *>(output.samples.data() + old_samples);
-    const uint8_t *input_bytes = input;
-    const int produced_samples = swr_convert(runtime.context, &output_bytes, out_samples, &input_bytes,
-        static_cast<int>(input_frames));
-
-    if (produced_samples < 0) {
-        LOG_ERROR("Stereo rate resampler failed while converting {} input frames (error {}).",
-            input_frames, produced_samples);
-        output.samples.resize(old_samples);
-        return 0;
-    }
-
-    output.samples.resize(old_samples + static_cast<size_t>(produced_samples) * stereo_channels);
-
-    logical.input_history.append_bytes(input, input_frames);
-    trim_history(runtime, logical);
-
-    return static_cast<uint32_t>(produced_samples);
+    return produced;
 }
 
 } // namespace ngs
