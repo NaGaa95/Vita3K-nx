@@ -19,11 +19,15 @@
 
 #include <SDL3/SDL_audio.h>
 #include <audio/state.h>
+#include <cpu/state.h>
+#include <kernel/state.h>
 #include <util/tracy.h>
 
 #define PORT_ID 0
 
 TRACY_MODULE_NAME(SceAudioIn);
+
+DECL_EXPORT(int, sceKernelDelayThread, SceUInt delay);
 
 enum SceAudioInPortType {
     SCE_AUDIO_IN_PORT_TYPE_VOICE = 0,
@@ -103,7 +107,20 @@ EXPORT(int, sceAudioInGetStatus, int select) {
     if (select != SCE_AUDIO_IN_GETSTATUS_MUTE) {
         return RET_ERROR(SCE_AUDIO_IN_ERROR_INVALID_PARAMETER);
     }
-    return emuenv.audio.in_port.running ? 0 : 1;
+    if (emuenv.audio.in_port.running)
+        return 0;
+
+#ifdef __SWITCH__
+    // The microphone thread of LittleBigPlanet asks until it is not muted, without a rest: it took a whole core
+    static thread_local uint64_t last_call = 0;
+    static thread_local int repeats = 0;
+    const uint64_t call = emuenv.kernel.get_thread(thread_id)->cpu->import_serial.load(std::memory_order_relaxed);
+    repeats = call == last_call + 1 ? repeats + 1 : 0;
+    last_call = call;
+    if (repeats >= 100)
+        CALL_EXPORT(sceKernelDelayThread, 5000);
+#endif
+    return 1;
 }
 
 EXPORT(int, sceAudioInInput, int port, void *destPtr) {
