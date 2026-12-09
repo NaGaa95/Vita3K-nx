@@ -182,6 +182,8 @@ public:
     // Pulses bits of an event the kernel made, which aren't limited to the user defined ones, and
     // notifies the registered callbacks with notify_arg
     void pulse_and_notify(SceUInt32 pattern, SceInt32 notify_arg);
+    // The same without the callbacks
+    void pulse(SceUInt32 pattern);
 };
 
 using SimpleEventRef = Ref<SimpleEvent>;

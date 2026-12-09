@@ -419,6 +419,12 @@ void SimpleEvent::pulse_and_notify(SceUInt32 pattern, SceInt32 notify_arg) {
     notify_event_callbacks(guard, notify_arg);
 }
 
+void SimpleEvent::pulse(SceUInt32 pattern) {
+    const std::lock_guard<std::mutex> guard(mutex);
+    if (!deleted)
+        fire(pattern, 0, false, nullptr);
+}
+
 SceInt32 Event::set_system_event(SceUInt32 event, SceUInt64 user_data) {
     std::unique_lock<std::mutex> guard(mutex);
     if (deleted)

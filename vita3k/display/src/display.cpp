@@ -134,8 +134,12 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
 
             // Wakes the display waits and notifies the vblank start callbacks
             // they follow the emulated vblank rate, this is what lets an app run above 60 FPS
-            if (const SimpleEventRef event = emuenv.kernel.kernel_objects.find<SimpleEvent>(display.vblank_event))
-                event->pulse_and_notify(VBLANK_EVENT_BIT, 0);
+            if (const SimpleEventRef event = emuenv.kernel.kernel_objects.find<SimpleEvent>(display.vblank_event)) {
+                if (native_vblank || !display.keep_60hz)
+                    event->pulse_and_notify(VBLANK_EVENT_BIT, 0);
+                else
+                    event->pulse(VBLANK_EVENT_BIT);
+            }
         }
         const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         const int64_t period = vblank_period_ns(display, rate);
@@ -219,4 +223,5 @@ void DisplayState::deinit(KernelState &kernel) {
 
     vblank_rate = 60;
     rest_in_videos = true;
+    keep_60hz = false;
 }

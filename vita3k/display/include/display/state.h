@@ -76,6 +76,9 @@ struct DisplayState {
     std::atomic<uint64_t> last_video_decode_us{ 0 };
     // Off for a game whose videos keep to the clock by themselves
     std::atomic<bool> rest_in_videos{ true };
+    // For a game that counts its time in 60ths of a second: with a faster vblank, each of its frames lasts one,
+    // whatever number of vblanks it waits for, and its vblank callbacks still come 60 times a second
+    std::atomic<bool> keep_60hz{ false };
 
     void deinit(KernelState &kernel);
 };

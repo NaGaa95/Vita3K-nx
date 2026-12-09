@@ -34,6 +34,8 @@ static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, SceUInt32 vc
     if (vcount < 1 || vcount > 0xFFFF)
         return SCE_DISPLAY_ERROR_INVALID_VALUE;
     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    if (const int rate = emuenv.display.active_vblank_rate; is_since_setbuf && rate > 60 && emuenv.display.keep_60hz)
+        vcount = rate / 60;
 
     // A wait for the set framebuffer ends vcount - 1 vblanks after the one the framebuffer is shown from
     const SceInt32 result = is_since_setbuf
