@@ -4746,6 +4746,42 @@ EXPORT(int, sceGxmSetUniformDataF, void *uniformBuffer, const SceGxmProgramParam
     return 0;
 }
 
+// sceGxmSetUniformDataF for floats that follow each other: not for an array of float3, whose elements take 16 bytes
+static bool set_float_uniform(CPUState &cpu) {
+    uint8_t *const buffer = Ptr<uint8_t>(cpu.get_reg(0)).get(cpu.mem);
+    const auto *const parameter = Ptr<const SceGxmProgramParameter>(cpu.get_reg(1)).get(cpu.mem);
+    const uint32_t first = cpu.get_reg(2);
+    const uint32_t count = cpu.get_reg(3);
+    const void *const source = Ptr<const Ptr<const void>>(cpu.get_sp()).get(cpu.mem)->get(cpu.mem);
+    if (!buffer || !parameter || !source || parameter->category != SCE_GXM_PARAMETER_CATEGORY_UNIFORM || parameter->type != SCE_GXM_PARAMETER_TYPE_F32)
+        return false;
+    const uint32_t components = parameter->component_count;
+    const uint32_t array_size = std::max<uint32_t>(parameter->array_size, 1);
+    if (components == 0 || components > 4 || (components == 3 && array_size > 1) || uint64_t(first) + count > uint64_t(components) * array_size)
+        return false;
+    memcpy(buffer + (parameter->resource_index + first) * sizeof(float), source, count * sizeof(float));
+    cpu.set_reg(0, 0);
+    return true;
+}
+
+// Some games call these tens of thousands of times a frame
+bool call_light_gxm_import(CPUState &cpu, uint32_t nid) {
+    switch (nid) {
+    case 0x65DD0C84: // sceGxmSetUniformDataF
+        return set_float_uniform(cpu);
+    case 0xDBA8D061: // sceGxmProgramParameterGetArraySize
+    case 0xBD2998D1: { // sceGxmProgramParameterGetComponentCount
+        const auto *const parameter = Ptr<const SceGxmProgramParameter>(cpu.get_reg(0)).get(cpu.mem);
+        if (!parameter)
+            return false;
+        cpu.set_reg(0, nid == 0xDBA8D061 ? parameter->array_size : parameter->component_count);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 EXPORT(int, sceGxmSetUserMarker) {
     TRACY_FUNC(sceGxmSetUserMarker);
     return UNIMPLEMENTED();

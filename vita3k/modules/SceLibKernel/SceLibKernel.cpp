@@ -1644,7 +1644,7 @@ bool call_light_import(ThreadState &thread, uint32_t nid) {
         cpu.set_reg(0, static_cast<uint32_t>(thread.tls_slot(TLS_THREAD_ID)));
         return true;
     default:
-        return false;
+        return call_light_gxm_import(cpu, nid);
     }
 }
 
