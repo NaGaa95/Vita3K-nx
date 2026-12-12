@@ -25,5 +25,5 @@
 // leads to. VISTA_BETA: a beta's build number (its rNNN), 0 for the release
 // itself. A beta counts as older than the release it leads to, so its testers
 // are told when that release comes out.
-#define VISTA_VERSION "1.0.0-rc11"
+#define VISTA_VERSION "1.0.0-rc12"
 #define VISTA_BETA 0
