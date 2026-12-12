@@ -52,11 +52,16 @@ constexpr const char *RELEASE_BASE = "https://github.com/aks796/Vista/releases";
 constexpr const char *XENOSPHERE_IDS = "https://raw.githubusercontent.com/aks796/xenosphere/main/tools/package3_ids.json";
 constexpr const char *PACKAGE3 = "sdmc:/atmosphere/package3";
 
-// The public half of Vista's update key (Ed25519). The private half signs
-// each release's vista.nro (switch32/sign_update.sh) and never leaves the
-// computer it was made on.
-constexpr uint8_t UPDATE_KEY[32] = { 0xc8, 0xe4, 0xd0, 0x16, 0xca, 0xb9, 0x7b, 0x6a, 0x2a, 0x21, 0xb5, 0x83, 0x02, 0x01, 0x02, 0xbe,
-    0x0a, 0x18, 0xbf, 0x48, 0x28, 0x73, 0x20, 0xcb, 0xa7, 0xff, 0xaa, 0xd5, 0x06, 0xca, 0x18, 0x08 };
+// The public halves of the keys that sign Vista's releases (Ed25519), one for
+// each person who makes them: an update signed with any of them installs. The
+// private half signs a release's vista.nro (switch32/sign_update.sh) and never
+// leaves the computer it was made on. A Vista only knows the keys it was built
+// with, so a new key's first release is signed with an older one.
+constexpr uint8_t UPDATE_KEYS[][32] = {
+    // aks796
+    { 0xc8, 0xe4, 0xd0, 0x16, 0xca, 0xb9, 0x7b, 0x6a, 0x2a, 0x21, 0xb5, 0x83, 0x02, 0x01, 0x02, 0xbe,
+        0x0a, 0x18, 0xbf, 0x48, 0x28, 0x73, 0x20, 0xcb, 0xa7, 0xff, 0xaa, 0xd5, 0x06, 0xca, 0x18, 0x08 },
+};
 
 struct Version {
     int part[3] = {};
@@ -379,12 +384,15 @@ bool verify_signature(const std::string &file, Signed &out, std::string &why) {
         why = "its signature is not readable";
         return false;
     }
-    EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, UPDATE_KEY, sizeof(UPDATE_KEY));
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    const bool good = key && ctx && EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) == 1
-        && EVP_DigestVerify(ctx, signature.data(), signature.size(), reinterpret_cast<const unsigned char *>(message.data()), message.size()) == 1;
-    EVP_MD_CTX_free(ctx);
-    EVP_PKEY_free(key);
+    const bool good = std::any_of(std::begin(UPDATE_KEYS), std::end(UPDATE_KEYS), [&](const uint8_t (&update_key)[32]) {
+        EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, update_key, sizeof(update_key));
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        const bool signed_with_it = key && ctx && EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) == 1
+            && EVP_DigestVerify(ctx, signature.data(), signature.size(), reinterpret_cast<const unsigned char *>(message.data()), message.size()) == 1;
+        EVP_MD_CTX_free(ctx);
+        EVP_PKEY_free(key);
+        return signed_with_it;
+    });
     if (!good) {
         why = "it is not signed with Vista's key";
         return false;

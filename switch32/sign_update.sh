@@ -9,9 +9,9 @@
 # The version defaults to VISTA_VERSION in vita3k/switch/vista_version.h and
 # must match the release's tag (without its v). The private key is
 # $VISTA_UPDATE_KEY, by default ~/.config/vista/update-ed25519.pem: keep it
-# off GitHub and backed up. Its public half is UPDATE_KEY in
-# vita3k/switch/switch_update.cpp; with another key, Vistas already out there
-# refuse the update.
+# off GitHub and backed up. Everyone who makes releases has their own, and its
+# public half is in UPDATE_KEYS in vita3k/switch/switch_update.cpp. A Vista
+# built before a key was added there refuses what that key signs.
 #
 # The file: four lines signed (Ed25519), then the signature in hex:
 #   Vista update
@@ -41,6 +41,14 @@ openssl=openssl
 for o in /opt/homebrew/bin/openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
   [ -x "$o" ] && { openssl=$o; break; }
 done
+
+# Only a key Vista knows.
+public=$("$openssl" pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')
+known=$(sed -n '/ UPDATE_KEYS\[/,/^};/p' "$here/vita3k/switch/switch_update.cpp" | grep -o '0x[0-9a-f][0-9a-f]' | sed 's/^0x//' | tr -d '\n')
+case "$known" in
+  *"$public"*) ;;
+  *) echo "$key is not one of UPDATE_KEYS in vita3k/switch/switch_update.cpp: Vista would refuse the update" >&2; exit 1 ;;
+esac
 
 size=$(wc -c < "$nro" | tr -d ' ')
 sha=$("$openssl" dgst -sha256 -r "$nro" | cut -d' ' -f1)
