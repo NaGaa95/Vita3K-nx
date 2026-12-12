@@ -62,6 +62,7 @@ constexpr const char *JSTARS_VICTORY_VS = "OpVita";
 constexpr const char *HYPERDEVOTION_NOIRE = "VitaMain";
 constexpr const char *SENRAN_KAGURA_SV = "kaguraSV";
 constexpr const char *SOUL_SACRIFICE = "efg";
+constexpr const char *AW_VS_SAO = "rek_psp2"; // rek_psp2_release
 
 // clang-format off
 constexpr GuestCodeFix fixes[] = {
@@ -291,6 +292,31 @@ bool patch_dt_load(MemState &mem, Address movw_at, Address movt_at, Address vmov
     return write_guest_code(mem, movw_at, low.data(), sizeof(low))
         && write_guest_code(mem, movt_at, high.data(), sizeof(high))
         && write_guest_code(mem, vmov_at, vldr.data(), sizeof(vldr));
+}
+
+// Whether the ARM instruction at address is an unconditional movw (top = false) or movt (top = true) into reg
+bool is_arm_mov(const MemState &mem, Address address, bool top, uint32_t reg) {
+    const uint32_t code = *Ptr<const uint32_t>(address).get(mem);
+    return (code & 0xFFF0F000u) == ((top ? 0xE3400000u : 0xE3000000u) | reg << 12);
+}
+
+// The 32 bits that an ARM movw and a movt load
+uint32_t arm_mov_value(const MemState &mem, Address low, Address high) {
+    const auto immediate = [&mem](Address address) {
+        const uint32_t code = *Ptr<const uint32_t>(address).get(mem);
+        return (code >> 4 & 0xF000u) | (code & 0xFFFu);
+    };
+    return immediate(low) | immediate(high) << 16;
+}
+
+// Encodes an unconditional ARM movw (top = false) or movt (top = true) into reg
+uint32_t arm_mov(bool top, uint32_t reg, uint32_t value) {
+    return (top ? 0xE3400000u : 0xE3000000u) | (value & 0xF000u) << 4 | (reg & 0xFu) << 12 | (value & 0xFFFu);
+}
+
+// ARM code that calls code through ip: movw ip; movt ip; blx ip
+std::array<uint32_t, 3> arm_call_code(Address target) {
+    return { arm_mov(false, 12, target & 0xFFFF), arm_mov(true, 12, target >> 16), 0xE12FFF3Cu };
 }
 
 // Disney Epic Mickey 2 caps itself to 30 fps through NiApplication::SetMaxFrameRate(30.0f), which stores 1/fps in
@@ -2098,6 +2124,78 @@ void find_soul_sacrifice_frame_rate(EmuEnvState &emuenv, const SceKernelModuleIn
     LOG_INFO("{}: Soul Sacrifice Delta 60 fps with the vblank above 60 Hz (guest code fix at 0x{:08X})", module.module_name, loop);
 }
 
+// Accel World vs. Sword Art Online (rek_psp2_release, ARM code) steps its game with the measured frame time: the
+// per-frame driver times update + render with sceKernelGetProcessTimeWide and passes the (smoothed) time of the
+// previous frame as dt to every subsystem, whose per-30-fps-frame data is scaled by dt * 30. But it clamps that
+// frame time to [1/30, 1/15] s (two floats it loads by address), so with the display callback's two vblanks at
+// 120 Hz every 1/60 s frame still advanced the game by 1/30 s: twice the speed. The clamp now reads its minimum
+// from a variable that a hook at the top of the driver (in place of its load of the input manager pointer) sets
+// to one frame of the vblank (2 vblanks: 1/60 s at 120 Hz) when the vblank is above 60 Hz, and back to 1/30 s
+// otherwise. Found by its instructions alone, for every region's build (checked on the EU 1.00, PCSB01101).
+struct {
+    Address input = 0; // global pointer the driver loaded into r0 for its input update
+    Address min_frame = 0; // guest float the frame-time clamp reads its minimum from
+    std::atomic<bool> fast{ false };
+} aw_sao;
+
+void find_aw_sao_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    aw_sao.input = 0;
+    aw_sao.min_frame = 0;
+    aw_sao.fast.store(false, std::memory_order_relaxed);
+
+    MemState &mem = emuenv.mem;
+    const auto find_one = [&](std::string_view pattern) {
+        const std::vector<Address> sites = find_code(mem, module, parse_bytes(pattern));
+        return sites.size() == 1 ? sites.front() : 0;
+    };
+    // Per-frame driver: push {r4,r6,r7,lr}; vpush {s16-s19}; movw/movt r1,..; ldr r1,[r1]; mov r4,r0; mov r0,r1; bl ..;
+    // movw/movt r0,input; ldr r0,[r0]; bl input_update; movw/movt r0,..; ldr r0,[r0]; ldr r0,[r0]; bl ..;
+    // blx GetProcessTimeWide; ldrd r2,r3,[r4,#frame_time]
+    const Address frame = find_one(
+        "D0 40 2D E9 04 8A 2D ED ?? ?? ?? E3 ?? ?? ?? E3 00 10 91 E5 00 40 A0 E1 01 00 A0 E1 ?? ?? ?? EB "
+        "?? ?? ?? E3 ?? ?? ?? E3 00 00 90 E5 ?? ?? ?? EB ?? ?? ?? E3 ?? ?? ?? E3 00 00 90 E5 00 00 90 E5 ?? ?? ?? EB "
+        "?? ?? ?? ?? ?? 20 C4 E1");
+    // Its frame-time clamp: movw r0,max; vstr s18,[r4,#dt]; movt r0,max; vldr s1,[r0]; movw/movt r0,min; vldr s2,[r0];
+    // vcmp.f32 s0,s1; vmrs; vcmp.f32 s0,s2; vmovgt.f32 s0,s1; vmrs; mov r0,#0; vmovlt.f32 s0,s2
+    const Address clamp = find_one(
+        "?? ?? ?? E3 ?? 9A 84 ED ?? ?? ?? E3 00 0A D0 ED ?? ?? ?? E3 ?? ?? ?? E3 00 1A 90 ED "
+        "60 0A B4 EE 10 FA F1 EE 41 0A B4 EE 60 0A B0 CE 10 FA F1 EE 00 00 A0 E3 41 0A B0 BE");
+    if (!frame || !clamp || clamp <= frame || clamp - frame > 0x1000)
+        return;
+
+    const Address hook = frame + 32;
+    constexpr uint32_t ldr_r0_r0 = 0xE5900000u; // ldr r0,[r0]
+    if (!is_arm_mov(mem, hook, false, 0) || !is_arm_mov(mem, hook + 4, true, 0)
+        || *Ptr<const uint32_t>(hook + 8).get(mem) != ldr_r0_r0
+        || !is_arm_mov(mem, clamp, false, 0) || !is_arm_mov(mem, clamp + 8, true, 0)
+        || !is_arm_mov(mem, clamp + 16, false, 0) || !is_arm_mov(mem, clamp + 20, true, 0))
+        return;
+    const Address input = arm_mov_value(mem, hook, hook + 4);
+    const Address max_frame = arm_mov_value(mem, clamp, clamp + 8);
+    const Address min_frame = arm_mov_value(mem, clamp + 16, clamp + 20);
+    if (!is_valid_addr_range_size(mem, input, sizeof(Address))
+        || !is_valid_addr_range_size(mem, max_frame, sizeof(uint32_t))
+        || !is_valid_addr_range_size(mem, min_frame, sizeof(uint32_t))
+        || *Ptr<const uint32_t>(max_frame).get(mem) != float_bits(1.f / 15.f)
+        || *Ptr<const uint32_t>(min_frame).get(mem) != float_bits(1.f / 30.f))
+        return;
+
+    const Address stub = create_hle_stub(mem, 0x3A7E5B11, "awSaoSyncRate");
+    const Address variable = stub ? alloc(mem, sizeof(float), "awSaoMinFrameTime") : 0;
+    if (!variable)
+        return;
+    *Ptr<float>(variable).get(mem) = 1.f / 30.f;
+    const std::array<uint32_t, 2> load = { arm_mov(false, 0, variable & 0xFFFF), arm_mov(true, 0, variable >> 16) };
+    const auto call = arm_call_code(stub);
+    if (!write_guest_code(mem, clamp + 16, load.data(), sizeof(load)) || !write_guest_code(mem, hook, call.data(), sizeof(call)))
+        return;
+
+    aw_sao.input = input;
+    aw_sao.min_frame = variable;
+    LOG_INFO("{}: Accel World vs. Sword Art Online 60 fps with the vblank above 60 Hz (guest code fix at 0x{:08X}, 0x{:08X})",
+        module.module_name, hook, clamp + 16);
+}
+
 } // namespace
 
 EXPORT(Address, epicMickeyPhysicsWorld) {
@@ -2584,6 +2682,17 @@ EXPORT(int32_t, noireScriptVmSteps, Address vm) {
     return steps;
 }
 
+EXPORT(Address, awSaoSyncRate) {
+    MemState &mem = emuenv.mem;
+    const int rate = emuenv.display.active_vblank_rate.load(std::memory_order_relaxed);
+    const bool fast = rate > 60;
+    // The game shows a frame every 2 vblanks: its shortest frame is 2/rate (1/60 s at 120 Hz), 1/30 s at 60 Hz
+    *Ptr<float>(aw_sao.min_frame).get(mem) = fast ? 2.f / static_cast<float>(rate) : 1.f / 30.f;
+    if (fast != aw_sao.fast.exchange(fast, std::memory_order_relaxed))
+        LOG_INFO("Accel World vs. Sword Art Online: {} fps", fast ? rate / 2 : 30);
+    return *Ptr<const Address>(aw_sao.input).get(mem);
+}
+
 EXPORT(Address, soulSacrificeFrameTimer) {
     MemState &mem = emuenv.mem;
     const Address holder = *Ptr<const Address>(soul_sacrifice.holder).get(mem);
@@ -2626,6 +2735,8 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         find_hyperdevotion_noire_frame_rate(emuenv, module);
     if (is_module(module, SOUL_SACRIFICE))
         find_soul_sacrifice_frame_rate(emuenv, module);
+    if (is_module(module, AW_VS_SAO))
+        find_aw_sao_frame_rate(emuenv, module);
     if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
         find_ratchet_ticks(emuenv, module);
     // Jak 2 and 3 measure their frames against the vblank

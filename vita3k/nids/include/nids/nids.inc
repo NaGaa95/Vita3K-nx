@@ -1601,6 +1601,7 @@ NID(sceGpuSignalWait, 0x05BCE11C)
 NID(sceGpuSignalWaitLockup, 0xE0DECA6E)
 NID(sceGpuUnregisterSalvage, 0x807202B7)
 // Not from the Vita: for the code that modules/guest_code_fixes.cpp changes
+NID(awSaoSyncRate, 0x3A7E5B11)
 NID(deadNationSyncRate, 0xD41E7A53)
 NID(epicMickeyPhysicsWorld, 0xA73D9E21)
 NID(epicMickeySetMaxFrameRate, 0xB5060527)
