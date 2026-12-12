@@ -453,6 +453,24 @@ void main() {
         source.replace(source.find("WORD"), 4, i == 0 ? "x" : "y");
         loaded &= load_builtin(word_copy_fragment[i], fmt::format("word_copy_{}.frag", i), source, DkStage_Fragment);
     }
+    // Square swizzled P8 images store the y bits in the even positions and x in the odd ones.
+    static const char *const p8_source = R"(#version 460
+layout(std430, binding = 0) readonly buffer Palette { uint colors[256]; };
+layout(std430, binding = 1) readonly buffer Indices { uint indices[]; };
+layout(location = 0) out uint color;
+void main() {
+    uvec2 p = uvec2(gl_FragCoord.xy);
+    p = (p | (p << 8u)) & 0x00ff00ffu;
+    p = (p | (p << 4u)) & 0x0f0f0f0fu;
+    p = (p | (p << 2u)) & 0x33333333u;
+    p = (p | (p << 1u)) & 0x55555555u;
+    uint address = (p.x << 1u) | p.y;
+    uint index = (indices[address >> 2u] >> ((address & 3u) * 8u)) & 255u;
+    color = colors[index];
+}
+)";
+    // The CPU conversion remains available if this optional shader fails to compile.
+    load_builtin(p8_fragment, "p8.frag", p8_source, DkStage_Fragment);
     return load_builtin(mask_test_shader, "mask_test.frag", mask_test_source, DkStage_Fragment) && loaded;
 }
 

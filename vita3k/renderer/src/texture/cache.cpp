@@ -473,6 +473,9 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
     }
 #endif
 
+    if (!export_textures && upload_texture_direct(gxm_texture, mem))
+        return;
+
     const Ptr<uint8_t> data(gxm_texture.data_addr << 2);
     uint8_t *texture_data = data.get(mem);
 

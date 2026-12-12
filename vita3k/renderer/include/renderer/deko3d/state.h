@@ -252,6 +252,9 @@ struct DKState : public renderer::State {
         draw_barrier(pre_cmd, pre_order);
     }
 
+    // Fullscreen pass writing raw 32-bit words before the scene draws.
+    void bind_word_copy(const Image &destination, uint32_t mip, const DkShader &fragment);
+
     // gives both lists to the queue without submitting them, and starts new ones
     void queue_commands();
     void bind_descriptor_tables();

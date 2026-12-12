@@ -157,6 +157,7 @@ public:
     // copy one 32-bit word of the texels of a 64-bit surface
     Shader word_copy_vertex;
     std::array<Shader, 2> word_copy_fragment;
+    Shader p8_fragment;
 
 private:
     struct Job;

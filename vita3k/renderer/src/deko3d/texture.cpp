@@ -20,6 +20,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <mem/functions.h>
 #include <renderer/functions.h>
 #include <util/align.h>
 #include <util/log.h>
@@ -212,18 +213,26 @@ void DKTextureCache::select(size_t index, const SceGxmTexture &texture) {
     current_texture = &textures[index];
 }
 
-void DKTextureCache::create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle) {
+void DKTextureCache::create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle, uint32_t flags) {
     Image &image = current_texture->image;
     // the draws recorded so far can still read the old one
     state.destroy_image(image);
     current_texture->swizzle = swizzle;
 
-    if (!state.create_image(image, format, width, height, 0, mip_count, is_cube))
+    if (!state.create_image(image, format, width, height, flags, mip_count, is_cube))
         return;
 
     DkImageView view = image.view();
     std::copy(swizzle.begin(), swizzle.end(), view.swizzle);
     image.slot = state.allocate_image_slot(view);
+}
+
+// Small images are cheaper to convert on the CPU. Rectangles have a different
+// swizzle above the last bit shared by the two coordinates.
+static bool can_decode_p8(const SceGxmTexture &texture) {
+    return texture.texture_type() == SCE_GXM_TEXTURE_SWIZZLED
+        && gxm::get_base_format(gxm::get_format(texture)) == SCE_GXM_TEXTURE_BASE_FORMAT_P8
+        && gxm::get_width(texture) >= 256 && gxm::get_width(texture) == gxm::get_height(texture);
 }
 
 void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
@@ -247,10 +256,51 @@ void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         // formats without an sRGB sibling stay linear
         dk_format = linear_to_srgb(dk_format);
 
-    create_texture_image(dk_format, width, height, mip_count, is_cube, texture::translate_swizzle(format));
+    const uint32_t flags = can_decode_p8(gxm_texture) ? DkImageFlags_UsageRender : 0;
+    create_texture_image(dk_format, width, height, mip_count, is_cube, texture::translate_swizzle(format), flags);
 
     if (!gxm_texture.normalize_mode)
         LOG_ERROR("Unhandled unnormalized texture, please report it to the developers");
+}
+
+bool DKTextureCache::upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) {
+    if (!can_decode_p8(texture) || state.shader_cache.p8_fragment.status.load() != ShaderStatus::Ready)
+        return false;
+
+    // PlayStation All-Stars animates a 2048-square paletted texture. Keep one
+    // snapshot of the indices and palette for all levels, then expand directly
+    // into the sampled image so the normal mip and filter settings still apply.
+    const Image &image = current_texture->image;
+    const uint32_t bytes = renderer::texture::texture_source_size(texture);
+    constexpr uint32_t palette_bytes = 256 * sizeof(uint32_t);
+    auto &staging = state.rings[RING_STAGING];
+    if (!image || bytes == 0 || bytes + palette_bytes > staging.size() / 2
+        || !is_valid_addr_range_size(mem, texture.data_addr << 2, bytes)
+        || !is_valid_addr_range_size(mem, texture.palette_addr << 6, palette_bytes))
+        return false;
+
+    DkGpuAddr address;
+    uint8_t *const snapshot = staging.allocate(palette_bytes + bytes, address);
+    if (!snapshot)
+        return false;
+    memcpy(snapshot, renderer::texture::get_texture_palette(texture, mem), palette_bytes);
+    memcpy(snapshot + palette_bytes, Ptr<const uint8_t>(texture.data_addr << 2).get(mem), bytes);
+
+    const DkCmdBuf cmd = state.pre_cmd;
+    state.pre_draw_barrier();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Shader);
+    uint32_t offset = palette_bytes;
+    for (uint32_t mip = 0; mip < image.mip_levels; ++mip) {
+        const uint32_t side = image.width >> mip;
+        const uint32_t size = align(side * side, 4u);
+        state.bind_word_copy(image, mip, state.shader_cache.p8_fragment.handle);
+        const DkBufExtents buffers[] = { { address, palette_bytes }, { address + offset, size } };
+        dkCmdBufBindStorageBuffers(cmd, DkStage_Fragment, 0, buffers, 2);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        offset += size;
+    }
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    return true;
 }
 
 void DKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height,

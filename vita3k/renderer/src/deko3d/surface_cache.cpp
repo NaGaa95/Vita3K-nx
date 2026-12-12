@@ -89,20 +89,20 @@ void DKSurfaceCache::clear_color_image(const Image &image) {
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {
-    const DkCmdBuf cmd = state.pre_cmd;
-    const uint32_t source_slot = retrieve_alternate_view(info, DkImageFormat_RG32_Uint, rgba_mapping);
-    state.pre_draw_barrier();
-    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
-
+void DKState::bind_word_copy(const Image &destination, const uint32_t mip, const DkShader &fragment) {
+    const DkCmdBuf cmd = pre_cmd;
+    const uint32_t width = destination.width >> mip;
+    const uint32_t height = destination.height >> mip;
     DkImageView view = destination.view();
     view.format = DkImageFormat_R32_Uint;
+    view.mipLevelOffset = static_cast<uint8_t>(mip);
+    view.mipLevelCount = 1;
     dkCmdBufBindRenderTarget(cmd, &view, nullptr);
-    const DkViewport viewport{ 0.0f, 0.0f, static_cast<float>(destination.width), static_cast<float>(destination.height), 0.0f, 1.0f };
+    const DkViewport viewport{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
     dkCmdBufSetViewports(cmd, 0, &viewport, 1);
     const DkViewportSwizzle swizzle{ DkSwizzle_PositiveX, DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW };
     dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
-    const DkScissor whole{ 0, 0, destination.width, destination.height };
+    const DkScissor whole{ 0, 0, width, height };
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
 
     DkRasterizerState rasterizer;
@@ -123,10 +123,18 @@ void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destina
     dkCmdBufBindDepthStencilState(cmd, &depth_stencil);
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
 
-    const DkShader *const shaders[2] = { &state.shader_cache.word_copy_vertex.handle, &state.shader_cache.word_copy_fragment[word].handle };
+    const DkShader *const shaders[2] = { &shader_cache.word_copy_vertex.handle, &fragment };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
     const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
     dkCmdBufReplayCmds(cmd, clip_words, 2);
+}
+
+void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {
+    const DkCmdBuf cmd = state.pre_cmd;
+    const uint32_t source_slot = retrieve_alternate_view(info, DkImageFormat_RG32_Uint, rgba_mapping);
+    state.pre_draw_barrier();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    state.bind_word_copy(destination, 0, state.shader_cache.word_copy_fragment[word].handle);
     const DkResHandle source = dkMakeTextureHandle(source_slot, NEAREST_SAMPLER_SLOT);
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &source, 1);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);

@@ -113,6 +113,7 @@ struct DKTextureCache : public TextureCache {
     bool init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id);
     void select(size_t index, const SceGxmTexture &texture) override;
     void configure_texture(const SceGxmTexture &texture) override;
+    bool upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) override;
     void upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, uint32_t mip_index, const void *pixels, int face, uint32_t pixels_per_stride) override;
     void upload_done() override;
 
@@ -129,7 +130,7 @@ struct DKTextureCache : public TextureCache {
     void cleanup();
 
 private:
-    void create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle);
+    void create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle, uint32_t flags = 0);
 };
 
 // Guest memory mapped for the GPU. With a block, its pages are imported and read without a copy.
