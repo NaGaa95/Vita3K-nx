@@ -70,6 +70,7 @@ struct VoiceScheduler {
     std::recursive_mutex mutex;
     std::condition_variable_any condvar;
     bool is_updating = false;
+    SceUID updating_thread = 0;
     bool hw_was_active = false;
     std::unique_ptr<SchedulerScratch> scratch;
 

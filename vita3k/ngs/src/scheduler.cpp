@@ -512,6 +512,7 @@ bool VoiceScheduler::off(const MemState &mem, Voice *voice) {
 void VoiceScheduler::update(KernelState &kern, MemState &mem, const SceUID thread_id) {
     std::unique_lock<std::recursive_mutex> scheduler_lock(mutex);
     is_updating = true;
+    updating_thread = thread_id;
 
     if (!scratch)
         scratch = std::make_unique<SchedulerScratch>();
@@ -967,11 +968,16 @@ void VoiceScheduler::update(KernelState &kern, MemState &mem, const SceUID threa
 
         switch (op.type) {
         case PendingType::ReleaseRack: {
-            const SceNgsCallbackInfo info = op.release_data.rack->release_callback_info(mem);
+            if (!op.system || !std::ranges::contains(op.system->racks(), op.release_data.rack))
+                break;
+            const bool has_callback = op.release_data.callback != 0;
+            const SceNgsCallbackInfo info = has_callback ? op.release_data.rack->release_callback_info(mem) : SceNgsCallbackInfo{};
             release_rack(*op.release_data.state, mem, op.system, op.release_data.rack);
-            scheduler_lock.unlock();
-            invoke_callback(kern, mem, thread_id, Ptr<void>(op.release_data.callback), info);
-            scheduler_lock.lock();
+            if (has_callback) {
+                scheduler_lock.unlock();
+                invoke_callback(kern, mem, thread_id, Ptr<void>(op.release_data.callback), info);
+                scheduler_lock.lock();
+            }
             break;
         }
         case PendingType::VoiceFinished: {
@@ -988,8 +994,27 @@ void VoiceScheduler::update(KernelState &kern, MemState &mem, const SceUID threa
         }
     }
 
+    // Drain any synchronous rack releases deferred by callbacks fired above before update() returns.
+    if (!operations_pending.empty()) {
+        std::vector<OperationPending> deferred_sync_releases;
+        const size_t tail_count = operations_pending.size();
+        for (size_t i = 0; i < tail_count; ++i) {
+            const OperationPending op = operations_pending.front();
+            operations_pending.pop();
+            if (op.type == PendingType::ReleaseRack && op.release_data.callback == 0)
+                deferred_sync_releases.push_back(op);
+            else
+                operations_pending.push(op);
+        }
+        for (const OperationPending &op : deferred_sync_releases) {
+            if (op.system && std::ranges::contains(op.system->racks(), op.release_data.rack))
+                release_rack(*op.release_data.state, mem, op.system, op.release_data.rack);
+        }
+    }
+
     census();
 
+    updating_thread = 0;
     is_updating = false;
     condvar.notify_all();
 }
