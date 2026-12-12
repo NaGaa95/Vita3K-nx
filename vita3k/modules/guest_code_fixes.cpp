@@ -61,6 +61,7 @@ constexpr const char *SAO_HOLLOW_FRAGMENT = "pole2";
 constexpr const char *JSTARS_VICTORY_VS = "OpVita";
 constexpr const char *HYPERDEVOTION_NOIRE = "VitaMain";
 constexpr const char *SENRAN_KAGURA_SV = "kaguraSV";
+constexpr const char *SOUL_SACRIFICE = "efg";
 
 // clang-format off
 constexpr GuestCodeFix fixes[] = {
@@ -2039,6 +2040,64 @@ void find_hyperdevotion_noire_frame_rate(EmuEnvState &emuenv, const SceKernelMod
         module.module_name, vsync_fn + 10, noire.toggles.size(), noire.duration_vblank_rets.size(), noire.real_fps_rets.size());
 }
 
+// Soul Sacrifice Delta (efg) never waits for a vblank: its display callback only sets the framebuffer, and its main
+// loop sleeps on a frame timer instead, created once at boot for 30 fps ({ u64 period = 1e6 / 30, ..., u64 units = 1e6,
+// float dt } in microseconds). Gameplay steps by the time the timer measured between frames, so a faster vblank
+// changed nothing and the game stayed at 30 fps. The main loop's call to the timer now goes through a hook that sets
+// its period to 1/60 s while the vblank is above 60 Hz (and back to the game's own period otherwise). The code is found
+// by its instructions alone, so every region's build of the same code gets the fix (checked on the US 1.30, PCSA00152).
+struct {
+    Address holder = 0; // global pointer to the holder of the frame timer
+    Address timer = 0; // the frame timer game_period belongs to
+    uint32_t game_period = 0; // its own period, in microseconds
+    std::atomic<bool> fast{ false };
+} soul_sacrifice;
+
+void find_soul_sacrifice_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    soul_sacrifice.holder = 0;
+    soul_sacrifice.timer = 0;
+    soul_sacrifice.game_period = 0;
+    soul_sacrifice.fast.store(false, std::memory_order_relaxed);
+
+    MemState &mem = emuenv.mem;
+    const auto find_one = [&](std::string_view pattern) {
+        const std::vector<Address> sites = find_code(mem, module, parse_bytes(pattern));
+        return sites.size() == 1 ? sites.front() : 0;
+    };
+    // Main loop: movw/movt r0,holder; ldr r0,[r0]; bl wait; adds r7,r1,#0; adds r6,r0,#0; movs r1,#0; movs r0,#0;
+    // cmp r7,r1; it eq; cmpeq r6,r0 (then sceKernelDelayThread(r6) while the wait is not over)
+    const Address loop = find_one("?? ?? ?? ?? ?? ?? ?? ?? 00 68 ?? ?? ?? ?? 0F 1C 06 1C 00 21 00 20 8F 42 08 BF 86 42");
+    // The frame timer's wait: push.w {r4-r8,sl,fp,lr}; vpush {s16,s17}; sub sp,#16; mov r8,r0;
+    // blx sceKernelGetProcessTimeWide; ldrd r2,r3,[r8,#32] (the units)
+    const Address wait = find_one("2D E9 F0 4D 2D ED 02 8A 84 B0 80 46 ?? ?? ?? ?? D8 E9 08 23");
+    if (!loop || !wait || !is_mov(mem, loop, 0xF240, 0) || !is_mov(mem, loop + 4, 0xF2C0, 0))
+        return;
+    // The loop calls the wait through push {r4,lr}; ldr r0,[r0]; bl wait; pop {r4,pc}
+    const Address wrapper = call_target(mem, loop + 10);
+    constexpr uint16_t wrapper_head[] = { 0xB510, 0x6800 };
+    constexpr uint16_t wrapper_tail = 0xBD10;
+    if (!is_valid_addr_range_size(mem, wrapper, 10)
+        || std::memcmp(Ptr<const uint8_t>(wrapper).get(mem), wrapper_head, sizeof(wrapper_head)) != 0
+        || *Ptr<const uint16_t>(wrapper + 8).get(mem) != wrapper_tail || call_target(mem, wrapper + 4) != wait)
+        return;
+    const Address holder = mov_value(mem, loop, loop + 4);
+    if (!is_valid_addr_range_size(mem, holder, sizeof(Address)))
+        return;
+
+    const Address stub = create_hle_stub(mem, 0x55DE1A11, "soulSacrificeFrameTimer");
+    if (!stub)
+        return;
+    // movw/movt ip,stub; blx ip (r0 = the frame timer); bl wait
+    const auto call = branch_code(stub, true);
+    const auto call_wait = thumb_bl(loop + 10, wait);
+    const uint16_t hook[] = { call[0], call[1], call[2], call[3], call[4], call_wait[0], call_wait[1] };
+    if (!write_guest_code(mem, loop, hook, sizeof(hook)))
+        return;
+
+    soul_sacrifice.holder = holder;
+    LOG_INFO("{}: Soul Sacrifice Delta 60 fps with the vblank above 60 Hz (guest code fix at 0x{:08X})", module.module_name, loop);
+}
+
 } // namespace
 
 EXPORT(Address, epicMickeyPhysicsWorld) {
@@ -2525,6 +2584,25 @@ EXPORT(int32_t, noireScriptVmSteps, Address vm) {
     return steps;
 }
 
+EXPORT(Address, soulSacrificeFrameTimer) {
+    MemState &mem = emuenv.mem;
+    const Address holder = *Ptr<const Address>(soul_sacrifice.holder).get(mem);
+    const Address timer = holder ? *Ptr<const Address>(holder).get(mem) : 0;
+    if (!timer)
+        return 0;
+    // { u64 period, u64 now, u64 last, u32 fps, u32, u64 units, float dt }, in microseconds
+    uint32_t *const words = Ptr<uint32_t>(timer).get(mem);
+    if (timer != soul_sacrifice.timer) {
+        soul_sacrifice.timer = timer;
+        soul_sacrifice.game_period = words[0];
+    }
+    const bool fast = emuenv.display.active_vblank_rate.load(std::memory_order_relaxed) > 60;
+    words[0] = fast ? words[8] / 60 : soul_sacrifice.game_period;
+    if (fast != soul_sacrifice.fast.exchange(fast, std::memory_order_relaxed))
+        LOG_INFO("Soul Sacrifice Delta: {} fps", fast ? 60 : 30);
+    return timer;
+}
+
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
     if (is_module(module, NFS_MOST_WANTED))
         find_nfs_frame_rate(emuenv, module);
@@ -2546,6 +2624,8 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         find_jstars_frame_rate(emuenv, module);
     if (std::strcmp(module.module_name, HYPERDEVOTION_NOIRE) == 0)
         find_hyperdevotion_noire_frame_rate(emuenv, module);
+    if (is_module(module, SOUL_SACRIFICE))
+        find_soul_sacrifice_frame_rate(emuenv, module);
     if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
         find_ratchet_ticks(emuenv, module);
     // Jak 2 and 3 measure their frames against the vblank
