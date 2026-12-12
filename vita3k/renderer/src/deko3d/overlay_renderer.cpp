@@ -355,8 +355,9 @@ struct OverlayRenderer::Data {
 
     struct FontAtlasEntry {
         Image image;
-        // the pages uploaded so far, of the ones there is room for
+        // the pages uploaded so far, of the ones the font has and the image has room for
         uint32_t layers = 0;
+        uint32_t pages = 0;
         uint32_t capacity = 0;
     };
     std::unordered_map<const overlay::font *, FontAtlasEntry> font_atlas_cache;
@@ -496,13 +497,9 @@ void OverlayRenderer::Data::upload_font(const overlay::font *f) {
         return;
 
     auto &entry = font_atlas_cache[f];
+    entry.pages = dims.depth;
 
     if (entry.image && entry.layers == dims.depth)
-        return;
-
-    const auto &glyph_data = f->get_glyph_data();
-    const size_t page_size = static_cast<size_t>(dims.width) * dims.height;
-    if (glyph_data.size() < page_size * dims.depth)
         return;
 
     if (!entry.image || entry.capacity < dims.depth) {
@@ -525,6 +522,7 @@ void OverlayRenderer::Data::upload_font(const overlay::font *f) {
     }
 
     // a page never changes once it is listed
+    const size_t page_size = static_cast<size_t>(dims.width) * dims.height;
     const DkImageView copy_view = entry.image.view();
     for (uint32_t layer = entry.layers; layer < dims.depth; ++layer) {
         DkGpuAddr address;
@@ -534,7 +532,7 @@ void OverlayRenderer::Data::upload_font(const overlay::font *f) {
             // the rest is retried next frame
             return;
         }
-        memcpy(staging, glyph_data.data() + layer * page_size, page_size);
+        memcpy(staging, f->get_glyph_page(layer), page_size);
 
         const DkCopyBuf source{ address, 0, 0 };
         const DkImageRect rect{ 0, 0, layer, dims.width, dims.height, 1 };
@@ -642,8 +640,15 @@ void OverlayRenderer::Data::draw_command(const overlay::compiled_resource::comma
         || ref == overlay::backbuffer) {
     } else if (config.font_ref) {
         auto it = font_atlas_cache.find(config.font_ref);
-        if (it != font_atlas_cache.end() && it->second.layers)
-            tex_array_slot = it->second.image.slot;
+        if (it != font_atlas_cache.end()) {
+            const FontAtlasEntry &atlas = it->second;
+            // a text with a page that could not be uploaded yet waits for the next frame
+            if (atlas.layers < atlas.pages
+                && std::ranges::any_of(draw_cmd.verts, [&](const overlay::vertex &vertex) { return vertex[3] >= static_cast<float>(atlas.layers); }))
+                return;
+            if (atlas.layers)
+                tex_array_slot = atlas.image.slot;
+        }
     } else if (ref == overlay::raw_image && config.external_data_ref) {
         auto it = raw_image_cache.find(config.external_data_ref);
         if (it != raw_image_cache.end() && it->second)

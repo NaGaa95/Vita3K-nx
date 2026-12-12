@@ -116,7 +116,11 @@ public:
         std::lock_guard lock(m_mutex);
         return { codepage::bitmap_width, codepage::bitmap_height, static_cast<uint32_t>(m_glyph_map.size()) };
     }
-    const std::vector<uint8_t> &get_glyph_data() const;
+    // The bitmap of a page. It stays where it is, so it can be read without the lock.
+    const uint8_t *get_glyph_page(uint32_t index) const {
+        std::lock_guard lock(m_mutex);
+        return m_glyph_map[index].second->glyph_data.data();
+    }
 };
 
 class fontmgr {

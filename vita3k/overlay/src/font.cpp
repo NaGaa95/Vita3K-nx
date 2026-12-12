@@ -539,21 +539,4 @@ std::pair<float, float> font::get_char_offset(const char32_t *text, size_t max_l
     return { loc_x, loc_y };
 }
 
-const std::vector<uint8_t> &font::get_glyph_data() const {
-    constexpr uint32_t page_size = codepage::bitmap_width * codepage::bitmap_height;
-    std::lock_guard lock(m_mutex);
-    const auto size = page_size * m_glyph_map.size();
-
-    static thread_local std::vector<uint8_t> bytes;
-    bytes.resize(size);
-
-    uint8_t *data = bytes.data();
-
-    for (const auto &e : m_glyph_map) {
-        std::memcpy(data, e.second->glyph_data.data(), page_size);
-        data += page_size;
-    }
-    return bytes;
-}
-
 } // namespace overlay
