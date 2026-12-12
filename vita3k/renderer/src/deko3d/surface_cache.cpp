@@ -65,7 +65,9 @@ ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
 
 DKSurfaceCache::DKSurfaceCache(DKState &state)
     : state(state) {
-    color_surface_queue.init(max_surfaces_allowed);
+    // Plants vs. Zombies draws a bank of icons at startup and samples them much later.
+    // Allow another 64 small color surfaces without doubling the number of large targets.
+    color_surface_queue.init(2 * max_surfaces_allowed);
     ds_surface_queue.init(max_surfaces_allowed);
 }
 
@@ -704,8 +706,26 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         }
     }
 
-    // get the least recently used (probably unused) color surface
-    ColorSurfaceCacheInfo &info_added = *color_surface_queue.get_lru();
+    // The extra slots are for small RGBA images only. On a miss for a larger
+    // target, reuse the oldest large one if all the regular slots are in use.
+    const auto small = [](SceGxmColorBaseFormat format, uint32_t w, uint32_t h, uint32_t bytes) {
+        return format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && w <= 256 && h <= 256 && bytes <= KiB(64);
+    };
+    ColorSurfaceCacheInfo *victim = color_surface_queue.get_lru();
+    if (color_address_lookup.size() >= max_surfaces_allowed && !small(base_format, width, height, total_surface_size)) {
+        uint32_t large_count = 0;
+        auto *item = color_surface_queue.head;
+        do {
+            auto &cached = item->content;
+            if (cached.texture && !small(cached.format, cached.width, cached.height, cached.total_bytes)
+                && ++large_count == max_surfaces_allowed) {
+                victim = &cached;
+                break;
+            }
+            item = item->next;
+        } while (item != color_surface_queue.head);
+    }
+    ColorSurfaceCacheInfo &info_added = *victim;
     if (info_added.texture)
         // deferred destruction of the existing surface
         destroy_surface(info_added);
