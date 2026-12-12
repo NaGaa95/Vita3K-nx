@@ -2895,6 +2895,16 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
     Deko3DBufferLayout layout;
     uint32_t total_size = 0;
     bool has_memory_buffer = false;
+    const bool has_buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
+    uint16_t memory_buffer_mask = 0;
+    if (program.uniform_buffer_count > 0) {
+        const SceGxmUniformBufferInfo *buffer_infos = program.uniform_buffer();
+        for (uint32_t i = 0; i < program.uniform_buffer_count; i++) {
+            const uint16_t reside = buffer_infos[i].reside_buffer;
+            if (reside < SCE_GXM_REAL_MAX_UNIFORM_BUFFER)
+                memory_buffer_mask |= static_cast<uint16_t>(1u << get_host_buffer_index(reside));
+        }
+    }
     const auto program_input = get_program_input(program);
     for (const auto &buffer : program_input.uniform_buffers) {
         if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.size == 0)
@@ -2910,8 +2920,12 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
         }
         // Uniform buffers read from memory can be dynamically indexed past their declared size,
         // so back them with storage buffers rather than a fixed-size UBO slice.
-        if (buffer.size > in_registers)
+        if (buffer.size > in_registers) {
             has_memory_buffer = true;
+            memory_buffer_mask |= static_cast<uint16_t>(1u << host_index);
+        } else if (has_buffer_store) {
+            memory_buffer_mask |= static_cast<uint16_t>(1u << host_index);
+        }
     }
     for (size_t i = 0; i < layout.block_sizes.size(); i++) {
         layout.block_offsets[i] = layout.block_size;
@@ -2919,7 +2933,8 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
     }
 
     layout.storage = layout.storage_count > 0
-        && (total_size > max_block_size || has_memory_buffer || (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE));
+        && (total_size > max_block_size || has_memory_buffer || has_buffer_store);
+    layout.storage_mask = layout.storage ? memory_buffer_mask : 0;
     return layout;
 }
 

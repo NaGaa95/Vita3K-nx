@@ -72,6 +72,25 @@ static void record_draw_rect(DKContext &context) {
     }
 }
 
+// The copy of a read-only buffer that an earlier draw of the scene made, if it is still there.
+static bool reuse_storage_copy(DKContext &context, const Address address, const uint32_t size, DkBufExtents &extents) {
+    DKState &state = context.state;
+    const Ring &ring = state.rings[RING_VERTEX];
+    const DKContext::StorageCopy &last = context.storage_copies[(address >> 4) % context.storage_copies.size()];
+    if (last.address != address || last.size < size
+        || last.scene_timestamp != context.scene_timestamp
+        || last.submission_head != state.submission_head
+        || last.generation != context.storage_copy_generation
+        || ring.get_head() - last.ring_position > ring.size() / 2)
+        return false;
+
+    // It is data of this draw too: a submission made to free room, while the draw is prepared, must not release it.
+    state.hold_draw_data();
+    state.held_ring_heads[RING_VERTEX] = std::min(state.held_ring_heads[RING_VERTEX], last.ring_position);
+    extents = { last.copy, last.size };
+    return true;
+}
+
 // read and written in place when its memory is imported
 static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, uint32_t size, Ptr<uint8_t> data) {
     DKState &state = context.state;
@@ -88,6 +107,11 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
     if (!program.buffer_store) {
         if (const DkBufExtents surface_extents = state.surface_cache.retrieve_color_surface_as_buffer(data.address(), size); surface_extents.size) {
             (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = surface_extents;
+            context.has_storage = true;
+            return;
+        }
+        if (DkBufExtents copied{}; reuse_storage_copy(context, data.address(), size, copied)) {
+            (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = copied;
             context.has_storage = true;
             return;
         }
@@ -131,15 +155,26 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             state.clean_guest_range(data.get(mem), size);
 #endif
     }
+    if (program.buffer_store)
+        context.storage_copy_generation++;
     if (!extents.size) {
         if (program.buffer_store)
             LOG_ERROR_ONCE("A program stores to memory that is not mapped for the GPU, which is lost");
-        state.hold_draw_data();
-        uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
-        if (!copy)
-            return;
-        memcpy(copy, data.get(mem), size);
-        extents.size = size;
+        // the size can be lower than the one asked for above
+        if (program.buffer_store || !reuse_storage_copy(context, data.address(), size, extents)) {
+            state.hold_draw_data();
+            const uint64_t ring_position = state.rings[RING_VERTEX].get_head();
+            uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
+            if (!copy)
+                return;
+            memcpy(copy, data.get(mem), size);
+            extents.size = size;
+            // the allocation can have submitted what was recorded
+            if (!program.buffer_store) {
+                DKContext::StorageCopy &last = context.storage_copies[(data.address() >> 4) % context.storage_copies.size()];
+                last = { data.address(), size, context.scene_timestamp, state.submission_head, context.storage_copy_generation, ring_position, extents.addr };
+            }
+        }
     }
     (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = extents;
     context.has_storage = true;
@@ -152,7 +187,8 @@ void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *
     size_t wanted = program->max_total_uniform_buffer_storage * 4;
     uint32_t buffer_size = program->uniform_buffer_sizes.at(block_num) * 4;
     if (const auto &layout = program->deko3d_buffers; layout.storage) {
-        set_storage_buffer(context, mem, *program, vertex_shader, block_num, size, data);
+        if (layout.storage_mask & (1u << block_num))
+            set_storage_buffer(context, mem, *program, vertex_shader, block_num, size, data);
         // the block only holds what the program loads into registers
         if (layout.block_sizes[block_num] == 0)
             return;

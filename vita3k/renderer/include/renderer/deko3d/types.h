@@ -299,6 +299,22 @@ struct DKContext : public renderer::Context {
     std::array<DkBufExtents, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> fragment_storage{};
     bool has_storage = false;
 
+    // per-scene cache of read-only storage buffer copies placed in RING_VERTEX, so hot
+    // frame-wide buffers (like global lighting tables) are copied once per scene instead
+    // of once per draw
+    struct StorageCopy {
+        Address address = 0;
+        uint32_t size = 0;
+        uint64_t scene_timestamp = 0;
+        uint64_t submission_head = 0;
+        uint64_t generation = 0;
+        // head of the ring before the copy was allocated
+        uint64_t ring_position = 0;
+        DkGpuAddr copy = 0;
+    };
+    std::array<StorageCopy, 256> storage_copies{};
+    uint64_t storage_copy_generation = 1;
+
     shader::RenderVertUniformBlock prev_vert_ublock;
     shader::RenderFragUniformBlock prev_frag_ublock;
     shader::RenderVertUniformBlockExtended curr_vert_ublock;
