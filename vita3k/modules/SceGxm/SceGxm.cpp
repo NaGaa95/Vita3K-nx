@@ -2595,9 +2595,9 @@ static void gxmSetUniformBuffers(renderer::State &state, GxmState &gxm, SceGxmCo
                 }
             }
 
-            // Check other UB friends and bound the size
+            // Check other active UB friends and bound the size (skip unused slots that may hold stale addresses)
             for (size_t j = 0; j < buffers.size(); j++) {
-                if (i == j) {
+                if (i == j || !buffers[j] || sizes.at(j) == 0) {
                     continue;
                 }
 

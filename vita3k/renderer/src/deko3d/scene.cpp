@@ -76,7 +76,14 @@ static void record_draw_rect(DKContext &context) {
 static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, uint32_t size, Ptr<uint8_t> data) {
     DKState &state = context.state;
     const uint32_t declared = program.uniform_buffer_sizes.at(block_num) * 4;
-    const uint32_t read_size = program.uniform_read_sizes.at(block_num);
+    uint32_t read_size = program.uniform_read_sizes.at(block_num);
+    if (read_size == 0 && program.uniform_buffer_sizes.at(block_num) >= SCE_GXM_MAX_UB_IN_FLOAT_UNIT) {
+        // Unknown-size / unbounded memory buffers (such as gSkinningMatrices, g_mSkinTransforms,
+        // or stripped shaders) are skipped by get_uniform_read_sizes so Vulkan binds their whole
+        // mapping; expose at least 16 KiB (256 4x4 bone matrices) here, clamped below to the
+        // mapped region or contiguous valid guest pages.
+        read_size = std::max<uint32_t>(declared, KiB(16));
+    }
     size = std::max<uint32_t>(std::min<uint32_t>(size, declared), read_size);
     if (!program.buffer_store) {
         if (const DkBufExtents surface_extents = state.surface_cache.retrieve_color_surface_as_buffer(data.address(), size); surface_extents.size) {
