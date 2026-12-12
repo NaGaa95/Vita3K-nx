@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <renderer/deko3d/guest_mirror.h>
+#include <renderer/deko3d/memory.h>
 
 #include <mem/functions.h>
 #include <mem/state.h>
@@ -107,7 +108,8 @@ bool GuestMirror::create_window(const uint32_t index) {
     }
     if (R_FAILED(result)) {
         LOG_ERROR("No copy of guest memory at {} (0x{:X}): it is copied for each draw", log_hex(BASE + index * WINDOW_SIZE), result);
-        std::free(window->memory);
+        if (window->memory)
+            free_gpu_pages(window->memory, WINDOW_SIZE);
         no_memory[index] = true;
         return false;
     }
@@ -120,7 +122,7 @@ void GuestMirror::destroy_window(const uint32_t index) {
         return;
     nvAddressSpaceUnmap(address_space, addresses + index * WINDOW_SIZE);
     nvMapClose(&windows[index]->map);
-    std::free(windows[index]->memory);
+    free_gpu_pages(windows[index]->memory, WINDOW_SIZE);
     windows[index].reset();
 }
 

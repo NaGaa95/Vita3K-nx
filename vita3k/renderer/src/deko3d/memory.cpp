@@ -23,10 +23,97 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iterator>
+#include <mutex>
+#include <unordered_map>
 
 #include <malloc.h>
 
+#include <switch.h>
+
 namespace renderer::deko3d {
+
+bool is_gpu_only(const uint32_t flags) {
+#ifdef __SWITCH2__
+    return false;
+#else
+    // the CPU always gets access to code
+    return (flags & (DkMemBlockFlags_CpuAccessMask | DkMemBlockFlags_Code)) == 0;
+#endif
+}
+
+uint32_t gpu_only_flags(const uint32_t flags) {
+    return is_gpu_only(flags) ? flags | DkMemBlockFlags_CpuCached : flags;
+}
+
+void flush_gpu_only(DkMemBlock block) {
+    if (block)
+        dkMemBlockFlushCpuCache(block, 0, dkMemBlockGetSize(block));
+}
+
+// false when some of it is still uncached
+static bool make_cached(const uintptr_t begin, const uintptr_t end) {
+    bool is_cached = true;
+    for (uintptr_t address = begin; address < end;) {
+        MemoryInfo info{};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, address)))
+            return false;
+        const uint64_t region_end = std::min<uint64_t>(info.addr + info.size, end);
+        if (region_end <= address)
+            return false;
+        if (info.attr & MemAttr_IsUncached) {
+            const Result result = svcSetMemoryAttribute(reinterpret_cast<void *>(address), static_cast<size_t>(region_end - address), MemAttr_IsUncached, 0);
+            LOG_ERROR("GPU memory at {} ({} KiB, attributes 0x{:X}) was still uncached when it was freed: 0x{:X}",
+                log_hex(address), (region_end - address) / 1024, static_cast<uint32_t>(info.attr), result);
+            is_cached = is_cached && R_SUCCEEDED(result);
+        }
+        address = static_cast<uintptr_t>(region_end);
+    }
+    return is_cached;
+}
+
+void free_gpu_pages(void *memory, const size_t size) {
+#ifndef __SWITCH2__
+    const uintptr_t address = reinterpret_cast<uintptr_t>(memory);
+    if (memory && !make_cached(address, address + size)) {
+        LOG_ERROR("GPU memory at {} ({} KiB) is not used again", log_hex(address), size / 1024);
+        return;
+    }
+#endif
+    std::free(memory);
+}
+
+// the sizes of the blocks the library made, the rest of its memory is never uncached
+static std::mutex device_blocks_mutex;
+static std::unordered_map<void *, size_t> device_blocks;
+
+DkResult allocate_device_memory(void *, const size_t alignment, size_t size, void **memory) {
+    const bool is_block = alignment >= DK_MEMBLOCK_ALIGNMENT;
+    size = align(size, alignment);
+    *memory = memalign(alignment, size);
+    if (!*memory)
+        return DkResult_OutOfMemory;
+    if (is_block) {
+        const std::lock_guard<std::mutex> lock(device_blocks_mutex);
+        device_blocks.insert_or_assign(*memory, size);
+    }
+    return DkResult_Success;
+}
+
+void free_device_memory(void *, void *memory) {
+    size_t block_size = 0;
+    if (reinterpret_cast<uintptr_t>(memory) % DK_MEMBLOCK_ALIGNMENT == 0) {
+        const std::lock_guard<std::mutex> lock(device_blocks_mutex);
+        if (const auto it = device_blocks.find(memory); it != device_blocks.end()) {
+            block_size = it->second;
+            device_blocks.erase(it);
+        }
+    }
+    if (block_size)
+        free_gpu_pages(memory, block_size);
+    else
+        std::free(memory);
+}
 
 bool has_memory(const uint32_t size) {
     void *const memory = memalign(DK_MEMBLOCK_ALIGNMENT, size);
@@ -37,7 +124,7 @@ bool has_memory(const uint32_t size) {
 bool Block::create(DkDevice device, uint32_t wanted_size, uint32_t flags, void *storage) {
     DkMemBlockMaker maker;
     dkMemBlockMakerDefaults(&maker, device, align(wanted_size, static_cast<uint32_t>(DK_MEMBLOCK_ALIGNMENT)));
-    maker.flags = flags;
+    maker.flags = gpu_only_flags(flags);
     maker.storage = storage;
     if (storage || has_memory(maker.size))
         handle = dkMemBlockCreate(&maker);
@@ -45,7 +132,9 @@ bool Block::create(DkDevice device, uint32_t wanted_size, uint32_t flags, void *
         LOG_ERROR("Could not create a {} KiB memory block (flags {:#x})", maker.size / 1024, flags);
         return false;
     }
-    cpu = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(handle));
+    if (is_gpu_only(flags))
+        flush_gpu_only(handle);
+    cpu = is_gpu_only(flags) ? nullptr : static_cast<uint8_t *>(dkMemBlockGetCpuAddr(handle));
     gpu = (flags & DkMemBlockFlags_GpuAccessMask) ? dkMemBlockGetGpuAddr(handle) : DK_GPU_ADDR_INVALID;
     size = maker.size;
     return true;

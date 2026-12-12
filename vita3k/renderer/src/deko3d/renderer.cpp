@@ -66,6 +66,10 @@ bool DKState::create(const Config &config) {
     DkDeviceMaker device_maker;
     dkDeviceMakerDefaults(&device_maker);
     device_maker.cbDebug = debug_callback;
+#ifndef __SWITCH2__
+    device_maker.cbAlloc = allocate_device_memory;
+    device_maker.cbFree = free_device_memory;
+#endif
     // Y points up in the clip space, unlike in the Vulkan shaders: the viewports flip it
     device_maker.flags = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
     device = dkDeviceCreate(&device_maker);

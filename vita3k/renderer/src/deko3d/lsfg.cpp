@@ -181,7 +181,12 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
         services.scratchPerWarp = PER_WARP_SCRATCH_SIZE;
         services.allocate = [device = state.device](uint32_t bytes, uint32_t flags, const char *) {
             const uint32_t size = align(bytes, static_cast<uint32_t>(DK_MEMBLOCK_ALIGNMENT));
-            return has_memory(size) ? dk::UniqueMemBlock{ dk::MemBlockMaker{ device, size }.setFlags(flags).create() } : dk::UniqueMemBlock{};
+            if (!has_memory(size))
+                return dk::UniqueMemBlock{};
+            dk::UniqueMemBlock block{ dk::MemBlockMaker{ device, size }.setFlags(gpu_only_flags(flags)).create() };
+            if (is_gpu_only(flags))
+                flush_gpu_only(block);
+            return block;
         };
         // the generator is only destroyed when the GPU is idle
         services.retire = [](dk::UniqueMemBlock) {};

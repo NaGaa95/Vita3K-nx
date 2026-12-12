@@ -355,7 +355,9 @@ struct OverlayRenderer::Data {
 
     struct FontAtlasEntry {
         Image image;
-        size_t layers = 0;
+        // the pages uploaded so far, of the ones there is room for
+        uint32_t layers = 0;
+        uint32_t capacity = 0;
     };
     std::unordered_map<const overlay::font *, FontAtlasEntry> font_atlas_cache;
 
@@ -503,29 +505,33 @@ void OverlayRenderer::Data::upload_font(const overlay::font *f) {
     if (glyph_data.size() < page_size * dims.depth)
         return;
 
-    state->destroy_image(entry.image);
-    entry.layers = 0;
+    if (!entry.image || entry.capacity < dims.depth) {
+        state->destroy_image(entry.image);
+        entry.layers = 0;
+        // Korean, Japanese and Chinese texts use tens of pages and add them one at a time,
+        // so there is room for more. The other languages fit in one or two.
+        entry.capacity = dims.depth <= 2 ? dims.depth : (dims.depth + 7) & ~7U;
+        if (!state->create_image(entry.image, DkImageFormat_R8_Unorm, dims.width, dims.height, 0, 1, false, entry.capacity)) {
+            LOG_ERROR("Could not create the overlay font atlas ({} pages)", entry.capacity);
+            entry.capacity = 0;
+            return;
+        }
 
-    if (!state->create_image(entry.image, DkImageFormat_R8_Unorm, dims.width, dims.height, 0, 1, false, dims.depth)) {
-        LOG_ERROR("Could not create the overlay font atlas ({} pages)", dims.depth);
-        return;
+        DkImageView view = entry.image.view();
+        view.type = DkImageType_2DArray;
+        view.swizzle[0] = view.swizzle[1] = view.swizzle[2] = view.swizzle[3] = DkImageSwizzle_Red;
+        entry.image.slot = state->allocate_image_slot(view);
+        descriptors_written = true;
     }
 
-    DkImageView view = entry.image.view();
-    view.type = DkImageType_2DArray;
-    view.swizzle[0] = view.swizzle[1] = view.swizzle[2] = view.swizzle[3] = DkImageSwizzle_Red;
-    entry.image.slot = state->allocate_image_slot(view);
-    descriptors_written = true;
-    entry.layers = dims.depth;
-
+    // a page never changes once it is listed
     const DkImageView copy_view = entry.image.view();
-    for (uint32_t layer = 0; layer < dims.depth; ++layer) {
+    for (uint32_t layer = entry.layers; layer < dims.depth; ++layer) {
         DkGpuAddr address;
         uint8_t *const staging = state->rings[RING_STAGING].allocate(static_cast<uint32_t>(page_size), address);
         if (!staging) {
             LOG_ERROR("No staging memory for the overlay font atlas");
-            // retried next frame
-            entry.layers = 0;
+            // the rest is retried next frame
             return;
         }
         memcpy(staging, glyph_data.data() + layer * page_size, page_size);
@@ -534,6 +540,7 @@ void OverlayRenderer::Data::upload_font(const overlay::font *f) {
         const DkImageRect rect{ 0, 0, layer, dims.width, dims.height, 1 };
         state->copy_barrier(true);
         dkCmdBufCopyBufferToImage(state->cmd, &source, &copy_view, &rect, 0);
+        entry.layers = layer + 1;
     }
 }
 

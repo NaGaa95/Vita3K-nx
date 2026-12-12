@@ -31,6 +31,22 @@ namespace renderer::deko3d {
 // the library aborts when it gets no memory
 bool has_memory(uint32_t size);
 
+// The library makes the pages of a block uncached for the CPU unless the block is CPU cached, and
+// cached again when it is destroyed. Memory only the GPU uses needs neither: with these flags its
+// pages stay as they are, and what the CPU wrote there before has to be flushed once, with
+// flush_gpu_only, before the GPU uses the block.
+bool is_gpu_only(uint32_t flags);
+uint32_t gpu_only_flags(uint32_t flags);
+void flush_gpu_only(DkMemBlock block);
+
+// Gives whole pages the GPU used back to the heap. Locks and counters do not work in a page that
+// stayed uncached, so one that cannot be made cached again is kept out of the heap.
+void free_gpu_pages(void *memory, size_t size);
+
+// The memory of the library (DkDeviceMaker::cbAlloc and cbFree)
+DkResult allocate_device_memory(void *user_data, size_t alignment, size_t size, void **memory);
+void free_device_memory(void *user_data, void *memory);
+
 struct Block {
     DkMemBlock handle = nullptr;
     uint8_t *cpu = nullptr;
