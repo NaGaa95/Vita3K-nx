@@ -855,7 +855,8 @@ void VKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info)
                     watch->written_generation.store(gen, std::memory_order_release);
             }
             return true;
-        });
+        },
+        &info.write_watch_id);
 }
 
 bool VKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
@@ -864,6 +865,7 @@ bool VKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
     if (info.write_watch->written_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
         info.write_watch->active_generation.store(0, std::memory_order_release);
         info.write_watch_armed = false;
+        info.write_watch_id = 0;
         if (info.last_write_watch_frame != 0 && state.frame_timestamp <= info.last_write_watch_frame + 1) {
             if (info.consecutive_write_watch_hits < 255)
                 info.consecutive_write_watch_hits++;
@@ -876,6 +878,7 @@ bool VKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
     if (info.write_watch->lifted_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
         info.write_watch->active_generation.store(0, std::memory_order_release);
         info.write_watch_armed = false;
+        info.write_watch_id = 0;
     }
     return false;
 }
@@ -886,11 +889,17 @@ void VKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
     const bool was_armed = info.write_watch_armed;
     const Address start = info.write_watch_start;
     const Address end = info.write_watch_end;
+    const uint64_t id = info.write_watch_id;
     info.write_watch_armed = false;
     info.write_watch_start = 0;
     info.write_watch_end = 0;
-    if (was_armed && mem && end > start)
-        prepare_guest_write(*mem, start, end - start);
+    info.write_watch_id = 0;
+    if (was_armed && end > start) {
+        if (mem)
+            prepare_guest_write(*mem, start, end - start);
+        else if (state.mem && id != 0)
+            remove_protect(*state.mem, start, id);
+    }
 }
 #endif
 
@@ -1163,7 +1172,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         // it is slow but well... we can't mprotect the buffer
         *info_added.need_surface_sync = color->surfaceType == SCE_GXM_COLOR_SURFACE_LINEAR;
 #ifdef VITA3K_IDENTITY_MEMORY
-        arm_write_watch(mem, info_added);
+        if (!drawn_recently)
+            arm_write_watch(mem, info_added);
 #endif
     } else {
         protect_surface(mem, info_added);

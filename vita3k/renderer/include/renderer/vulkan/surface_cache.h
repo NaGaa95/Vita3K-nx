@@ -210,6 +210,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
 #ifdef VITA3K_IDENTITY_MEMORY
     std::shared_ptr<SurfaceWriteWatch> write_watch;
     uint64_t write_watch_gen = 0;
+    uint64_t write_watch_id = 0;
     Address write_watch_start = 0;
     Address write_watch_end = 0;
     uint64_t last_write_watch_frame = 0;

@@ -1641,14 +1641,19 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
 }
 
 bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPerm perm,
-    const ProtectCallback &callback) {
+    const ProtectCallback &callback, uint64_t *out_id) {
     const std::lock_guard<std::mutex> lock(state.protect_mutex);
     ProtectSegmentInfo protect(size, perm);
     align_to_page(state, addr, protect.size);
+    const Address req_addr = addr;
+    const uint32_t req_size = protect.size;
 
     ProtectBlockInfo block;
     block.size = size;
     block.callback = callback;
+    block.id = state.next_protect_id++;
+    if (out_id)
+        *out_id = block.id;
 
     protect.blocks.emplace(addr, std::move(block));
 
@@ -1662,12 +1667,23 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
             --it;
     }
 
+    bool already_covered = false;
+    bool perm_upgraded = false;
     while (it != state.protect_tree.end() && it->first < end) {
+        const MemPerm merged_perm = most_restrictive_perm(protect.perm, it->second.perm);
+        if (merged_perm != it->second.perm)
+            perm_upgraded = true;
+        if (it->first <= req_addr && it->first + it->second.size >= end && merged_perm == it->second.perm)
+            already_covered = true;
+
         const Address start = std::min(it->first, addr);
         protect.size = std::max(it->first + it->second.size, addr + protect.size) - start;
         addr = start;
+        // Merge the smaller tree into the larger one to avoid O(N log N) rebuilds on repeated overlaps.
+        if (it->second.blocks.size() > protect.blocks.size())
+            protect.blocks.swap(it->second.blocks);
         protect.blocks.merge(it->second.blocks); // transfer blocks to the new protect
-        protect.perm = most_restrictive_perm(protect.perm, it->second.perm);
+        protect.perm = merged_perm;
 
         if (it == state.protect_tree.begin()) {
             state.protect_tree.erase(it);
@@ -1678,10 +1694,36 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
         state.protect_tree.erase(it--);
     }
 
-    protect_inner(state, addr, protect.size, protect.perm);
+    if (perm_upgraded)
+        protect_inner(state, addr, protect.size, protect.perm);
+    else if (!already_covered)
+        protect_inner(state, req_addr, req_size, protect.perm);
 
     state.protect_tree.emplace(addr, std::move(protect));
     return true;
+}
+
+void remove_protect(MemState &state, Address addr, uint64_t id) {
+    if (id == 0)
+        return;
+    const std::lock_guard<std::mutex> lock(state.protect_mutex);
+    addr = align_down(addr, state.host_page_size);
+    auto it = state.protect_tree.lower_bound(addr);
+    if (it == state.protect_tree.end() || addr < it->first || addr >= it->first + it->second.size)
+        return;
+
+    auto &blocks = it->second.blocks;
+    const auto [first, last] = blocks.equal_range(addr);
+    for (auto bit = first; bit != last; ++bit) {
+        if (bit->second.id == id) {
+            blocks.erase(bit);
+            break;
+        }
+    }
+    if (blocks.empty()) {
+        unprotect_inner(state, it->first, it->second.size);
+        state.protect_tree.erase(it);
+    }
 }
 
 void prepare_guest_write(MemState &state, Address addr, uint32_t size) {

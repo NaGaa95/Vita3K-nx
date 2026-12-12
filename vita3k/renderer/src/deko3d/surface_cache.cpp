@@ -330,7 +330,8 @@ void DKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info)
                     watch->written_generation.store(gen, std::memory_order_release);
             }
             return true;
-        });
+        },
+        &info.write_watch_id);
 }
 
 bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
@@ -340,6 +341,7 @@ bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
         info.write_watch->active_generation.store(0, std::memory_order_release);
         info.write_watch_armed = false;
         info.write_watch_covers_all = false;
+        info.write_watch_id = 0;
         if (info.last_write_watch_frame != 0 && state.frame_timestamp <= info.last_write_watch_frame + 1) {
             if (info.consecutive_write_watch_hits < 255)
                 info.consecutive_write_watch_hits++;
@@ -354,6 +356,7 @@ bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
         info.write_watch->active_generation.store(0, std::memory_order_release);
         info.write_watch_armed = false;
         info.write_watch_covers_all = false;
+        info.write_watch_id = 0;
     }
     return false;
 }
@@ -364,12 +367,18 @@ void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
     const bool was_armed = info.write_watch_armed;
     const Address start = info.write_watch_start;
     const Address end = info.write_watch_end;
+    const uint64_t id = info.write_watch_id;
     info.write_watch_armed = false;
     info.write_watch_covers_all = false;
     info.write_watch_start = 0;
     info.write_watch_end = 0;
-    if (was_armed && mem && end > start)
-        prepare_guest_write(*mem, start, end - start);
+    info.write_watch_id = 0;
+    if (was_armed && end > start) {
+        if (mem)
+            prepare_guest_write(*mem, start, end - start);
+        else if (state.mem && id != 0)
+            remove_protect(*state.mem, start, id);
+    }
 }
 #endif
 
@@ -804,7 +813,8 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             }
         }
 #ifdef VITA3K_IDENTITY_MEMORY
-        arm_write_watch(mem, info_added);
+        if (!drawn_recently)
+            arm_write_watch(mem, info_added);
 #endif
     } else {
         // out of memory: the scene is drawn in the image of the render target, and lost
