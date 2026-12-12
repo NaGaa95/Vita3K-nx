@@ -55,8 +55,8 @@ enum FragmentSpecialization : uint32_t {
     FRAG_SPEC_MASK_TEST = 1 << shader::MASK_TEST_SPECIALIZATION_ID,
     // the program that writes the mask
     FRAG_SPEC_MASKUPDATE = 1 << 8,
-    // the color is read and written as raw halves
-    FRAG_SPEC_RAW_COLOR = 1 << 9,
+    // Bit 9 was used by cached raw shaders that expanded packed words to floats.
+    FRAG_SPEC_RAW_COLOR = 1 << 10,
 };
 
 struct ShaderKey {

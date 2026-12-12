@@ -2136,7 +2136,12 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         translate_state.interfaces.push_back(out);
         b.addDecoration(out, spv::DecorationLocation, 0);
 
-        if (registers_are_raw_f16(program, color_val_operand.type)) {
+        // One Piece writes two packed words to a native half4 target with a UCHAR4
+        // register format. Expanding the first word to four halves loses the second
+        // word and corrupts the alpha byte when the game samples the words as RGBA8.
+        const bool packed_words = color_val_operand.type == DataType::UINT8 && program.is_native_color()
+            && program.get_fragment_output_type() == SCE_GXM_PARAMETER_TYPE_F16 && program.get_fragment_output_component_count() == 4;
+        if (packed_words || registers_are_raw_f16(program, color_val_operand.type)) {
             color_val_operand.type = DataType::UINT16;
             color = utils::load(b, parameters, utils, features, color_val_operand, 0xF, reg_off);
         } else {
