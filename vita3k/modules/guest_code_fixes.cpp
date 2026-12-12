@@ -63,6 +63,7 @@ constexpr const char *HYPERDEVOTION_NOIRE = "VitaMain";
 constexpr const char *SENRAN_KAGURA_SV = "kaguraSV";
 constexpr const char *SOUL_SACRIFICE = "efg";
 constexpr const char *AW_VS_SAO = "rek_psp2"; // rek_psp2_release
+constexpr const char *ONE_PIECE_UWR = "OPU3";
 
 // clang-format off
 constexpr GuestCodeFix fixes[] = {
@@ -2196,6 +2197,160 @@ void find_aw_sao_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         module.module_name, hook, clamp + 16);
 }
 
+// One Piece: Unlimited World Red (OPU3) counts its time in 60 Hz ticks: the frame's tick count (2 on the Vita, set
+// once at boot and read through two getters at some 1800 call sites) scales its timers, movement, animation and
+// effects, and its GXM display callback waits until the display interval (also 2) of vblanks has gone by since the
+// last frame, skipping a render after a late one. The engine has a 60 fps mode (1 tick, interval 1, which its own
+// code checks for), but the callback counts each sceDisplayWaitVblankStart as one vblank, so a 120 Hz vblank alone
+// ran the game at 40 to 60 fps, up to twice as fast. Its waits are replaced with an HLE that counts 60 Hz vcounts,
+// as on the console whatever the vblank rate, and a hook at the top of the main loop's frame switches the tick
+// count, the interval, the tick dt and the few values cached from the tick count between the game's 30 fps and
+// 60 fps following active_vblank_rate.
+struct {
+    Address ticks = 0; // uint32_t 60 Hz ticks per frame (2)
+    Address tick_dt = 0; // float ticks / 60
+    Address interval = 0; // int32_t vblanks the display callback waits for a frame (2)
+    Address last_vcount = 0; // int32_t sceDisplayGetVcount at the end of the last frame
+    Address skip_on = 0; // uint8_t frame skip on
+    Address extra = 0; // int32_t vblanks added to the next wait after a late frame
+    Address skip_count = 0; // int32_t renders to skip
+    Address frame_flag = 0; // the global the hooked frame function loaded first
+    std::vector<Address> cached; // floats the game computed from the tick count once (k * ticks)
+    uint32_t game_ticks = 0; // the game's own tick count and interval, read at its first frame
+    uint32_t game_interval = 0;
+    bool fast = false;
+} one_piece_uwr;
+
+void find_one_piece_uwr_frame_rate(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    one_piece_uwr = {};
+    MemState &mem = emuenv.mem;
+    const auto find_one = [&](std::string_view pattern) {
+        const std::vector<Address> sites = find_code(mem, module, parse_bytes(pattern));
+        return sites.size() == 1 ? sites.front() : 0;
+    };
+    const auto halfword = [&mem](Address address) { return *Ptr<const uint16_t>(address).get(mem); };
+
+    // GXM display callback, after add r0,sp,#8; movs r1,#1; blx sceDisplaySetFrameBuf: blx sceDisplayWaitVblankStart;
+    // blx sceDisplayGetVcount; diff = vcount - last_vcount (+0x10000 below 0); if (skip_on && interval < diff)
+    // { skip_count = 1; extra = 2 } else extra = 0; while (diff < interval + old extra) { blx WaitVblankStart; diff++ }
+    // last_vcount = blx sceDisplayGetVcount (the frame counter and the time stamps follow at +158)
+    const Address disp = find_one(
+        "02 A8 01 21 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 0D 68 ?? ?? ?? ?? 45 1B 00 2D ?? ?? ?? ?? 07 DA "
+        "?? ?? ?? ?? ?? ?? ?? ?? 09 68 45 1A 15 F5 80 35 ?? ?? ?? ?? ?? ?? ?? ?? 00 78 ?? ?? ?? ?? ?? ?? ?? ?? 0E 68 78 B1 20 68 A8 42 0C DA "
+        "?? ?? ?? ?? ?? ?? ?? ?? 01 21 01 60 ?? ?? ?? ?? ?? ?? ?? ?? 02 21 01 60 05 E0 ?? ?? ?? ?? ?? ?? ?? ?? 00 21 01 60 "
+        "20 68 80 19 85 42 06 DA ?? ?? ?? ?? 20 68 01 35 80 19 85 42 F8 DB ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 08 60");
+    // The tick count setter (called once at boot, with 2): vmov s0,r0; movs r1,#0; movt r1,#0x4270 (60.0f); vmov s1,r1;
+    // movw r1,ticks; vcvt.f32.u32 s0,s0; movt r1,ticks; str r0,[r1]; movw/movt r0,tick_dt; vdiv.f32 s0,s0,s1; vstr s0,[r0]; bx lr
+    const Address setter = find_one(
+        "00 EE 10 0A 00 21 C4 F2 70 21 00 EE 90 1A ?? ?? ?? ?? B8 EE 40 0A ?? ?? ?? ?? 08 60 ?? ?? ?? ?? ?? ?? ?? ?? 80 EE 20 0A 80 ED 00 0A 70 47");
+    // The main loop's frame: push {r4,lr}; movw/movt r0,flag; ldr r0,[r0]; cbz r0,+2; bl ..; bl run_tasks; bl get_ticks;
+    // bl count_down; pop {r4,pc}
+    const Address frame = find_one("10 B5 ?? ?? ?? ?? ?? ?? ?? ?? 00 68 08 B1 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 10 BD");
+    if (!disp || !setter || !frame
+        || !is_mov(mem, disp + 16, 0xF240, 1) || !is_mov(mem, disp + 20, 0xF2C0, 1) || !is_mov(mem, disp + 26, 0xF240, 4)
+        || !is_mov(mem, disp + 34, 0xF2C0, 4) || !is_mov(mem, disp + 56, 0xF240, 0) || !is_mov(mem, disp + 60, 0xF2C0, 0)
+        || !is_mov(mem, disp + 66, 0xF240, 1) || !is_mov(mem, disp + 70, 0xF2C0, 1) || !is_mov(mem, disp + 84, 0xF240, 0)
+        || !is_mov(mem, disp + 88, 0xF2C0, 0) || !is_mov(mem, setter + 14, 0xF240, 1) || !is_mov(mem, setter + 22, 0xF2C0, 1)
+        || !is_mov(mem, setter + 28, 0xF240, 0) || !is_mov(mem, setter + 32, 0xF2C0, 0) || !is_mov(mem, frame + 2, 0xF240, 0)
+        || !is_mov(mem, frame + 6, 0xF2C0, 0))
+        return;
+    const Address ticks = mov_value(mem, setter + 14, setter + 22);
+    const Address tick_dt = mov_value(mem, setter + 28, setter + 32);
+
+    // The tick count's getters (movw/movt r0,ticks; ldr r0,[r0]; bx lr); the frame calls one
+    std::vector<Address> getters;
+    for (const Address site : find_code(mem, module, parse_bytes("?? ?? ?? ?? ?? ?? ?? ?? 00 68 70 47"))) {
+        if (is_mov(mem, site, 0xF240, 0) && is_mov(mem, site + 4, 0xF2C0, 0) && mov_value(mem, site, site + 4) == ticks)
+            getters.push_back(site);
+    }
+    const auto is_getter_call = [&](Address address) {
+        return (halfword(address) & 0xF800) == 0xF000 && (halfword(address + 2) & 0xD000) == 0xD000
+            && std::ranges::find(getters, call_target(mem, address)) != getters.end();
+    };
+    if (!is_getter_call(frame + 22))
+        return;
+
+    // Values the game computes once from the tick count and keeps (k * ticks, rescaled when the tick count changes):
+    // bl get_ticks; vmov s0,r0; ...; vcvt.f32.u32 s0,s0; [vmul.f32 or vdiv.f32 s0,s0,s1]; ...; vstr s0,[rA] with rA a
+    // movw/movt address, all before the next branch or call
+    const auto writes_s0 = [](uint16_t h0, uint16_t h1) {
+        if ((h0 & 0xFFF0) == 0xEE00 && (h1 & 0x0F7F) == 0x0A10) // vmov sN,rT
+            return ((h0 & 0xF) << 1 | (h1 >> 7 & 1)) == 0;
+        if ((h0 & 0xFF00) == 0xEE00 && (h1 & 0x0F10) == 0x0A00) // single-precision data processing
+            return ((h1 >> 12 & 0xF) << 1 | (h0 >> 6 & 1)) == 0;
+        if ((h0 & 0xFF30) == 0xED10 && (h1 & 0x0F00) == 0x0A00) // vldr sD
+            return ((h1 >> 12 & 0xF) << 1 | (h0 >> 6 & 1)) == 0;
+        return false;
+    };
+    std::vector<Address> cached;
+    for (const SceKernelSegmentInfo &segment : module.segments) {
+        if ((segment.perms & 1) == 0 || !segment.vaddr || segment.memsz < 16)
+            continue;
+        const Address seg_end = segment.vaddr.address() + segment.memsz;
+        for (Address addr = segment.vaddr.address(); addr + 52 <= seg_end; addr += 2) {
+            if (!is_getter_call(addr) || halfword(addr + 4) != 0xEE00 || halfword(addr + 6) != 0x0A10) // vmov s0,r0
+                continue;
+            std::array<Address, 16> low{};
+            std::array<Address, 16> full{};
+            bool converted = false;
+            for (Address at = addr + 8; at < addr + 48;) {
+                const uint16_t h0 = halfword(at);
+                const uint16_t h1 = halfword(at + 2);
+                if ((h0 & 0xF800) < 0xE800) { // 16-bit: stop at a branch, bx, blx or pop {pc}
+                    if ((h0 & 0xF000) == 0xD000 || (h0 & 0xF800) == 0xE000 || (h0 & 0xFF00) == 0x4700 || (h0 & 0xFF00) == 0xBD00)
+                        break;
+                    at += 2;
+                    continue;
+                }
+                const uint32_t reg = h1 >> 8 & 0xF;
+                if ((h0 & 0xF800) == 0xF000 && (h1 & 0x8000))
+                    break; // a branch or a call
+                if ((h0 & 0xFBF0) == 0xF240) {
+                    low[reg] = at;
+                    full[reg] = 0;
+                } else if ((h0 & 0xFBF0) == 0xF2C0 && low[reg])
+                    full[reg] = mov_value(mem, low[reg], at);
+                else if (h0 == 0xEEB8 && h1 == 0x0A40) // vcvt.f32.u32 s0,s0
+                    converted = true;
+                else if ((h0 & 0xFFF0) == 0xED80 && h1 == 0x0A00) { // vstr s0,[rA]
+                    const Address value = full[h0 & 0xF];
+                    if (converted && value && value != tick_dt && std::ranges::find(cached, value) == cached.end())
+                        cached.push_back(value);
+                    break;
+                } else if (!((h0 == 0xEE20 || h0 == 0xEE80) && h1 == 0x0A20) && writes_s0(h0, h1))
+                    break; // s0 is no longer k * ticks
+                at += 4;
+            }
+        }
+    }
+
+    const Address disp_stub = create_hle_stub(mem, 0x0E3D7A12, "onePieceUwrDisplayWait");
+    const Address sync_stub = create_hle_stub(mem, 0x0E3D7A11, "onePieceUwrSyncRate");
+    if (!disp_stub || !sync_stub)
+        return;
+    // the globals, read from the code before the hooks overwrite it (last_vcount's movw and the frame's movw/movt)
+    one_piece_uwr.ticks = ticks;
+    one_piece_uwr.tick_dt = tick_dt;
+    one_piece_uwr.interval = mov_value(mem, disp + 26, disp + 34);
+    one_piece_uwr.last_vcount = mov_value(mem, disp + 16, disp + 20);
+    one_piece_uwr.skip_on = mov_value(mem, disp + 56, disp + 60);
+    one_piece_uwr.extra = mov_value(mem, disp + 66, disp + 70);
+    one_piece_uwr.skip_count = mov_value(mem, disp + 84, disp + 88);
+    one_piece_uwr.frame_flag = mov_value(mem, frame + 2, frame + 6);
+    one_piece_uwr.cached = std::move(cached);
+    // The waits: the call, then b.n to the code after them; the frame's movw/movt r0,flag; ldr r0,[r0]: the call
+    const Address hook = disp + 8;
+    const Address resume = disp + 158;
+    const auto disp_call = branch_code(disp_stub, true);
+    const auto sync_call = branch_code(sync_stub, true);
+    const uint16_t disp_code[] = { disp_call[0], disp_call[1], disp_call[2], disp_call[3], disp_call[4],
+        static_cast<uint16_t>(0xE000 | ((resume - (hook + 14)) >> 1 & 0x7FF)) };
+    if (!write_guest_code(mem, hook, disp_code, sizeof(disp_code)) || !write_guest_code(mem, frame + 2, sync_call.data(), sizeof(sync_call)))
+        return;
+    LOG_INFO("{}: One Piece: Unlimited World Red 60 fps with the vblank above 60 Hz (guest code fix at 0x{:08X}, 0x{:08X}, {} cached tick values)",
+        module.module_name, hook, frame + 2, one_piece_uwr.cached.size());
+}
+
 } // namespace
 
 EXPORT(Address, epicMickeyPhysicsWorld) {
@@ -2693,6 +2848,72 @@ EXPORT(Address, awSaoSyncRate) {
     return *Ptr<const Address>(aw_sao.input).get(mem);
 }
 
+// In place of the display callback's waits: a vblank, then until the interval (and after a late frame the extra
+// vblanks) has gone by since the last frame, all counted in 60 Hz vcounts as on the console
+EXPORT(void, onePieceUwrDisplayWait) {
+    MemState &mem = emuenv.mem;
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    if (!thread)
+        return;
+    // what sceDisplayGetVcount returns
+    const auto vcount = [&emuenv] { return static_cast<int32_t>(emuenv.display.vcount_60hz.load(std::memory_order_relaxed) & 0xFFFF); };
+    // sceDisplayWaitVblankStart, up to the next 60 Hz vblank whatever the vblank rate
+    const auto wait_vblank = [&] {
+        const uint64_t from = emuenv.display.vcount_60hz.load(std::memory_order_relaxed);
+        do {
+            if (wait_vblank_start(emuenv, *thread, 1, false) < 0)
+                return false;
+        } while (emuenv.display.vcount_60hz.load(std::memory_order_relaxed) == from && emuenv.display.active_vblank_rate.load(std::memory_order_relaxed) > 60);
+        return true;
+    };
+    if (!wait_vblank())
+        return;
+    int32_t &last = *Ptr<int32_t>(one_piece_uwr.last_vcount).get(mem);
+    int32_t &extra = *Ptr<int32_t>(one_piece_uwr.extra).get(mem);
+    const int32_t interval = *Ptr<const int32_t>(one_piece_uwr.interval).get(mem);
+    int32_t diff = vcount() - last;
+    if (diff < 0)
+        diff += 0x10000;
+    const int32_t wait_for = interval + extra;
+    // A late frame: its next render is skipped, and the frame after it waits for both (the game adds 2, its interval)
+    if (*Ptr<const uint8_t>(one_piece_uwr.skip_on).get(mem) != 0 && interval < diff) {
+        *Ptr<int32_t>(one_piece_uwr.skip_count).get(mem) = 1;
+        extra = interval;
+    } else
+        extra = 0;
+    while (diff < wait_for && wait_vblank())
+        ++diff;
+    last = vcount();
+}
+
+// At the top of each frame of the main loop: the tick count and the interval follow the vblank rate
+EXPORT(uint32_t, onePieceUwrSyncRate) {
+    MemState &mem = emuenv.mem;
+    auto &uwr = one_piece_uwr;
+    uint32_t &ticks = *Ptr<uint32_t>(uwr.ticks).get(mem);
+    uint32_t &interval = *Ptr<uint32_t>(uwr.interval).get(mem);
+    // The game sets both once at boot, before its first frame
+    if (!uwr.game_ticks) {
+        uwr.game_ticks = ticks;
+        uwr.game_interval = interval;
+    }
+    const bool fast = emuenv.display.active_vblank_rate.load(std::memory_order_relaxed) > 60;
+    const uint32_t want_ticks = fast ? 1u : uwr.game_ticks;
+    if (ticks != want_ticks) {
+        const float scale = static_cast<float>(want_ticks) / static_cast<float>(ticks);
+        for (const Address value : uwr.cached)
+            *Ptr<float>(value).get(mem) *= scale;
+        ticks = want_ticks;
+        *Ptr<float>(uwr.tick_dt).get(mem) = static_cast<float>(want_ticks) / 60.f;
+    }
+    interval = fast ? 1u : uwr.game_interval;
+    if (fast != uwr.fast) {
+        uwr.fast = fast;
+        LOG_INFO("One Piece: Unlimited World Red: {} fps", fast ? 60 : 30);
+    }
+    return *Ptr<const uint32_t>(uwr.frame_flag).get(mem);
+}
+
 EXPORT(Address, soulSacrificeFrameTimer) {
     MemState &mem = emuenv.mem;
     const Address holder = *Ptr<const Address>(soul_sacrifice.holder).get(mem);
@@ -2737,6 +2958,8 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         find_soul_sacrifice_frame_rate(emuenv, module);
     if (is_module(module, AW_VS_SAO))
         find_aw_sao_frame_rate(emuenv, module);
+    if (is_module(module, ONE_PIECE_UWR))
+        find_one_piece_uwr_frame_rate(emuenv, module);
     if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
         find_ratchet_ticks(emuenv, module);
     // Jak 2 and 3 measure their frames against the vblank
