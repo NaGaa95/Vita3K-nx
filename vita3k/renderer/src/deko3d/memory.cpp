@@ -73,8 +73,9 @@ void Ring::destroy() {
     head = tail = 0;
 }
 
-uint8_t *Ring::allocate(uint32_t size, DkGpuAddr &address) {
-    if (size > capacity) {
+uint8_t *Ring::allocate(uint32_t size, DkGpuAddr &address, uint32_t before) {
+    before = align(before, alignment);
+    if (size > capacity || before > capacity - size) {
         LOG_ERROR_ONCE("{} bytes do not fit in the {} ring", size, name);
         return nullptr;
     }
@@ -83,6 +84,8 @@ uint8_t *Ring::allocate(uint32_t size, DkGpuAddr &address) {
         uint64_t start = align(head, static_cast<uint64_t>(alignment));
         if (static_cast<uint64_t>(offset_of(start)) + size > capacity)
             start += capacity - offset_of(start);
+        if (offset_of(start) < before)
+            start += before - offset_of(start);
 
         if (start + size - tail <= capacity) {
             head = start + size;

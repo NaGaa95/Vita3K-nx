@@ -57,8 +57,9 @@ public:
     bool create(DkDevice device, uint32_t capacity, const char *name, uint32_t alignment, bool cpu_cached = false);
     void destroy();
 
-    // nullptr when it cannot fit
-    uint8_t *allocate(uint32_t size, DkGpuAddr &address);
+    // nullptr when it cannot fit. The bytes before, counted back from the allocation, are in the ring too (they are
+    // not allocated, only addresses that the GPU can read).
+    uint8_t *allocate(uint32_t size, DkGpuAddr &address, uint32_t before = 0);
 
     uint64_t get_head() const {
         return head;

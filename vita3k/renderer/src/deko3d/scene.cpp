@@ -233,27 +233,47 @@ static void finish_draw(DKContext &context) {
     context.state.release_draw_data();
 }
 
-static uint32_t max_index_of(const void *indices, size_t count, SceGxmIndexFormat format) {
-    uint32_t max_index = 0;
+// the lowest and the highest index of a draw
+struct IndexRange {
+    uint32_t lowest = 0;
+    uint32_t highest = 0;
+};
+
+static IndexRange index_range_of(const void *indices, size_t count, SceGxmIndexFormat format) {
+    if (count == 0)
+        return {};
     if (format == SCE_GXM_INDEX_FORMAT_U16) {
         const uint16_t *data = static_cast<const uint16_t *>(indices);
+        uint16x8_t lowest = vdupq_n_u16(UINT16_MAX);
         uint16x8_t highest = vdupq_n_u16(0);
         size_t i = 0;
-        for (; i + 8 <= count; i += 8)
-            highest = vmaxq_u16(highest, vld1q_u16(data + i));
-        uint16x4_t half = vmax_u16(vget_low_u16(highest), vget_high_u16(highest));
-        half = vpmax_u16(half, half);
-        half = vpmax_u16(half, half);
-        uint16_t max16 = vget_lane_u16(half, 0);
-        for (; i < count; i++)
+        for (; i + 8 <= count; i += 8) {
+            const uint16x8_t values = vld1q_u16(data + i);
+            lowest = vminq_u16(lowest, values);
+            highest = vmaxq_u16(highest, values);
+        }
+        uint16x4_t low_half = vmin_u16(vget_low_u16(lowest), vget_high_u16(lowest));
+        low_half = vpmin_u16(low_half, low_half);
+        low_half = vpmin_u16(low_half, low_half);
+        uint16x4_t high_half = vmax_u16(vget_low_u16(highest), vget_high_u16(highest));
+        high_half = vpmax_u16(high_half, high_half);
+        high_half = vpmax_u16(high_half, high_half);
+        uint16_t min16 = vget_lane_u16(low_half, 0);
+        uint16_t max16 = vget_lane_u16(high_half, 0);
+        for (; i < count; i++) {
+            min16 = std::min(min16, data[i]);
             max16 = std::max(max16, data[i]);
-        max_index = max16;
-    } else {
-        const uint32_t *data = static_cast<const uint32_t *>(indices);
-        for (size_t i = 0; i < count; i++)
-            max_index = std::max(max_index, data[i]);
+        }
+        return { min16, max16 };
     }
-    return max_index;
+
+    const uint32_t *data = static_cast<const uint32_t *>(indices);
+    IndexRange range{ UINT32_MAX, 0 };
+    for (size_t i = 0; i < count; i++) {
+        range.lowest = std::min(range.lowest, data[i]);
+        range.highest = std::max(range.highest, data[i]);
+    }
+    return range;
 }
 
 #ifndef __SWITCH2__
@@ -452,8 +472,9 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     }
 
     const VertexInput &input = pipeline.input;
+    uint32_t min_vertex = 0;
     uint32_t max_vertex = 0;
-    bool has_max_vertex = false;
+    bool has_vertex_range = false;
 
     std::array<DkBufExtents, DK_MAX_VERTEX_BUFFERS> extents{};
     for (uint32_t buffer = 0; buffer < input.buffer_count; buffer++) {
@@ -464,10 +485,13 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
 
         const SceGxmVertexStream &gxm_stream = gxm_vertex_program.streams[stream_index];
         const bool instanced = gxm::is_stream_instancing(SceGxmIndexSource(gxm_stream.indexSource));
-        if (!instanced && gxm_stream.stride != 0 && !has_max_vertex) {
+        const bool indexed = !instanced && gxm_stream.stride != 0;
+        if (indexed && !has_vertex_range) {
             // the vertices are fetched at index + base_vertex
-            max_vertex = max_index_of(indices_ptr, count, format) + static_cast<uint32_t>(std::max(base_vertex, 0));
-            has_max_vertex = true;
+            const IndexRange range = index_range_of(indices_ptr, count, format);
+            min_vertex = static_cast<uint32_t>(std::max<int64_t>(int64_t{ range.lowest } + base_vertex, 0));
+            max_vertex = range.highest + static_cast<uint32_t>(std::max(base_vertex, 0));
+            has_vertex_range = true;
         }
         const uint64_t records = gxm_stream.stride == 0 ? 1 : instanced ? instance_count
                                                                         : uint64_t(max_vertex) + 1;
@@ -480,23 +504,37 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         }
 
         const uint32_t size = static_cast<uint32_t>(needed);
+        // Many draws share one buffer, each with its own vertices. Only those of the draw are brought up to date or
+        // copied: a draw would otherwise copy the buffer from its start when a page of it is written to often.
+        const uint32_t first = (indexed && record_size != 0) ? min_vertex * gxm_stream.stride : 0;
+        const Address read_base = base + first;
+        const uint32_t read_size = size - first;
+        Ring &ring = state.rings[RING_VERTEX];
         DkGpuAddr address = state.get_matching_mapping(base, size);
 #ifdef VITA3K_IDENTITY_MEMORY
-        if (address && !state.guest_mirror.is_current(base, size)) {
-            if (size <= state.rings[RING_VERTEX].size() / 4 && state.guest_mirror.is_hot(base, size))
+        if (address && !state.guest_mirror.is_current(read_base, read_size)) {
+            if (size <= ring.size() / 4 && state.guest_mirror.is_hot(read_base, read_size))
                 address = 0;
             else
-                state.clean_guest_range(Ptr<uint8_t>(base).get(mem), size);
+                state.clean_guest_range(Ptr<uint8_t>(read_base).get(mem), read_size);
         }
 #else
         if (address)
-            state.clean_guest_range(Ptr<uint8_t>(base).get(mem), size);
+            state.clean_guest_range(Ptr<uint8_t>(read_base).get(mem), read_size);
 #endif
         if (!address) {
-            uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, address);
+            // The buffer is bound where vertex 0 would be, and that address has to be in the ring too. The game can
+            // write other indices at any time: a vertex below the first one must not be outside the memory of the GPU.
+            const uint32_t skipped = (uint64_t{ size } + ring.alignment <= ring.size()) ? first : 0;
+            const Address copy_base = base + skipped;
+            const uint32_t copy_size = size - skipped;
+            // at the same place in a line of the ring as in guest memory
+            const uint32_t lead = copy_base % ring.alignment;
+            uint8_t *const copy = ring.allocate(lead + copy_size, address, skipped - std::min(skipped, lead));
             if (!copy)
                 return false;
-            memcpy(copy, Ptr<const uint8_t>(base).get(mem), size);
+            memcpy(copy + lead, Ptr<const uint8_t>(copy_base).get(mem), copy_size);
+            address = address + lead - skipped;
         }
         extents[buffer] = { address, size };
     }
