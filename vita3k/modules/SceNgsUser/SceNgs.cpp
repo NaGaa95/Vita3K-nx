@@ -471,8 +471,10 @@ EXPORT(SceInt32, sceNgsSystemRelease, ngs::System *system) {
     {
         ngs::VoiceScheduler &scheduler = system->voice_scheduler();
         std::unique_lock<std::recursive_mutex> lock(scheduler.mutex);
-        if (scheduler.is_updating && scheduler.updating_thread != thread_id) {
-            LOG_WARN_ONCE("sceNgsSystemRelease called during a ngs update, contact devs if your game softlocks now.");
+        if (scheduler.is_updating) {
+            // A callback must return to the scheduler that releasing the system would destroy.
+            if (scheduler.updating_thread == thread_id)
+                return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
 
             guest_sched_release_for_block();
             scheduler.condvar.wait(lock, [&] { return !scheduler.is_updating; });
