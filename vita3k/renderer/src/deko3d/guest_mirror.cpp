@@ -16,6 +16,10 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <renderer/deko3d/guest_mirror.h>
+
+// The copy needs guest addresses to be host addresses (the 32-bit build): without, vertices and indices
+// are copied for each draw
+#ifdef VITA3K_IDENTITY_MEMORY
 #include <renderer/deko3d/memory.h>
 
 #include <mem/functions.h>
@@ -312,3 +316,40 @@ void GuestMirror::forget(const Address address, const uint32_t size) {
 }
 
 } // namespace renderer::deko3d
+
+#else
+
+namespace renderer::deko3d {
+
+struct GuestMirror::Window {};
+
+GuestMirror::GuestMirror() = default;
+GuestMirror::~GuestMirror() = default;
+
+bool GuestMirror::init(DkDevice) {
+    return false;
+}
+
+void GuestMirror::destroy() {}
+
+DkGpuAddr GuestMirror::find(Address, uint32_t) {
+    return 0;
+}
+
+bool GuestMirror::is_current(Address, uint32_t) const {
+    return false;
+}
+
+bool GuestMirror::is_hot(Address, uint32_t) {
+    return false;
+}
+
+void GuestMirror::update(MemState &, Address, uint32_t) {}
+
+void GuestMirror::keep_gpu_writes(Address, uint32_t) {}
+
+void GuestMirror::forget(Address, uint32_t) {}
+
+} // namespace renderer::deko3d
+
+#endif

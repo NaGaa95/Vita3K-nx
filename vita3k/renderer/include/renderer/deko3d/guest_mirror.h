@@ -25,6 +25,8 @@
 #include <memory>
 
 struct MemState;
+// libnx's (the Switch 2's deko3d does not declare it)
+struct NvAddressSpace;
 
 namespace renderer::deko3d {
 
