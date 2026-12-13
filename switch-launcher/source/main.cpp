@@ -75,6 +75,8 @@ static const char *CACHE_DIR   = "sdmc:/switch/vita3k/cache";
 static const char *INSTALL_DIR = "sdmc:/switch/vita3k/install";
 static const char *LSFG_DIR    = "sdmc:/switch/vita3k/lsfg";
 static const char *LSFG_DLL_FILE = "sdmc:/switch/vita3k/lsfg/Lossless.dll";
+// The folder homebrew with frame generation share: looked in first
+static const char *LSFG_SHARED_DLL_FILE = "sdmc:/config/lsfg/Lossless.dll";
 static const char *EMU_HOST_DIR= "sdmc:/switch/vita3k/.emu";
 #ifdef __SWITCH2__
 // The Switch 2 core has names of its own, so one SD card can serve both consoles.
@@ -238,13 +240,21 @@ static int allowedCpuCores() {
 #endif
 }
 
+// A Lossless.dll in Vita3K's own folder moves to the shared one, unless one is there already.
+static void shareLsfgDll() {
+  if(regularFileExists(LSFG_SHARED_DLL_FILE)||!regularFileExists(LSFG_DLL_FILE))return;
+  mkdir("sdmc:/config",0777);
+  mkdir("sdmc:/config/lsfg",0777);
+  if(rename(LSFG_DLL_FILE,LSFG_SHARED_DLL_FILE)==0)rmdir(LSFG_DIR);
+}
+
 // Checked at most once a second: the settings screens ask every frame.
 static bool lsfgDllInstalled() {
   static bool installed=false;
   static Uint32 checked=0;
   const Uint32 now=SDL_GetTicks();
   if(!checked||now-checked>=1000){
-    installed=regularFileExists(LSFG_DLL_FILE);
+    installed=regularFileExists(LSFG_SHARED_DLL_FILE)||regularFileExists(LSFG_DLL_FILE);
     checked=now?now:1;
   }
   return installed;
@@ -3020,7 +3030,7 @@ static void showOptionHelp(const char *section,const Opt &option,const char *sco
   const char *kind=help?help->kind:(option.type==OT_STATUS?"Required component":"Settings category");
   const std::string description=help?help->text:
     (option.type==OT_STATUS
-      ?"Place Lossless.dll in sdmc:/switch/vita3k/lsfg/. The proprietary DLL is never bundled with Vita3K."
+      ?"Place Lossless.dll in sdmc:/config/lsfg/. The proprietary DLL is never bundled with Vita3K."
       :"Opens this Vita3K settings category.");
   showHelpCard(section,option.label,kind,description,
                option.type==OT_SUBMENU?nullptr:value,scope);
@@ -5909,7 +5919,7 @@ static void libraryStorageScreen(){
 
 static const char *settingsCategoryDescription(int screen){
   switch(screen){
-    case SCR_FRAMEGEN:return "Configures LSFG 2x frame generation. Lossless.dll must be installed separately in sdmc:/switch/vita3k/lsfg/.";
+    case SCR_FRAMEGEN:return "Configures LSFG 2x frame generation. Lossless.dll must be installed separately in sdmc:/config/lsfg/.";
     case SCR_EMULATION:return "Controls Vita module loading and CPU execution.";
     case SCR_GRAPHICS:return "Controls renderer selection, graphics quality, scaling, caches, and performance diagnostics.";
     case SCR_AUDIO:return "Controls Switch audio output, volume, and Vita NGS support.";
@@ -8422,10 +8432,11 @@ int main(int argc, char **argv){
   const char *directories[]={
     "sdmc:/switch",DATA_DIR,COVERS_DIR,GAMECFG_DIR,
     "sdmc:/switch/vita3k/vita","sdmc:/switch/vita3k/vita/ux0",APP_DIR,
-    CACHE_DIR,INSTALL_DIR,LSFG_DIR,EMU_HOST_DIR
+    CACHE_DIR,INSTALL_DIR,EMU_HOST_DIR
   };
   for(const char *directory:directories)
     if(!ensureDirectory(directory)) return startupFailure("Could not create the Vita3K data directories.");
+  shareLsfgDll();
   compatdb_load(CACHE_DIR);
   std::string importRecoveryError;
   const bool importRecoveryOk=recoverInterruptedImports(importRecoveryError);
