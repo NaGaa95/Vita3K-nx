@@ -463,10 +463,6 @@ vk::ImageView OverlayRenderer::upload_font(vk::CommandBuffer cmd, const overlay:
     if (entry.image.image && entry.layers == dims.depth)
         return entry.image.view;
 
-    const auto &glyph_data = f->get_glyph_data();
-    if (glyph_data.empty())
-        return {};
-
     vk::Device device = m_state->device;
 
     entry.image.destroy();
@@ -518,7 +514,8 @@ vk::ImageView OverlayRenderer::upload_font(vk::CommandBuffer cmd, const overlay:
 
     vkutil::Buffer staging(total_size);
     staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
-    memcpy(staging.mapped_data, glyph_data.data(), total_size);
+    for (uint32_t layer = 0; layer < dims.depth; ++layer)
+        memcpy(static_cast<uint8_t *>(staging.mapped_data) + layer * page_size, f->get_glyph_page(layer), page_size);
 
     vk::ImageSubresourceRange range{
         .aspectMask = vk::ImageAspectFlagBits::eColor,

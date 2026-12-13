@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Du har vunnit en trophy!"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Håll ned för att spela nu"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Håll ned för att gå tillbaka"
   }
 }

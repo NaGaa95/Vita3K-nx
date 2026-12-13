@@ -201,6 +201,11 @@ void dkDeviceDestroy(DkDevice obj)
 	delete obj;
 }
 
+NvAddressSpace* dkDeviceGetAddrSpace(DkDevice obj)
+{
+	return obj->getAddrSpace();
+}
+
 void* ObjBase::operator new(size_t size, DkDevice device)
 {
 	return device->allocMem(size);

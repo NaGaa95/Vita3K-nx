@@ -106,5 +106,11 @@
   },
   "message.load_app_failed": {
     "message": "Failed to load \"{}\".\nCheck vita3k.log to see console output for details.\n1. Have you installed the firmware?\n2. Re-dump your own PS Vita app/game and install it on Vita3K.\n3. If you want to install or boot Vitamin, it is not supported."
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Hold to play now"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Hold to go back"
   }
 }

@@ -169,9 +169,17 @@ COMMAND_SET_STATE(uniform_buffer) {
     }
 }
 
+COMMAND_SET_STATE(uniform_ring) {
+    TRACY_FUNC_COMMANDS_SET_STATE(uniform_ring);
+    const bool is_fragment = helper.pop<bool>();
+    const uint32_t position = helper.pop<uint32_t>();
+    render_context->uniform_rings[is_fragment].read.store(position, std::memory_order_release);
+}
+
 COMMAND_SET_STATE(viewport) {
     TRACY_FUNC_COMMANDS_SET_STATE(viewport);
     const bool flat = helper.pop<bool>();
+    const bool previous_flat = render_context->record.viewport_flat;
     render_context->record.viewport_flat = flat;
 
     const float previous_flip_y = render_context->record.viewport_flip[1];
@@ -242,6 +250,28 @@ COMMAND_SET_STATE(viewport) {
 #ifdef __SWITCH__
         case Backend::Deko3D:
             deko3d::sync_viewport_flat(*static_cast<deko3d::DKContext *>(render_context));
+            break;
+#endif
+
+        default:
+            REPORT_MISSING(renderer.current_backend);
+            break;
+        }
+    }
+
+    if (previous_flat != flat && render_context->record.cull_mode != SCE_GXM_CULL_NONE) {
+        switch (renderer.current_backend) {
+        case Backend::OpenGL:
+            gl::sync_cull(render_context->record);
+            break;
+
+        case Backend::Vulkan:
+            vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+            break;
+
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
             break;
 #endif
 
@@ -691,6 +721,7 @@ COMMAND(handle_set_state) {
         set(GXMState::FragmentProgramEnable, cmd_set_state_fragment_program_enable);
         set(GXMState::VisibilityBuffer, cmd_set_state_visibility_buffer);
         set(GXMState::VisibilityIndex, cmd_set_state_visibility_index);
+        set(GXMState::UniformRing, cmd_set_state_uniform_ring);
         return result;
     }();
 

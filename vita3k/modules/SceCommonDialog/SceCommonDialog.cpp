@@ -1340,11 +1340,15 @@ EXPORT(SceInt32, sceSaveDataDialogGetResult, SceSaveDataDialogResult *result) {
         }
         if (result->slotInfo && selected < save_dialog.slot_info.size()) {
             result_slotinfo->isExist = save_dialog.slot_info[selected].isExist;
-            // slotParam is the game's buffer for the details of the slot
-            SceAppUtilSaveDataSlotParam slot_param;
-            if (result_slotinfo->slotParam && result_slotinfo->isExist && selected < save_dialog.slot_id.size()
-                && sdslot_read_slot_param(emuenv, save_dialog.slot_id[selected], &slot_param, export_name))
-                copy_to_guest(emuenv.mem, result_slotinfo->slotParam.address(), &slot_param, sizeof(slot_param));
+            // slotParam points at the game's own buffer: the slot's details are written into
+            // it, the pointer stays the game's. (It used to be set to the dialog's copy, which
+            // is never filled: on the 32-bit build the field is the game's pointer, so games
+            // got a null one back and crashed reading it, To LOVE-Ru Darkness among them.)
+            if (result_slotinfo->slotParam && result_slotinfo->isExist && selected < save_dialog.slot_id.size()) {
+                const Address param = result_slotinfo->slotParam.address();
+                if (is_valid_addr_range(emuenv.mem, param, param + sizeof(SceAppUtilSaveDataSlotParam) - 1))
+                    sdslot_read_slot_param(emuenv, save_dialog.slot_id[selected], result_slotinfo->slotParam.get(emuenv.mem), export_name);
+            }
         }
         result->userdata = save_dialog.userdata;
         return 0;

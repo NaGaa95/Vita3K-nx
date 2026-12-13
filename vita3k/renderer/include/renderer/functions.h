@@ -20,6 +20,7 @@
 #include <renderer/commands.h>
 #include <renderer/types.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -286,6 +287,8 @@ uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uin
 bool has_uploaded_mipmaps(const SceGxmTexture &texture);
 // get the size of the guest memory read when uploading every mip of every face
 uint32_t texture_source_size(const SceGxmTexture &texture);
+// get the byte stride between consecutive faces of a cubemap texture
+uint32_t cube_face_stride(const SceGxmTexture &texture);
 
 uint32_t decode_morton2_x(uint32_t code);
 uint32_t decode_morton2_y(uint32_t code);
@@ -299,5 +302,71 @@ uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem
 bool convert_base_texture_format_to_base_color_format(SceGxmTextureBaseFormat format, SceGxmColorBaseFormat &color_format);
 
 } // namespace texture
+
+#ifdef __SWITCH__
+// For the performance log: frames presented and the time the render thread
+// spent in the swap (waiting for vsync or for the GPU to free a buffer) since
+// the previous call.
+struct PresentStats {
+    uint32_t presents = 0;
+    uint64_t swap_wait_us = 0;
+    uint64_t longest_swap_us = 0;
+    // Presents at which the GPU was still busy with the previous frame.
+    uint32_t gpu_behind = 0;
+    // The game's GPU command lists (one per scene, roughly) and the queue to
+    // the render thread: the time submitters spent waiting for room in it, and
+    // the most lists it held (how far the game ran ahead of the screen).
+    uint32_t command_lists = 0;
+    uint64_t submit_wait_us = 0;
+    uint32_t max_queued = 0;
+    // Vulkan (Switch): frames whose GPU time was measured (timestamps around
+    // each scene's command buffers), the GPU's time on their scenes summed and
+    // from the first scene's start to the last one's end, the render thread's
+    // wait at the start of a frame for the GPU to finish an earlier one, and
+    // its wait for a swapchain image.
+    uint32_t gpu_frames = 0;
+    uint64_t gpu_busy_us = 0;
+    uint64_t gpu_span_us = 0;
+    uint64_t frame_wait_us = 0;
+    uint64_t acquire_wait_us = 0;
+    // Vulkan Double Buffer (Switch, identity memory): bytes of guest buffers
+    // compared on pages the game rewrites every frame (vertex data / the rest)
+    // and on pages being protected, and pages protected.
+    uint64_t buffer_hashed_hot_vertex_bytes = 0;
+    uint64_t buffer_hashed_hot_other_bytes = 0;
+    uint64_t buffer_hashed_verify_bytes = 0;
+    uint32_t buffer_protected_pages = 0;
+    // Draws split into one draw per primitive (framebuffer fetch kept in order,
+    // a draw call and a barrier each), their primitives, and textures put in the
+    // place of others in a full texture cache.
+    uint32_t ordered_draws = 0;
+    uint64_t ordered_primitives = 0;
+    uint32_t textures_replaced = 0;
+    // Vulkan (Switch): the memory the allocator holds in blocks and the part of
+    // it allocated.
+    uint64_t gpu_block_bytes = 0;
+    uint64_t gpu_allocated_bytes = 0;
+    // Guest memory the game mapped for the GPU (with Double Buffer, a copy of
+    // it is part of the allocated bytes).
+    uint64_t gpu_mapped_bytes = 0;
+};
+PresentStats take_present_stats();
+#ifdef __SWITCH__
+// The Vulkan backend's part (vulkan/context.cpp), added by take_present_stats.
+void take_vulkan_frame_stats(PresentStats &stats);
+// Textures put in the place of others in a full texture cache (texture/cache.cpp).
+extern std::atomic<uint32_t> g_textures_replaced;
+#endif
+
+// OpenGL ring buffers by kind (vertex, index, uniform storage, uniform blocks,
+// others): bytes handed out, wraps and time waited for the GPU at a wrap.
+constexpr size_t RING_KINDS = 5;
+struct RingStats {
+    uint64_t bytes[RING_KINDS] = {};
+    uint32_t wraps[RING_KINDS] = {};
+    uint64_t wait_us[RING_KINDS] = {};
+};
+RingStats take_ring_stats();
+#endif
 
 } // namespace renderer

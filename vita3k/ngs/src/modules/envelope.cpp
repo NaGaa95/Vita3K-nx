@@ -40,7 +40,7 @@ static void restart_envelope(EnvelopeLogicalState *logical) {
 
 // A rewritten point set reshapes the envelope at the voice's current time; only
 // starting the voice rewinds it. Restarting on every write kept Gundam Breaker 3's
-// music from ever fading out.
+// music from ever fading out. From Vita3K-Plus (nckstwrt).
 void EnvelopeModule::on_param_change(const MemState &mem, ModuleData &data) {
 }
 
@@ -172,7 +172,62 @@ bool EnvelopeModule::process(KernelState &kern, const MemState &mem, const SceUI
         state->nReleasing = logical->releasing ? 1 : 0;
     }
 
-    if (signal) {
+    VoiceHwState &hw = data.hw_state();
+    if (hw.tick_use_hw) {
+        if (hw.tick_produced_pcm16 && hw.tick_pcm16_frames > 0) {
+            const uint32_t frames = hw.tick_pcm16_frames;
+            const uint32_t ch = static_cast<uint32_t>(hw.tick_pcm16_channels);
+            int16_t *pcm = hw.tick_pcm16.data();
+            const size_t total = static_cast<size_t>(frames) * ch;
+            if (std::fabs(start_gain - 1.0f) <= 1.0e-5f && std::fabs(end_gain - 1.0f) <= 1.0e-5f) {
+                // Unity gain.
+            } else if (start_gain <= 1.0e-6f && end_gain <= 1.0e-6f) {
+                std::fill_n(pcm, total, int16_t{ 0 });
+            } else if (std::fabs(end_gain - start_gain) <= 1.0e-5f) {
+                if (start_gain <= 1.0f) {
+                    const int32_t g_q15 = static_cast<int32_t>(start_gain * 32768.0f + 0.5f);
+                    for (size_t i = 0; i < total; i++)
+                        pcm[i] = static_cast<int16_t>((static_cast<int32_t>(pcm[i]) * g_q15) >> 15);
+                } else {
+                    const float g = start_gain;
+                    for (size_t i = 0; i < total; i++)
+                        pcm[i] = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(pcm[i] * g), -32768, 32767));
+                }
+            } else if (start_gain <= 1.0f && end_gain <= 1.0f) {
+                const float step = (end_gain - start_gain) / static_cast<float>(frames);
+                float gain = start_gain;
+                if (ch == 1) {
+                    for (uint32_t f = 0; f < frames; f++) {
+                        const int32_t g_q15 = static_cast<int32_t>(gain * 32768.0f);
+                        pcm[f] = static_cast<int16_t>((static_cast<int32_t>(pcm[f]) * g_q15) >> 15);
+                        gain += step;
+                    }
+                } else {
+                    for (uint32_t f = 0; f < frames; f++) {
+                        const int32_t g_q15 = static_cast<int32_t>(gain * 32768.0f);
+                        pcm[f * 2 + 0] = static_cast<int16_t>((static_cast<int32_t>(pcm[f * 2 + 0]) * g_q15) >> 15);
+                        pcm[f * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(pcm[f * 2 + 1]) * g_q15) >> 15);
+                        gain += step;
+                    }
+                }
+            } else {
+                const float step = (end_gain - start_gain) / static_cast<float>(frames);
+                float gain = start_gain;
+                if (ch == 1) {
+                    for (uint32_t f = 0; f < frames; f++) {
+                        pcm[f] = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(pcm[f] * gain), -32768, 32767));
+                        gain += step;
+                    }
+                } else {
+                    for (uint32_t f = 0; f < frames; f++) {
+                        pcm[f * 2 + 0] = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(pcm[f * 2 + 0] * gain), -32768, 32767));
+                        pcm[f * 2 + 1] = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(pcm[f * 2 + 1] * gain), -32768, 32767));
+                        gain += step;
+                    }
+                }
+            }
+        }
+    } else if (signal) {
         const float step = (end_gain - start_gain) / static_cast<float>(granularity);
         float gain = start_gain;
         for (int32_t frame = 0; frame < granularity; frame++) {

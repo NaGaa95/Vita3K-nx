@@ -23,6 +23,8 @@
 #include <mem/functions.h>
 #include <util/float_to_half.h>
 
+#include <xxhash.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -41,10 +43,14 @@ static bool is_separated(const Point *a, const Point *b, float tolerance) {
     for (int i = 0; i < 3; i++) {
         const Point &from = a[i];
         const Point &to = a[(i + 1) % 3];
-        const float length = std::hypot(to.x - from.x, to.y - from.y);
         const float side = cross(from, to, a[(i + 2) % 3]) > 0.0f ? 1.0f : -1.0f;
         const float reach = std::max({ side * cross(from, to, b[0]), side * cross(from, to, b[1]), side * cross(from, to, b[2]) });
-        if (reach <= tolerance * length)
+        // reach <= tolerance * the edge's length, squared: the Switch's math library takes a square root in software
+        if (reach <= 0.0f)
+            return true;
+        const float dx = to.x - from.x;
+        const float dy = to.y - from.y;
+        if (reach * reach <= tolerance * tolerance * (dx * dx + dy * dy))
             return true;
     }
     return false;
@@ -142,7 +148,7 @@ std::span<const OverlapCutter::Part> OverlapCutter::cut_draw(const GxmRecordStat
             const auto same = [](const Point &a, const Point &b) { return a.x == b.x && a.y == b.y; };
             return same(corner[0], corner[1]) || same(corner[1], corner[2]) || same(corner[0], corner[2]);
         };
-        const bool has_sides = record.cull_mode != SCE_GXM_CULL_NONE || record.two_sided == SCE_GXM_TWO_SIDED_ENABLED;
+        const bool has_sides = (!record.viewport_flat && record.cull_mode != SCE_GXM_CULL_NONE) || record.two_sided == SCE_GXM_TWO_SIDED_ENABLED;
         const std::span<const uint32_t> part_ends = cut();
         for (const uint32_t end : part_ends.first(part_ends.size() - 1)) {
             if (!is_strip) {
@@ -168,7 +174,26 @@ std::span<const uint32_t> OverlapCutter::cut() {
     const uint32_t count = static_cast<uint32_t>(corners.size() / 3);
     if (count == 0)
         return ends;
+    if (count < CACHE_MIN_TRIANGLES) {
+        find_ends();
+        return ends;
+    }
 
+    const uint64_t hash = XXH3_64bits(corners.data(), size_t(count) * 3 * sizeof(Point));
+    CachedEnds &cached = cache[hash % CACHE_SIZE];
+    if (cached.hash == hash && cached.count == count) {
+        ends.assign(cached.ends.begin(), cached.ends.end());
+        return ends;
+    }
+    find_ends();
+    cached.hash = hash;
+    cached.count = count;
+    cached.ends.assign(ends.begin(), ends.end());
+    return ends;
+}
+
+void OverlapCutter::find_ends() {
+    const uint32_t count = static_cast<uint32_t>(corners.size() / 3);
     Point low = corners[0];
     Point high = corners[0];
     for (const Point &corner : corners) {
@@ -176,17 +201,35 @@ std::span<const uint32_t> OverlapCutter::cut() {
         high = { std::max(high.x, corner.x), std::max(high.y, corner.y) };
     }
     const float width = high.x - low.x;
-    const float tolerance = std::max(width, high.y - low.y) * 1e-5f;
+    const float height = high.y - low.y;
+    const float tolerance = std::max(width, height) * 1e-5f;
     if (!std::isfinite(tolerance) || tolerance <= 0.0f) {
         ends.push_back(count);
-        return ends;
+        return;
     }
-    const float columns_per_unit = width > 0.0f ? COLUMN_COUNT / width : 0.0f;
 
-    for (std::vector<uint32_t> &column : columns)
-        column.clear();
+    // about two triangles a cell, cells about as wide as they are high (a line of text is long and low)
+    const uint32_t cell_count = std::clamp(count / 2, 1u, MAX_GRID_SIDE * MAX_GRID_SIDE);
+    uint32_t column_count = 1;
+    while (column_count < MAX_GRID_SIDE && float(column_count * column_count) * height < float(cell_count) * width)
+        column_count++;
+    const uint32_t row_count = std::clamp(cell_count / column_count, 1u, MAX_GRID_SIDE);
+    const float columns_per_unit = width > 0.0f ? column_count / width : 0.0f;
+    const float rows_per_unit = height > 0.0f ? row_count / height : 0.0f;
+    if (cells.size() < size_t(column_count) * row_count)
+        cells.resize(size_t(column_count) * row_count);
+    boxes.resize(count);
+    compared_with.assign(count, UINT32_MAX);
+    const auto start_part = [&] {
+        for (const uint32_t cell : used_cells)
+            cells[cell].clear();
+        used_cells.clear();
+        wide.clear();
+        members.clear();
+    };
+
     for (uint32_t i = 0; i < count; i++) {
-        const Point *const triangle = &corners[i * 3];
+        const Point *const triangle = &corners[size_t(i) * 3];
         // draws nothing
         const float area = std::abs(cross(triangle[0], triangle[1], triangle[2]));
         if (!(area > tolerance * tolerance))
@@ -194,32 +237,62 @@ std::span<const uint32_t> OverlapCutter::cut() {
 
         const auto [left, right] = std::minmax({ triangle[0].x, triangle[1].x, triangle[2].x });
         const auto [top, bottom] = std::minmax({ triangle[0].y, triangle[1].y, triangle[2].y });
-        const uint32_t first_column = std::min(static_cast<uint32_t>((left - low.x) * columns_per_unit), COLUMN_COUNT - 1);
-        const uint32_t last_column = std::min(static_cast<uint32_t>((right - low.x) * columns_per_unit), COLUMN_COUNT - 1);
+        boxes[i] = { left, right, top, bottom };
+        const uint32_t first_column = std::min(static_cast<uint32_t>((left - low.x) * columns_per_unit), column_count - 1);
+        const uint32_t last_column = std::min(static_cast<uint32_t>((right - low.x) * columns_per_unit), column_count - 1);
+        const uint32_t first_row = std::min(static_cast<uint32_t>((top - low.y) * rows_per_unit), row_count - 1);
+        const uint32_t last_row = std::min(static_cast<uint32_t>((bottom - low.y) * rows_per_unit), row_count - 1);
+        const bool is_wide = (last_column - first_column + 1) * (last_row - first_row + 1) > MAX_CELLS;
 
         const auto overlaps = [&](const uint32_t other_index) {
-            const Point *const other = &corners[other_index * 3];
-            if (std::max({ other[0].x, other[1].x, other[2].x }) <= left || std::min({ other[0].x, other[1].x, other[2].x }) >= right
-                || std::max({ other[0].y, other[1].y, other[2].y }) <= top || std::min({ other[0].y, other[1].y, other[2].y }) >= bottom)
+            const Box &other = boxes[other_index];
+            if (other.right <= left || other.left >= right || other.bottom <= top || other.top >= bottom)
                 return false;
-            return !is_separated(triangle, other, tolerance) && !is_separated(other, triangle, tolerance);
+            const Point *const other_triangle = &corners[size_t(other_index) * 3];
+            return !is_separated(triangle, other_triangle, tolerance) && !is_separated(other_triangle, triangle, tolerance);
         };
-        bool is_covering = false;
-        for (uint32_t column = first_column; column <= last_column && !is_covering; column++)
-            is_covering = std::ranges::any_of(columns[column], overlaps);
+        bool is_covering;
+        if (is_wide)
+            is_covering = std::ranges::any_of(members, overlaps);
+        else {
+            is_covering = std::ranges::any_of(wide, overlaps);
+            for (uint32_t row = first_row; row <= last_row && !is_covering; row++) {
+                for (uint32_t column = first_column; column <= last_column && !is_covering; column++) {
+                    for (const uint32_t other : cells[row * column_count + column]) {
+                        if (compared_with[other] == i)
+                            continue;
+                        compared_with[other] = i;
+                        if (overlaps(other)) {
+                            is_covering = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         if (is_covering) {
             if (ends.size() + 1 >= MAX_PARTS)
                 break;
             ends.push_back(i);
-            for (std::vector<uint32_t> &column : columns)
-                column.clear();
+            start_part();
         }
-        for (uint32_t column = first_column; column <= last_column; column++)
-            columns[column].push_back(i);
+        members.push_back(i);
+        if (is_wide) {
+            wide.push_back(i);
+            continue;
+        }
+        for (uint32_t row = first_row; row <= last_row; row++) {
+            for (uint32_t column = first_column; column <= last_column; column++) {
+                std::vector<uint32_t> &cell = cells[row * column_count + column];
+                if (cell.empty())
+                    used_cells.push_back(row * column_count + column);
+                cell.push_back(i);
+            }
+        }
     }
     ends.push_back(count);
-    return ends;
+    start_part();
 }
 
 } // namespace renderer

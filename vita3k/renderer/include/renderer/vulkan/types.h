@@ -26,6 +26,11 @@
 #include <shader/uniform_block.h>
 #include <vkutil/objects.h>
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.hpp>
 
@@ -147,6 +152,27 @@ struct ExternalBuffer {
     void *extra;
 };
 
+#ifdef VITA3K_IDENTITY_MEMORY
+// Double Buffer page state (renderer.cpp, BufferTrapping::access_buffer).
+// Shared with the write-protection callbacks, which can outlive the mapping.
+struct SwitchPageTracking {
+    enum : uint8_t {
+        Unknown, // not compared since it was last written: hash it
+        Verifying, // protected, being compared
+        Clean, // protected and matching the Vulkan copy: skip it
+        Written, // the CPU wrote it since (a protection fault)
+        Hot, // written again and again: hashed per scene, never protected
+    };
+    explicit SwitchPageTracking(uint32_t count)
+        : state(std::make_unique<std::atomic<uint8_t>[]>(count))
+        , writes(std::make_unique<uint8_t[]>(count))
+        , page_count(count) {}
+    std::unique_ptr<std::atomic<uint8_t>[]> state;
+    std::unique_ptr<uint8_t[]> writes; // render thread only: times protected and written
+    uint32_t page_count;
+};
+#endif
+
 struct MappedMemory {
     Address address;
     std::variant<ExternalBuffer, vkutil::Buffer> buffer_impl;
@@ -177,6 +203,9 @@ struct MappedMemory {
     uint32_t checked_begin = 0;
     uint32_t checked_end = 0;
 #endif
+#ifdef VITA3K_IDENTITY_MEMORY
+    std::shared_ptr<SwitchPageTracking> page_tracking;
+#endif
 };
 
 enum struct BufferType {
@@ -203,19 +232,55 @@ struct TrappedBuffer {
 
 // structure to track which buffer were trapped and if they have been modified
 // this is used for: storage buffers, index buffers and vertex buffers
+// What a buffer access is for (Switch Double Buffer): vertex accesses keep no
+// per-address entry.
+enum class BufferUse {
+    Other,
+    Vertex,
+};
+
 struct BufferTrapping {
     std::map<Address, TrappedBuffer> trapped_buffers;
+#ifdef __SWITCH__
+    // Switch Double Buffer: an entry per index buffer address (for its cached
+    // maximum index); vertex and uniform ranges need none. Dropped between
+    // frames once large (new_frame).
+    std::unordered_map<Address, TrappedBuffer> switch_entries;
+#endif
     // Used when no buffer trapping is applied
     TrappedBuffer temp_buffer;
 #ifdef __SWITCH__
     // goes up with each check that finds a change
     uint32_t change_count = 0;
 #endif
+#ifdef VITA3K_IDENTITY_MEMORY
+    // For the performance log: bytes compared on rewritten pages (vertex and
+    // index data / other) and compared while protecting, and pages protected.
+    uint64_t hashed_hot_vertex_bytes = 0;
+    uint64_t hashed_hot_other_bytes = 0;
+    uint64_t hashed_verify_bytes = 0;
+    uint32_t protected_pages = 0;
+#endif
+#ifdef __SWITCH__
+    // Config switches (VKState::late_init): write-protect unchanged pages
+    // instead of comparing them, and clean uploads in batches.
+    bool page_protection = true;
+    bool batched_clean = true;
+    // Uploads to the Vulkan copies since the last queue submission: CPU cache
+    // lines to clean before the GPU reads them, in one call per merged range
+    // (a 32-bit program cleans the cache through the kernel). The render
+    // thread's own (new_frame sets it): it makes the uploads and the
+    // submissions after them; other threads clean at once.
+    std::thread::id render_thread;
+    std::vector<std::pair<uintptr_t, uint32_t>> pending_clean;
+    void queue_clean(const void *address, uint32_t size);
+    void clean_pending();
+#endif
 
     VKState &state;
 
     BufferTrapping(VKState &state);
-    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = false);
+    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = false, BufferUse use = BufferUse::Other);
     void remove_range(Address start, Address end);
 };
 
@@ -252,6 +317,10 @@ struct FrameDoneRequest {
     uint64_t frame_timestamp;
 };
 
+struct DisplayFrameDoneRequest {
+    uint64_t frame_id;
+};
+
 struct SyncSignalRequest {
     SceGxmSyncObject *sync;
     uint32_t timestamp;
@@ -264,7 +333,11 @@ struct PostSurfaceSyncRequest {
     ColorSurfaceCacheInfo *cache_info;
     // the surface can be destroyed or bound again before the conversion
     uint32_t generation;
+    // Raised on each render bind so an older readback cannot stamp its hash over a newer render.
+    uint32_t sync_generation;
     vk::Rect2D rect;
+    // what it copied is a part that a surface-sync-max-pixels scene end picked
+    bool partial;
 };
 
 using CallbackRequestFunction = std::function<void()>;
@@ -281,6 +354,10 @@ struct BufferSyncRequest {
     Address location;
     uint32_t size;
     renderer::texture::ReadbackRows rows;
+    ColorSurfaceCacheInfo *cache_info = nullptr;
+    uint32_t generation = 0;
+    uint32_t sync_generation = 0;
+    bool partial = false;
 };
 
 // A parallel thread is handling these request and telling other waiting threads
@@ -290,6 +367,7 @@ using WaitThreadRequest = std::variant<
     FenceWaitRequest,
     NotificationRequest,
     FrameDoneRequest,
+    DisplayFrameDoneRequest,
     BufferSyncRequest,
     PostSurfaceSyncRequest,
     SyncSignalRequest,
@@ -312,6 +390,12 @@ struct VKContext : public renderer::Context {
     int32_t draw_rect_y0 = INT32_MAX;
     int32_t draw_rect_x1 = 0;
     int32_t draw_rect_y1 = 0;
+    // The same for this scene's draws of at most surface_sync_max_pixels
+    // (render resolution): what a scene end writes back in that mode.
+    int32_t small_draw_x0 = INT32_MAX;
+    int32_t small_draw_y0 = INT32_MAX;
+    int32_t small_draw_x1 = 0;
+    int32_t small_draw_y1 = 0;
 
     vkutil::HostRingBuffer vertex_stream_ring_buffer;
     vkutil::HostRingBuffer index_stream_ring_buffer;
@@ -470,6 +554,20 @@ struct VKContext : public renderer::Context {
     VKRenderTarget *render_target = nullptr;
     vk::Viewport viewport;
     vk::Rect2D scissor;
+
+#ifdef __SWITCH__
+    // GPU time per frame for the performance log: a start and an end timestamp
+    // around each recording (prerender + render command buffers), up to
+    // GPU_TIMER_RECORDINGS per frame, per frame slot; read back once the
+    // slot's frame has finished (new_frame).
+    static constexpr uint32_t GPU_TIMER_RECORDINGS = 64;
+    vk::QueryPool gpu_timer_pool;
+    double gpu_timer_period_ns = 0.0;
+    uint32_t gpu_timer_used[MAX_FRAMES_RENDERING] = {};
+    // Each recording's render target: (width / 8) << 8 | height / 8.
+    uint16_t gpu_timer_target[MAX_FRAMES_RENDERING][GPU_TIMER_RECORDINGS] = {};
+    int gpu_timer_query = -1;
+#endif
 
     // Scale applied to the preserved guest viewport and region clip per scene.
     float surface_downscale = 1.0f;

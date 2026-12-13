@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Je hebt een trofee gewonnen!"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Ingedrukt houden om nu te spelen"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Ingedrukt houden om terug te gaan"
   }
 }

@@ -76,6 +76,8 @@ namespace ngs {
 
 struct PlayerLogicalState : public ModuleLogicalState {
     PCMFrameQueue decoded_pcm;
+    PCM16FrameQueue decoded_pcm16;
+    double pcm16_phase = 0.0;
     StereoRateResampler rate_resampler;
     std::vector<uint8_t> adpcm_buffer;
     // INTERNAL
@@ -92,6 +94,7 @@ struct PlayerRuntimeState : public ModuleRuntimeState {
 
 class PlayerModule : public Module {
 public:
+    static bool can_offload_hw(const MemState &mem, ModuleData &data, double &out_step);
     void set_default_preset(const MemState &mem, ModuleData &data) override;
     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
     uint32_t module_id() const override { return 0x5CE6; }

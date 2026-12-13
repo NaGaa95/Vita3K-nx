@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <module/module.h>
+#include <modules/module_parent.h>
 
 #include <kernel/state.h>
 
@@ -177,6 +178,10 @@ EXPORT(SceUID, _vshKernelSearchModuleByName, const char *module_name, const void
         if (strcmp(mod->info.module_name, module_name) == 0)
             return uid;
     }
+    // Kernel plugins the emulator provides itself: homebrew checks they are
+    // loaded before it starts (so_loader ports: "kubridge.skprx is not installed").
+    if (const SceUID builtin = builtin_kernel_module_uid(module_name); builtin > 0)
+        return builtin;
     return RET_ERROR(SCE_KERNEL_ERROR_MODULEMGR_NO_MOD);
 }
 

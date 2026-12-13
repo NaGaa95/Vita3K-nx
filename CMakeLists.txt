@@ -20,7 +20,12 @@ include(ProcessorCount)
 ProcessorCount(CPU_COUNT)
 
 # Define the Architecture variable, right now it should only contain "x86_64" or "arm64"
-include("external/dynarmic/CMakeModules/DetectArchitecture.cmake")
+if(EXISTS "${CMAKE_SOURCE_DIR}/external/dynarmic/CMakeModules/DetectArchitecture.cmake")
+	include("external/dynarmic/CMakeModules/DetectArchitecture.cmake")
+else()
+	# Without the Dynarmic submodule (the 32-bit Switch build), only AArch32.
+	set(ARCHITECTURE "arm")
+endif()
 
 # Nintendo Switch detection. The NintendoSwitch platform file (loaded during
 # project() above) sets CMAKE_SYSTEM_NAME/NINTENDO_SWITCH, so this must run after

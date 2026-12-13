@@ -110,7 +110,9 @@ bool switch_set_vibration(uint8_t small_motor, uint8_t large_motor) {
     HidVibrationValue value{};
     value.amp_low = std::clamp(static_cast<float>(large_motor) / 255.0f, 0.0f, 1.0f);
     value.freq_low = 160.0f;
-    value.amp_high = std::clamp(static_cast<float>(small_motor) / 255.0f, 0.0f, 1.0f);
+    // A DualShock 3's small motor is only on or off (a game sends 1): felt
+    // at a useful strength rather than 1/255 of it.
+    value.amp_high = small_motor == 0 ? 0.0f : std::clamp(std::max(static_cast<float>(small_motor) / 255.0f, 0.45f), 0.0f, 1.0f);
     value.freq_high = 320.0f;
 
     std::array<HidVibrationValue, 2> values{ value, value };

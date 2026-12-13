@@ -25,7 +25,7 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(VITA3K_SWITCH32)
 // The devkitPro portlib ships libavcodec's public headers but not this internal
 // one, which defines FFCodec and ffcodec(). Without it the AAC decoder has to be
 // driven through avcodec_send_packet/avcodec_receive_frame, which cannot report
@@ -37,6 +37,7 @@ extern "C" {
 // libavcodec.a was compiled with.
 #include "../../../external/ffmpeg/include/libavcodec/codec_internal.h"
 #else
+// The 32-bit build's FFmpeg (deps32, also libavcodec 61.19) installs it.
 #include <libavcodec/codec_internal.h>
 #endif
 }

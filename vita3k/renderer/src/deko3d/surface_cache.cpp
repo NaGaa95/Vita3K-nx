@@ -19,10 +19,12 @@
 
 #include <renderer/deko3d/state.h>
 
+#include <renderer/functions.h>
 #include <renderer/texture/guest_surface.h>
 
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <mem/state.h>
 #include <util/align.h>
 #include <util/change_hash.h>
 #include <util/log.h>
@@ -63,7 +65,9 @@ ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
 
 DKSurfaceCache::DKSurfaceCache(DKState &state)
     : state(state) {
-    color_surface_queue.init(max_surfaces_allowed);
+    // Plants vs. Zombies draws a bank of icons at startup and samples them much later.
+    // Allow another 64 small color surfaces without doubling the number of large targets.
+    color_surface_queue.init(2 * max_surfaces_allowed);
     ds_surface_queue.init(max_surfaces_allowed);
 }
 
@@ -85,20 +89,20 @@ void DKSurfaceCache::clear_color_image(const Image &image) {
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {
-    const DkCmdBuf cmd = state.pre_cmd;
-    const uint32_t source_slot = retrieve_alternate_view(info, DkImageFormat_RG32_Uint, rgba_mapping);
-    state.pre_draw_barrier();
-    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
-
+void DKState::bind_word_copy(const Image &destination, const uint32_t mip, const DkShader &fragment) {
+    const DkCmdBuf cmd = pre_cmd;
+    const uint32_t width = destination.width >> mip;
+    const uint32_t height = destination.height >> mip;
     DkImageView view = destination.view();
     view.format = DkImageFormat_R32_Uint;
+    view.mipLevelOffset = static_cast<uint8_t>(mip);
+    view.mipLevelCount = 1;
     dkCmdBufBindRenderTarget(cmd, &view, nullptr);
-    const DkViewport viewport{ 0.0f, 0.0f, static_cast<float>(destination.width), static_cast<float>(destination.height), 0.0f, 1.0f };
+    const DkViewport viewport{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
     dkCmdBufSetViewports(cmd, 0, &viewport, 1);
     const DkViewportSwizzle swizzle{ DkSwizzle_PositiveX, DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW };
     dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
-    const DkScissor whole{ 0, 0, destination.width, destination.height };
+    const DkScissor whole{ 0, 0, width, height };
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
 
     DkRasterizerState rasterizer;
@@ -119,10 +123,18 @@ void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destina
     dkCmdBufBindDepthStencilState(cmd, &depth_stencil);
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
 
-    const DkShader *const shaders[2] = { &state.shader_cache.word_copy_vertex.handle, &state.shader_cache.word_copy_fragment[word].handle };
+    const DkShader *const shaders[2] = { &shader_cache.word_copy_vertex.handle, &fragment };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
     const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
     dkCmdBufReplayCmds(cmd, clip_words, 2);
+}
+
+void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {
+    const DkCmdBuf cmd = state.pre_cmd;
+    const uint32_t source_slot = retrieve_alternate_view(info, DkImageFormat_RG32_Uint, rgba_mapping);
+    state.pre_draw_barrier();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    state.bind_word_copy(destination, 0, state.shader_cache.word_copy_fragment[word].handle);
     const DkResHandle source = dkMakeTextureHandle(source_slot, NEAREST_SAMPLER_SLOT);
     dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &source, 1);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
@@ -214,65 +226,194 @@ bool DKSurfaceCache::load_guest_content(const MemState &mem, ColorSurfaceCacheIn
     return is_loaded;
 }
 
-void DKSurfaceCache::update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info) {
-    // with surface sync, guest writes are found with a hash
-    if (!state.disable_surface_sync || info.guest_content_frame == state.frame_timestamp || info.last_frame_rendered + FRAMES_BETWEEN_DRAWS >= state.frame_timestamp)
-        return;
+bool DKSurfaceCache::update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, const bool watch_triggered) {
+    // with active full surface sync, guest writes are found with a hash
+    if (!watch_triggered
+        && ((!state.disable_surface_sync && info.need_surface_sync && !info.writeback_partial)
+            || info.guest_content_frame == state.frame_timestamp
+            || info.last_frame_rendered + FRAMES_BETWEEN_DRAWS >= state.frame_timestamp))
+        return false;
     info.guest_content_frame = state.frame_timestamp;
     const uint32_t size = guest_content_size(mem, info);
     if (size == 0 || size > MAX_COMPARED_SIZE)
-        return;
+        return false;
 
     const uint8_t *const bytes = info.data.cast<const uint8_t>().get(mem);
     std::vector<uint8_t> &known = info.guest_content;
     if (known.size() != size) {
         known.assign(bytes, bytes + size);
-        return;
-    }
-    if (memcmp(known.data(), bytes, size) == 0)
-        return;
-
-    // only load what the game wrote, the rest was drawn since
-    uint32_t left = info.original_width;
-    uint32_t right = 0;
-    uint32_t top = info.original_height;
-    uint32_t bottom = 0;
-    const bool tiled = info.tiling == SurfaceTiling::Tiled;
-    const uint32_t step = tiled ? renderer::texture::SURFACE_TILE_SIZE : 1;
-    for (uint32_t y = 0; y < info.original_height; y += step) {
-        const uint8_t *const before = known.data() + y * info.stride_bytes;
-        const uint8_t *const after = bytes + y * info.stride_bytes;
-        if (memcmp(before, after, info.stride_bytes * step) == 0)
-            continue;
-        uint32_t first = 0;
-        uint32_t last = info.original_width;
-        if (!tiled) {
-            const auto differs = [&](uint32_t x) { return memcmp(before + x * sizeof(uint32_t), after + x * sizeof(uint32_t), sizeof(uint32_t)) != 0; };
-            while (first < last && !differs(first))
-                first++;
-            while (last > first && !differs(last - 1))
-                last--;
-            // only the padding after the row
-            if (first == last)
+        if (!watch_triggered)
+            return false;
+        if (!load_guest_content(mem, info, { 0, 0, info.original_width, info.original_height }))
+            return false;
+    } else if (memcmp(known.data(), bytes, size) == 0) {
+        if (!watch_triggered)
+            return false;
+        // The CPU wrote identical bytes (for example memset(0) over guest RAM
+        // that was still all zeros while surface sync was disabled).
+        if (!load_guest_content(mem, info, { 0, 0, info.original_width, info.original_height }))
+            return false;
+    } else {
+        // only load what the game wrote, the rest was drawn since
+        uint32_t left = info.original_width;
+        uint32_t right = 0;
+        uint32_t top = info.original_height;
+        uint32_t bottom = 0;
+        const bool tiled = info.tiling == SurfaceTiling::Tiled;
+        const uint32_t step = tiled ? renderer::texture::SURFACE_TILE_SIZE : 1;
+        for (uint32_t y = 0; y < info.original_height; y += step) {
+            const uint8_t *const before = known.data() + y * info.stride_bytes;
+            const uint8_t *const after = bytes + y * info.stride_bytes;
+            if (memcmp(before, after, info.stride_bytes * step) == 0)
                 continue;
+            uint32_t first = 0;
+            uint32_t last = info.original_width;
+            if (!tiled) {
+                const auto differs = [&](uint32_t x) { return memcmp(before + x * sizeof(uint32_t), after + x * sizeof(uint32_t), sizeof(uint32_t)) != 0; };
+                while (first < last && !differs(first))
+                    first++;
+                while (last > first && !differs(last - 1))
+                    last--;
+                // only the padding after the row
+                if (first == last)
+                    continue;
+            }
+            left = std::min(left, first);
+            right = std::max(right, last);
+            top = std::min(top, y);
+            bottom = y + step;
         }
-        left = std::min(left, first);
-        right = std::max(right, last);
-        top = std::min(top, y);
-        bottom = y + step;
+        known.assign(bytes, bytes + size);
+        if (left >= right || !load_guest_content(mem, info, { left, top, right - left, std::min<uint32_t>(bottom, info.original_height) - top }))
+            return false;
     }
-    known.assign(bytes, bytes + size);
-    if (left >= right || !load_guest_content(mem, info, { left, top, right - left, std::min<uint32_t>(bottom, info.original_height) - top }))
-        return;
     for (CastedTexture &casted : info.casted_textures)
         casted.scene_timestamp = 0;
+    info.gpu_read_scene = 0;
+    info.gpu_read_draw = 0;
+    return true;
+}
+
+#ifdef VITA3K_IDENTITY_MEMORY
+void DKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info) {
+    if (!write_watch_enabled || info.write_watch_armed || !info.data)
+        return;
+    // Active full surface sync writes back on the wait thread and tracks CPU writes via synced_hash.
+    if (!state.disable_surface_sync && info.need_surface_sync && !info.writeback_partial)
+        return;
+    if (info.consecutive_write_watch_hits >= 3 && info.last_write_watch_frame + FRAMES_BETWEEN_DRAWS >= state.frame_timestamp)
+        return;
+    const uint32_t size = guest_content_size(mem, info);
+    if (size == 0 || size > MAX_COMPARED_SIZE)
+        return;
+    const Address surf_start = info.data.address();
+    const Address surf_end = surf_start + size;
+    const Address addr_start = align(surf_start, mem.host_page_size);
+    const Address addr_end = align_down(surf_end, mem.host_page_size);
+    if (addr_end <= addr_start)
+        return;
+
+    if (!info.write_watch)
+        info.write_watch = std::make_shared<SurfaceWriteWatch>();
+    const uint64_t gen = ++info.write_watch_gen;
+    info.write_watch->active_generation.store(gen, std::memory_order_release);
+    info.write_watch_start = addr_start;
+    info.write_watch_end = addr_end;
+    info.write_watch_armed = true;
+    info.write_watch_covers_all = (addr_start == surf_start && addr_end == surf_end);
+
+    add_protect(mem, addr_start, addr_end - addr_start, MemPerm::ReadOnly,
+        [watch = info.write_watch, gen, addr_start, addr_end](Address vaddr, bool write) {
+            if (watch->active_generation.load(std::memory_order_acquire) == gen) {
+                watch->lifted_generation.store(gen, std::memory_order_release);
+                if (write && vaddr >= addr_start && vaddr < addr_end)
+                    watch->written_generation.store(gen, std::memory_order_release);
+            }
+            return true;
+        },
+        &info.write_watch_id);
+}
+
+bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
+    if (!info.write_watch_armed || !info.write_watch)
+        return false;
+    if (info.write_watch->written_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+        info.write_watch_armed = false;
+        info.write_watch_covers_all = false;
+        info.write_watch_id = 0;
+        if (info.last_write_watch_frame != 0 && state.frame_timestamp <= info.last_write_watch_frame + 1) {
+            if (info.consecutive_write_watch_hits < 255)
+                info.consecutive_write_watch_hits++;
+        } else {
+            info.consecutive_write_watch_hits = 1;
+        }
+        info.last_write_watch_frame = state.frame_timestamp;
+        return true;
+    }
+    if (info.write_watch->lifted_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
+        // A write to another address inside a merged protection segment lifted our pages.
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+        info.write_watch_armed = false;
+        info.write_watch_covers_all = false;
+        info.write_watch_id = 0;
+    }
+    return false;
+}
+
+void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem) {
+    if (info.write_watch)
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+    const bool was_armed = info.write_watch_armed;
+    const Address start = info.write_watch_start;
+    const Address end = info.write_watch_end;
+    const uint64_t id = info.write_watch_id;
+    info.write_watch_armed = false;
+    info.write_watch_covers_all = false;
+    info.write_watch_start = 0;
+    info.write_watch_end = 0;
+    info.write_watch_id = 0;
+    if (was_armed && end > start) {
+        if (mem)
+            prepare_guest_write(*mem, start, end - start);
+        else if (state.mem && id != 0)
+            remove_protect(*state.mem, start, id);
+    }
+}
+#endif
+
+bool DKSurfaceCache::check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, const uint64_t scene_timestamp) {
+    if (info.dirty)
+        return true;
+
+    bool hash_valid = false;
+    uint64_t expected_hash = 0;
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        hash_valid = info.synced_hash_valid;
+        expected_hash = info.synced_hash;
+    }
+    if (hash_valid && info.hash_checked_scene != scene_timestamp) {
+        info.hash_checked_scene = scene_timestamp;
+        if (hash_synced_surface(mem, info) != expected_hash)
+            info.dirty = true;
+    }
+    return info.dirty;
 }
 
 void DKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
+#ifdef VITA3K_IDENTITY_MEMORY
+    disarm_write_watch(info);
+    info.last_write_watch_frame = 0;
+    info.consecutive_write_watch_hits = 0;
+#endif
     {
         const std::lock_guard<std::mutex> lock(post_sync_mutex);
         info.generation++;
+        info.sync_generation++;
+        info.synced_hash_valid = false;
     }
+    info.hash_checked_scene = 0;
 
     for (auto &casted : info.casted_textures) {
         release_slot(casted.alt_gamma_slot);
@@ -283,6 +424,13 @@ void DKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
     info.guest_content = {};
 
     state.destroy_image(info.blit_image);
+    if (info.gpu_read_buffer) {
+        Block old_buffer = info.gpu_read_buffer;
+        info.gpu_read_buffer = {};
+        state.defer([old_buffer]() mutable { old_buffer.destroy(); });
+    }
+    info.gpu_read_scene = 0;
+    info.gpu_read_draw = 0;
     for (const auto &alternate : info.alternate_views)
         release_slot(alternate.slot);
     info.alternate_views.clear();
@@ -321,6 +469,11 @@ void DKSurfaceCache::cleanup() {
 
     for (auto &item : color_surface_queue.items) {
         auto &info = item.content;
+#ifdef VITA3K_IDENTITY_MEMORY
+        disarm_write_watch(info);
+        info.last_write_watch_frame = 0;
+        info.consecutive_write_watch_hits = 0;
+#endif
         {
             const std::lock_guard<std::mutex> lock(post_sync_mutex);
             info.generation++;
@@ -332,6 +485,9 @@ void DKSurfaceCache::cleanup() {
         info.casted_textures.clear();
         info.alternate_views.clear();
         free_image(info.blit_image);
+        info.gpu_read_buffer.destroy();
+        info.gpu_read_scene = 0;
+        info.gpu_read_draw = 0;
         free_image(info.texture);
     }
 
@@ -344,6 +500,10 @@ void DKSurfaceCache::cleanup() {
         info.stencil_slot = BLANK_IMAGE_SLOT;
         free_image(info.texture);
     }
+
+    for (auto &cube : cube_surfaces)
+        free_image(cube.texture);
+    cube_surfaces.clear();
 
     color_address_lookup.clear();
     phase_view_surfaces.clear();
@@ -500,6 +660,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         const bool invalidated = cache_probably_freed || surface_stat_changed || !addr_in_range_of_cache;
         if (invalidated) {
             destroy_surface(info);
+            info.data = Ptr<void>(0);
             color_address_lookup.erase(ite);
             color_surface_queue.set_as_lru(&info);
         } else {
@@ -508,9 +669,50 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             info.bound_height = static_cast<uint16_t>(std::min<uint32_t>(original_height, info.original_height));
             update_rendered_extent(info);
 
+            bool guest_modified = info.dirty;
+            if (!guest_modified && (!drawn_recently || info.total_bytes <= MAX_COMPARED_SIZE))
+                guest_modified = check_synced_surface_dirty(mem, info, context->scene_timestamp);
+
+            {
+                const std::lock_guard<std::mutex> lock(post_sync_mutex);
+                info.sync_generation++;
+                info.synced_hash_valid = false;
+            }
             info.dirty = false;
-            info.synced_hash_valid = false;
-            update_guest_content(mem, info);
+
+            if (guest_modified) {
+#ifdef VITA3K_IDENTITY_MEMORY
+                (void)consume_write_watch(info);
+#endif
+                if (std::ranges::find(cpu_surfaces_changed, info.data.address()) != cpu_surfaces_changed.end())
+                    state.drain_request_queue(true);
+                const uint32_t guest_size = guest_content_size(mem, info);
+                if (guest_size && load_guest_content(mem, info, { 0, 0, info.original_width, info.original_height })) {
+                    if (guest_size <= MAX_COMPARED_SIZE) {
+                        const uint8_t *const bytes = info.data.cast<const uint8_t>().get(mem);
+                        info.guest_content.assign(bytes, bytes + guest_size);
+                        info.guest_content_frame = state.frame_timestamp;
+                    }
+                    for (CastedTexture &casted : info.casted_textures)
+                        casted.scene_timestamp = 0;
+                    info.gpu_read_scene = 0;
+                    info.gpu_read_draw = 0;
+                }
+            } else {
+#ifdef VITA3K_IDENTITY_MEMORY
+                const bool watch_hit = consume_write_watch(info);
+                if (watch_hit || !info.write_watch_armed || !info.write_watch_covers_all)
+                    update_guest_content(mem, info, watch_hit);
+#else
+                update_guest_content(mem, info);
+#endif
+            }
+#ifdef VITA3K_IDENTITY_MEMORY
+            if (!info.write_watch_armed && !drawn_recently)
+                arm_write_watch(mem, info);
+            else if (!info.write_watch_armed && info.last_write_watch_frame == state.frame_timestamp)
+                arm_write_watch(mem, info);
+#endif
 
             last_written_surface = &info;
             info.written_scene = context->scene_timestamp;
@@ -521,8 +723,26 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         }
     }
 
-    // get the least recently used (probably unused) color surface
-    ColorSurfaceCacheInfo &info_added = *color_surface_queue.get_lru();
+    // The extra slots are for small RGBA images only. On a miss for a larger
+    // target, reuse the oldest large one if all the regular slots are in use.
+    const auto small = [](SceGxmColorBaseFormat format, uint32_t w, uint32_t h, uint32_t bytes) {
+        return format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && w <= 256 && h <= 256 && bytes <= KiB(64);
+    };
+    ColorSurfaceCacheInfo *victim = color_surface_queue.get_lru();
+    if (color_address_lookup.size() >= max_surfaces_allowed && !small(base_format, width, height, total_surface_size)) {
+        uint32_t large_count = 0;
+        auto *item = color_surface_queue.head;
+        do {
+            auto &cached = item->content;
+            if (cached.texture && !small(cached.format, cached.width, cached.height, cached.total_bytes)
+                && ++large_count == max_surfaces_allowed) {
+                victim = &cached;
+                break;
+            }
+            item = item->next;
+        } while (item != color_surface_queue.head);
+    }
+    ColorSurfaceCacheInfo &info_added = *victim;
     if (info_added.texture)
         // deferred destruction of the existing surface
         destroy_surface(info_added);
@@ -556,12 +776,23 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     // only remember the swizzle here, it will be useful if we get to present or sample from this image with a different swizzle
     info_added.swizzle = color::translate_swizzle(color->colorFormat);
     info_added.written_scene = context->scene_timestamp;
+    info_added.gpu_read_scene = 0;
+    info_added.gpu_read_draw = 0;
     const auto phase_view = phase_view_surfaces.find(address);
     info_added.has_phase_view = phase_view != phase_view_surfaces.end() && phase_view->second == base_format;
     info_added.raw_bits = false;
     info_added.dirty = false;
-    info_added.synced_hash_valid = false;
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        info_added.sync_generation++;
+        info_added.synced_hash_valid = false;
+    }
+    info_added.hash_checked_scene = 0;
     info_added.need_post_surface_sync = false;
+    info_added.memory_read_seen = false;
+    info_added.writeback_partial = false;
+    info_added.sync_rect_only = false;
+    info_added.next_partial_sync_frame = 0;
     // guest reads cannot be trapped, so linear surfaces are always written back
     info_added.need_surface_sync = color->surfaceType == SCE_GXM_COLOR_SURFACE_LINEAR;
 
@@ -578,8 +809,13 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             if (guest_size <= MAX_COMPARED_SIZE) {
                 const uint8_t *const bytes = info_added.data.cast<const uint8_t>().get(mem);
                 info_added.guest_content.assign(bytes, bytes + guest_size);
+                info_added.guest_content_frame = state.frame_timestamp;
             }
         }
+#ifdef VITA3K_IDENTITY_MEMORY
+        if (!drawn_recently)
+            arm_write_watch(mem, info_added);
+#endif
     } else {
         // out of memory: the scene is drawn in the image of the render target, and lost
         color_address_lookup.erase(address);
@@ -672,17 +908,23 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
     ColorSurfaceCacheInfo &info = *ite->second;
     DKContext *context = static_cast<DKContext *>(state.context);
     const uint64_t scene_timestamp = context->scene_timestamp;
-    if (state.mem)
+    if (state.mem) {
+#ifdef VITA3K_IDENTITY_MEMORY
+        const bool watch_hit = consume_write_watch(info);
+        if (watch_hit || !info.write_watch_armed || !info.write_watch_covers_all)
+            update_guest_content(*state.mem, info, watch_hit);
+        if (watch_hit)
+            arm_write_watch(*state.mem, info);
+#else
         update_guest_content(*state.mem, info);
+#endif
+    }
 
     // guest writes cannot be trapped: compare with what was written back
-    if (info.synced_hash_valid && !info.dirty && info.hash_checked_scene != scene_timestamp && state.mem) {
-        info.hash_checked_scene = scene_timestamp;
-        if (hash_synced_surface(*state.mem, info) != info.synced_hash)
-            info.dirty = true;
-    }
-    if (info.dirty)
+    if (state.mem && check_synced_surface_dirty(*state.mem, info, scene_timestamp))
         // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
+        return std::nullopt;
+    if (info.dirty)
         return std::nullopt;
 
     const Swizzle swizzle = texture::translate_swizzle(gxm::get_format(texture));
@@ -799,7 +1041,7 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         return { retrieve_alternate_view(info, dk_format, mapping), dk_format };
     };
 
-    if (state.features.use_texture_viewport && base_format == info.format) {
+    if (!is_same_image && state.features.use_texture_viewport && base_format == info.format) {
         // use a texture viewport
         *texture_viewport = {
             .ratio = {
@@ -955,10 +1197,13 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
                 dkCmdBufBlitImage(cmd, &carrier_view, &carrier_rect, &dst_view, &dst_rect, DkBlitFlag_FilterNearest, 0);
             }
         } else if (can_blit_both) {
-            // Packed data requires nearest filtering.
+            // Packed data and 32-bit float color formats require nearest filtering.
+            const bool force_nearest_blit = is_reinterpretation
+                || is_non_filterable_float_format(info.texture.format)
+                || is_non_filterable_float_format(casted->texture.format);
             state.pre_blit_barrier();
             dkCmdBufBlitImage(cmd, &src_view, &src_rect, &dst_view, &dst_rect,
-                is_reinterpretation ? DkBlitFlag_FilterNearest : DkBlitFlag_FilterLinear, 0);
+                force_nearest_blit ? DkBlitFlag_FilterNearest : DkBlitFlag_FilterLinear, 0);
         } else if (same_texel_size) {
             // nothing scales these formats, copy the part that fits
             const uint32_t copy_w = std::min(src_w, casted->texture.width);
@@ -1000,6 +1245,199 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
     }
 
     return cast_lookup(*casted);
+}
+
+std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_cube_texture(const SceGxmTexture &texture, SceGxmColorBaseFormat base_format) {
+    const Address base_address = texture.data_addr << 2;
+    const uint32_t face_stride = renderer::texture::cube_face_stride(texture);
+    if (!base_address || face_stride == 0)
+        return std::nullopt;
+
+    const uint32_t original_width = gxm::get_width(texture);
+    const uint32_t original_height = gxm::get_height(texture);
+    if (original_width == 0 || original_width != original_height)
+        return std::nullopt;
+
+    DKContext *context = static_cast<DKContext *>(state.context);
+    const uint64_t scene_timestamp = context->scene_timestamp;
+
+    // Fast path: static cubemaps have no face in color_address_lookup and return immediately.
+    std::array<ColorSurfaceCacheInfo *, 6> faces{};
+    ColorSurfaceCacheInfo *ref = nullptr;
+    for (uint32_t f = 0; f < 6; f++) {
+        const auto it = color_address_lookup.find(base_address + f * face_stride);
+        if (it == color_address_lookup.end())
+            continue;
+        ColorSurfaceCacheInfo &info = *it->second;
+        if (state.mem) {
+            update_guest_content(*state.mem, info);
+            if (check_synced_surface_dirty(*state.mem, info, scene_timestamp))
+                continue;
+        }
+        if (info.dirty)
+            continue;
+        if (info.format != base_format || info.original_width != original_width || info.original_height != original_height)
+            continue;
+        if (!ref)
+            ref = &info;
+        else if (info.width != ref->width || info.height != ref->height || info.texture.format != ref->texture.format || info.swizzle != ref->swizzle)
+            continue;
+        faces[f] = &info;
+    }
+    if (!ref)
+        return std::nullopt;
+
+    for (ColorSurfaceCacheInfo *face : faces) {
+        if (face)
+            color_surface_queue.set_as_mru(face);
+    }
+
+    const Swizzle requested_swizzle = texture::translate_swizzle(gxm::get_format(texture));
+    const Swizzle resulting_swizzle = color_to_texture_swizzle(ref->swizzle, requested_swizzle);
+    const DkImageFormat storage_format = ref->texture.format;
+    DkImageFormat sampled_format = storage_format;
+    if (is_rgba8(storage_format))
+        sampled_format = texture.gamma_mode ? DkImageFormat_RGBA8_Unorm_sRGB : DkImageFormat_RGBA8_Unorm;
+
+    CubeSurfaceCacheInfo *cube = nullptr;
+    for (CubeSurfaceCacheInfo &entry : cube_surfaces) {
+        if (entry.texture && entry.base_address == base_address
+            && entry.original_width == original_width && entry.original_height == original_height
+            && entry.texture.width == ref->width && entry.texture.height == ref->height
+            && entry.storage_format == storage_format && entry.sampled_format == sampled_format
+            && entry.swizzle == resulting_swizzle) {
+            cube = &entry;
+            break;
+        }
+    }
+
+    if (!cube) {
+        if (cube_surfaces.size() >= max_cube_surfaces) {
+            auto victim = std::min_element(cube_surfaces.begin(), cube_surfaces.end(),
+                [](const CubeSurfaceCacheInfo &a, const CubeSurfaceCacheInfo &b) { return a.last_used_scene < b.last_used_scene; });
+            state.destroy_image(victim->texture);
+            *victim = {};
+            cube = &(*victim);
+        } else {
+            cube_surfaces.emplace_back();
+            cube = &cube_surfaces.back();
+        }
+
+        if (!state.create_image(cube->texture, storage_format, ref->width, ref->height, 0, 1, true))
+            return std::nullopt;
+
+        DkImageView view = cube->texture.view();
+        view.format = sampled_format;
+        std::copy(resulting_swizzle.begin(), resulting_swizzle.end(), view.swizzle);
+        cube->texture.slot = state.allocate_image_slot(view);
+        if (cube->texture.slot == BLANK_IMAGE_SLOT) {
+            state.destroy_image(cube->texture);
+            return std::nullopt;
+        }
+        cube->base_address = base_address;
+        cube->original_width = original_width;
+        cube->original_height = original_height;
+        cube->storage_format = storage_format;
+        cube->sampled_format = sampled_format;
+        cube->swizzle = resulting_swizzle;
+    }
+
+    cube->last_used_scene = scene_timestamp;
+
+    const DkCmdBuf cmd = state.pre_cmd;
+    const DkImageView dst_view = cube->texture.view();
+    const uint32_t cube_w = cube->texture.width;
+    const uint32_t cube_h = cube->texture.height;
+
+    for (uint32_t f = 0; f < 6; f++) {
+        ColorSurfaceCacheInfo *const face = faces[f];
+        if (face) {
+            if (cube->face_surface[f] == face && cube->face_generation[f] == face->generation && cube->face_written_scene[f] == face->written_scene)
+                continue;
+            const DkImageView src_view = face->texture.view();
+            const DkImageRect src_rect{ 0, 0, 0, cube_w, cube_h, 1 };
+            const DkImageRect dst_rect{ 0, 0, f, cube_w, cube_h, 1 };
+            state.pre_copy_barrier();
+            dkCmdBufCopyImage(cmd, &src_view, &src_rect, &dst_view, &dst_rect, 0);
+            cube->face_surface[f] = face;
+            cube->face_generation[f] = face->generation;
+            cube->face_written_scene[f] = face->written_scene;
+            cube->static_loaded[f] = false;
+        } else if (!cube->static_loaded[f] || cube->face_surface[f] != nullptr) {
+            const Address face_addr = base_address + f * face_stride;
+            const uint32_t layout_w = next_power_of_two(original_width);
+            const uint32_t layout_h = next_power_of_two(original_height);
+            const uint32_t bpp = gxm::bits_per_pixel(base_format);
+            const uint32_t src_bytes = (layout_w * layout_h * bpp) / 8;
+            const uint32_t texel_bytes = get_bytes_per_block(storage_format);
+            bool uploaded = false;
+
+            if (state.mem && base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && texel_bytes == 4
+                && is_valid_addr_range_size(*state.mem, face_addr, src_bytes)) {
+                std::vector<uint8_t> linear(size_t(layout_w) * layout_h * 4);
+                renderer::texture::swizzled_texture_to_linear_texture(linear.data(), Ptr<const uint8_t>(face_addr).get(*state.mem),
+                    static_cast<uint16_t>(layout_w), static_cast<uint16_t>(layout_h), 32);
+                const uint32_t row_bytes = original_width * 4;
+                const uint32_t upload_bytes = row_bytes * original_height;
+                DkGpuAddr staging_addr;
+                if (upload_bytes <= state.rings[RING_STAGING].size() / 2) {
+                    if (uint8_t *const staging = state.rings[RING_STAGING].allocate(upload_bytes, staging_addr)) {
+                        const auto order = memory_order(ref->swizzle);
+                        for (uint32_t y = 0; y < original_height; y++) {
+                            renderer::texture::copy_rgba8_to_shader_order(
+                                staging + size_t(y) * row_bytes, linear.data() + size_t(y) * layout_w * 4, original_width, order);
+                        }
+                        const DkCopyBuf copy_src{ staging_addr, row_bytes, 0 };
+                        if (cube_w == original_width && cube_h == original_height) {
+                            const DkImageRect dst_rect{ 0, 0, f, original_width, original_height, 1 };
+                            state.pre_copy_barrier(true);
+                            dkCmdBufCopyBufferToImage(cmd, &copy_src, &dst_view, &dst_rect, 0);
+                            uploaded = true;
+                        } else if (can_blit(storage_format)) {
+                            Image native, scaled;
+                            if (state.create_image(native, storage_format, original_width, original_height, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)
+                                && state.create_image(scaled, storage_format, cube_w, cube_h, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)) {
+                                const DkImageView native_view = native.view();
+                                const DkImageView scaled_view = scaled.view();
+                                const DkImageRect native_rect{ 0, 0, 0, original_width, original_height, 1 };
+                                const DkImageRect scaled_rect{ 0, 0, 0, cube_w, cube_h, 1 };
+                                const DkImageRect dst_rect{ 0, 0, f, cube_w, cube_h, 1 };
+                                state.pre_copy_barrier(true);
+                                dkCmdBufCopyBufferToImage(cmd, &copy_src, &native_view, &native_rect, 0);
+                                state.pre_blit_barrier();
+                                dkCmdBufBlitImage(cmd, &native_view, &native_rect, &scaled_view, &scaled_rect, DkBlitFlag_FilterLinear, 0);
+                                state.pre_copy_barrier();
+                                dkCmdBufCopyImage(cmd, &scaled_view, &scaled_rect, &dst_view, &dst_rect, 0);
+                                uploaded = true;
+                            }
+                            state.destroy_image(scaled);
+                            state.destroy_image(native);
+                        }
+                    }
+                }
+            }
+            if (!uploaded && texel_bytes > 0) {
+                const uint32_t row_bytes = cube_w * texel_bytes;
+                const uint32_t zero_bytes = row_bytes * cube_h;
+                DkGpuAddr staging_addr;
+                if (zero_bytes <= state.rings[RING_STAGING].size() / 2) {
+                    if (uint8_t *const staging = state.rings[RING_STAGING].allocate(zero_bytes, staging_addr)) {
+                        memset(staging, 0, zero_bytes);
+                        const DkCopyBuf copy_src{ staging_addr, row_bytes, 0 };
+                        const DkImageRect dst_rect{ 0, 0, f, cube_w, cube_h, 1 };
+                        state.pre_copy_barrier(true);
+                        dkCmdBufCopyBufferToImage(cmd, &copy_src, &dst_view, &dst_rect, 0);
+                    }
+                }
+            }
+            cube->face_surface[f] = nullptr;
+            cube->face_generation[f] = 0;
+            cube->face_written_scene[f] = 0;
+            cube->static_loaded[f] = true;
+        }
+    }
+
+    return TextureLookupResult{ cube->texture.slot, sampled_format };
 }
 
 // Tiled depth-stencil allocations include the full final 32-row tile.
@@ -1305,21 +1743,10 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
         return slot;
     };
 
-    if (!reading_ds_attachment && (state.features.use_texture_viewport || same_dimension)) {
-        // we can just sample from the surface itself
-        const float inv_surface_width = 1 / static_cast<float>(cached_info.memory_width);
-        const float inv_surface_height = 1 / static_cast<float>(cached_info.memory_height);
-        if (state.features.use_texture_viewport) {
-            texture_viewport->offset = {
-                delta_col_samples * inv_surface_width,
-                delta_row_samples * inv_surface_height
-            };
-            texture_viewport->ratio = {
-                memory_width * inv_surface_width,
-                memory_height * inv_surface_height
-            };
-        }
-
+    // Sub-regions of a depth/stencil surface (e.g. cascaded shadow map atlases)
+    // cannot use texture viewports: hardware edge clamping would clamp to the
+    // whole surface instead of the sub-region and bleed across cascades.
+    if (!reading_ds_attachment && same_dimension) {
         return TextureLookupResult{ ds_slot(cached_info.texture, is_stencil ? cached_info.stencil_slot : cached_info.depth_slot), cached_info.texture.format };
     }
 

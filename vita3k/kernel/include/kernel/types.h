@@ -45,6 +45,11 @@
 #define SCE_KERNEL_LOWEST_PRIORITY_KERNEL 0xFE
 
 #define SCE_KERNEL_CPU_MASK_USER_ALL 0x70000
+// The Vita's fourth core: system-only on a Vita, but CapUnlocker (GrapheneCt)
+// lets apps use it, and ports that need it check for it at startup (Mario Kart
+// DS). Accepted here as CapUnlocker accepts it.
+#define SCE_KERNEL_CPU_MASK_USER_3 0x80000
+#define SCE_KERNEL_CPU_MASK_USER_ALLOWED (SCE_KERNEL_CPU_MASK_USER_ALL | SCE_KERNEL_CPU_MASK_USER_3)
 #define SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT 0
 
 #define SCE_KERNEL_STACK_SIZE_USER_MAIN KiB(256)

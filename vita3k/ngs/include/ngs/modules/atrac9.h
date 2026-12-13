@@ -69,6 +69,8 @@ namespace ngs {
 
 struct Atrac9LogicalState : public ModuleLogicalState {
     PCMFrameQueue decoded_pcm;
+    PCM16FrameQueue decoded_pcm16;
+    double pcm16_phase = 0.0;
     StereoRateResampler rate_resampler;
     std::vector<uint8_t> superframe_staging;
     // superframes that failed to decode in a row
@@ -84,6 +86,7 @@ struct Atrac9LogicalState : public ModuleLogicalState {
 struct Atrac9RuntimeState : public ModuleRuntimeState {
     std::unique_ptr<Atrac9DecoderState> decoder;
     std::vector<uint8_t> decoded_superframe_samples;
+    std::vector<int16_t> decoded_superframe_pcm16;
     std::vector<uint8_t> temporary_bytes;
 };
 
@@ -93,9 +96,10 @@ private:
     static SwrContext *swr_stereo;
 
     // return false if data could not be decoded (error or no more data available)
-    bool decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock);
+    bool decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, bool pcm16_mode, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock);
 
 public:
+    static bool can_offload_hw(const MemState &mem, ModuleData &data, double &out_step);
     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
     uint32_t module_id() const override { return 0x5CAA; }
     uint32_t get_guest_state_size() const override { return sizeof(SceNgsAT9States); }

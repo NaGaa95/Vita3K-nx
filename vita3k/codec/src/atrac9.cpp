@@ -17,6 +17,8 @@
 
 #include <codec/state.h>
 
+#include "atrac9_fast.h"
+
 extern "C" {
 #include <libatrac9.h>
 #include <libavcodec/avcodec.h>
@@ -64,6 +66,7 @@ void Atrac9DecoderState::flush() {
 
     Frame &frame = static_cast<Atrac9Handle *>(decoder_handle)->Frame;
     frame.IndexInSuperframe = 0;
+    atrac9_fast_flush(fast_state);
     if (frame.Channels[0])
         std::fill_n(frame.Channels[0]->Mdct.ImdctPrevious, 256, 0.0);
     if (frame.Channels[1])
@@ -71,19 +74,11 @@ void Atrac9DecoderState::flush() {
 }
 
 void Atrac9DecoderState::export_state(Atrac9DecoderSavedState *dest) {
-    Frame &frame = static_cast<Atrac9Handle *>(decoder_handle)->Frame;
-    if (frame.Channels[0])
-        std::copy_n(frame.Channels[0]->Mdct.ImdctPrevious, 256, dest->prev_values[0]);
-    if (frame.Channels[1])
-        std::copy_n(frame.Channels[1]->Mdct.ImdctPrevious, 256, dest->prev_values[1]);
+    atrac9_fast_export_prev(fast_state, dest->prev_values);
 }
 
 void Atrac9DecoderState::load_state(const Atrac9DecoderSavedState *src) {
-    Frame &frame = static_cast<Atrac9Handle *>(decoder_handle)->Frame;
-    if (frame.Channels[0])
-        std::copy_n(src->prev_values[0], 256, frame.Channels[0]->Mdct.ImdctPrevious);
-    if (frame.Channels[1])
-        std::copy_n(src->prev_values[1], 256, frame.Channels[1]->Mdct.ImdctPrevious);
+    atrac9_fast_load_prev(fast_state, src->prev_values);
 }
 
 bool Atrac9DecoderState::send(const uint8_t *data, uint32_t size) {
@@ -92,7 +87,7 @@ bool Atrac9DecoderState::send(const uint8_t *data, uint32_t size) {
     int decode_used = 0;
 
     // Frames within a superframe are variable-length: bound the reader by what is left of it.
-    const int res = Atrac9DecodeBounded(decoder_handle, data, superframe_data_left, reinterpret_cast<short *>(result.data()), &decode_used);
+    const int res = atrac9_fast_decode(decoder_handle, fast_state, data, superframe_data_left, reinterpret_cast<int16_t *>(result.data()), &decode_used);
     if (res != At9Status::ERR_SUCCESS) {
         LOG_ERROR("Decode failure with code {}", log_hex(res));
         return false;
@@ -137,6 +132,7 @@ Atrac9DecoderState::Atrac9DecoderState(uint32_t config_data)
     Atrac9CodecInfo *info = new Atrac9CodecInfo;
     atrac9_info = info;
     Atrac9GetCodecInfo(decoder_handle, info);
+    fast_state = atrac9_fast_create(info->channels);
 
     result.resize(info->frameSamples * info->channels * sizeof(uint16_t));
 
@@ -145,6 +141,7 @@ Atrac9DecoderState::Atrac9DecoderState(uint32_t config_data)
 }
 
 Atrac9DecoderState::~Atrac9DecoderState() {
+    atrac9_fast_destroy(fast_state);
     Atrac9ReleaseHandle(decoder_handle);
     delete static_cast<Atrac9CodecInfo *>(atrac9_info);
     context = nullptr;

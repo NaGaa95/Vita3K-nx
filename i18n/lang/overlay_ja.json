@@ -100,5 +100,11 @@
   },
   "overlay.trophy_earned": {
     "message": "トロフィーを獲得しました！"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "長押しで今すぐプレイ"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "長押しで戻る"
   }
 }

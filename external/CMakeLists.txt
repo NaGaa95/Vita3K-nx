@@ -15,6 +15,12 @@ function(check_submodules_present)
 		# Get module name
 		string(REGEX REPLACE "path *= *" "" module ${module})
 
+		# The 32-bit build does not use these (no Dynarmic, FFmpeg from deps32,
+		# no cubeb, profiler or desktop file dialogs).
+		if(SWITCH32 AND module MATCHES "^external/(dynarmic|ffmpeg|cubeb|dirent|tracy|nativefiledialog-extended|libadrenotools)$")
+			continue()
+		endif()
+
 		# Stat the folder and get amount of entries
 		file(GLOB RESULT "${CMAKE_SOURCE_DIR}/${module}/*")
 		list(LENGTH RESULT RES_LEN)
@@ -82,6 +88,9 @@ target_include_directories(miniz PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/miniz")
 
 if(SWITCH)
 	add_subdirectory(sevenzip)
+	if(SWITCH32)
+		add_subdirectory(switch_storage)
+	endif()
 endif()
 
 if(NOT VITA3K_USE_SYSTEM_SDL)
@@ -141,7 +150,7 @@ set(CMAKE_DISABLE_FIND_PACKAGE_xbyak ON)
 set(DYNARMIC_TESTS OFF CACHE BOOL "")
 set(DYNARMIC_NO_BUNDLED_FMT ON CACHE BOOL "")
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "")
-if(SWITCH)
+if(SWITCH AND NOT SWITCH32)
 	# Horizon has no RWX memory: the JIT code buffer is W^X (libnx Jit dual view).
 	# Enabling NO_EXECUTE_SUPPORT makes dynarmic bracket code emission with
 	# CodeBlock::unprotect()/protect(), which map to jitTransitionToWritable/
@@ -149,7 +158,10 @@ if(SWITCH)
 	# automatically because the NintendoSwitch platform does not set UNIX.
 	set(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT ON CACHE BOOL "" FORCE)
 endif()
-add_subdirectory(dynarmic)
+if(NOT SWITCH32)
+	# Dynarmic has no 32-bit host backend; the 32-bit build has no recompiler.
+	add_subdirectory(dynarmic)
+endif()
 
 if(MSVC)
 	if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -322,10 +334,23 @@ target_include_directories(vma INTERFACE
 if(ANDROID)
 	set(USE_STATIC_ANDROID_FFMPEG ON)
 endif()
-add_subdirectory(ffmpeg)
-if(MINGW)
-	# libavutil needs bcrypt; Boost.Filesystem used to pull it in
-	target_link_libraries(ffmpeg INTERFACE bcrypt)
+if(SWITCH32)
+	# FFmpeg 7.1.1 built for AArch32 by deps32/build_deps32.sh (its prefix is
+	# SWITCH_PORTLIBS), in place of Vita3K's prebuilt ffmpeg-core.
+	add_library(ffmpeg INTERFACE)
+	target_include_directories(ffmpeg INTERFACE "${SWITCH_PORTLIBS}/include")
+	target_link_libraries(ffmpeg INTERFACE
+		"${SWITCH_PORTLIBS}/lib/libavformat.a"
+		"${SWITCH_PORTLIBS}/lib/libavcodec.a"
+		"${SWITCH_PORTLIBS}/lib/libswscale.a"
+		"${SWITCH_PORTLIBS}/lib/libswresample.a"
+		"${SWITCH_PORTLIBS}/lib/libavutil.a")
+else()
+	add_subdirectory(ffmpeg)
+	if(MINGW)
+		# libavutil needs bcrypt; Boost.Filesystem used to pull it in
+		target_link_libraries(ffmpeg INTERFACE bcrypt)
+	endif()
 endif()
 
 if(SWITCH)
@@ -445,7 +470,12 @@ if(SWITCH)
 	target_compile_definitions(psvpfsparser PUBLIC PSVPFS_BOOST)
 endif()
 
-if(SWITCH)
+if(SWITCH32)
+	# No 32-bit curl yet: web requests (update and compatibility checks) return
+	# nothing. Guest HTTP goes through sockets, not curl.
+	add_library(libcurl INTERFACE)
+	target_compile_definitions(libcurl INTERFACE VITA3K_NO_CURL)
+elseif(SWITCH)
 	# Use the devkitPro switch-curl portlib.
 	add_library(libcurl INTERFACE)
 	target_link_libraries(libcurl INTERFACE "${SWITCH_PORTLIBS}/lib/libcurl.a")

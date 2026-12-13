@@ -66,6 +66,10 @@ bool DKState::create(const Config &config) {
     DkDeviceMaker device_maker;
     dkDeviceMakerDefaults(&device_maker);
     device_maker.cbDebug = debug_callback;
+#ifndef __SWITCH2__
+    device_maker.cbAlloc = allocate_device_memory;
+    device_maker.cbFree = free_device_memory;
+#endif
     // Y points up in the clip space, unlike in the Vulkan shaders: the viewports flip it
     device_maker.flags = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
     device = dkDeviceCreate(&device_maker);
@@ -100,6 +104,9 @@ bool DKState::create(const Config &config) {
         return false;
 
     image_heap.init(device, IMAGE_BLOCK_SIZE, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+#ifdef VITA3K_IDENTITY_MEMORY
+    has_guest_mirror = guest_mirror.init(device);
+#endif
 
     // only for what cannot be read from imported guest memory
     bool created = rings[RING_VERTEX].create(device, 16 * 1024 * 1024, "vertex", 16);
@@ -114,7 +121,8 @@ bool DKState::create(const Config &config) {
             if (!queue_usable())
                 return false;
             // everything submitted is done: submit the list being recorded, if that frees something
-            const uint64_t released = draw_data_held ? held_ring_heads[i] : rings[i].get_head();
+            // RING_STAGING transfers are immediately recorded on pre_cmd and never deferred to prepare_draw.
+            const uint64_t released = (draw_data_held && i != RING_STAGING) ? held_ring_heads[i] : rings[i].get_head();
             if (released <= rings[i].get_tail())
                 return false;
             submit();
@@ -169,7 +177,9 @@ bool DKState::create(const Config &config) {
     write_sampler(LINEAR_SAMPLER_SLOT, clamp_sampler);
 
     // before the swapchain, which depends on it
-    lsfg::begin_session(config.current_config.switch_lsfg_enabled, config.current_config.switch_lsfg_flow_scale,
+    // Enabled for this game (inherits from global when the game has no custom settings)
+    lsfg::begin_session(config.current_config.switch_lsfg_enabled,
+        config.current_config.switch_lsfg_enabled, config.current_config.switch_lsfg_flow_scale,
         config.current_config.switch_lsfg_performance, config.current_config.switch_lsfg_120hz);
     if (!shader_cache.init() || !screen_renderer.create())
         return false;
@@ -189,8 +199,12 @@ bool DKState::create(const Config &config) {
     features.support_clip_distance = true;
     features.support_gxm_clip_planes = true;
 
-    supported_mapping_methods_mask = (1 << static_cast<int>(MappingMethod::Disabled)) | (1 << static_cast<int>(MappingMethod::ExernalHost));
+#ifdef VITA3K_IDENTITY_MEMORY
+    mapping_method = MappingMethod::DoubleBuffer;
+#else
     mapping_method = MappingMethod::ExernalHost;
+#endif
+    supported_mapping_methods_mask = (1 << static_cast<int>(MappingMethod::Disabled)) | (1 << static_cast<int>(mapping_method));
     features.enable_memory_mapping = true;
 
     return init();
@@ -200,22 +214,35 @@ void DKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     this->mem = &mem;
     shader_debug_dump = cfg.current_config.shader_debug_dump;
     surface_sync_clamp_rt = cfg.surface_sync_clamp_rt;
+    shader_cache.use_prepared_shaders = cfg.current_config.shader_prepare;
 
     // texture viewport is faster but not entirely accurate
     features.use_texture_viewport = !cfg.current_config.high_accuracy;
     features.force_full_precision = cfg.current_config.force_full_precision;
     features.saturate_f16 = cfg.current_config.force_full_precision;
 
+#ifdef VITA3K_IDENTITY_MEMORY
+    use_guest_mirror = has_guest_mirror && cfg.current_config.memory_mapping != "disabled" && cfg.switch_buffer_protection;
+    const char *const guest_memory = use_guest_mirror ? "mirrored" : "copied";
+#else
     // vertices are copied with any other setting
     import_guest_memory = cfg.current_config.memory_mapping == "external-host";
+    const char *const guest_memory = import_guest_memory ? "imported" : "copied";
+#endif
 
     LOG_WARN("Switch {} runtime: guest memory {}, async shader compilation={}, surface sync={}",
-        get_gpu_name(), import_guest_memory ? "imported" : "copied",
+        get_gpu_name(), guest_memory,
         cfg.current_config.async_pipeline_compilation ? "enabled" : "disabled",
         cfg.current_config.disable_surface_sync ? "disabled" : "enabled");
 
+#ifdef VITA3K_IDENTITY_MEMORY
+    // write tracking (mem.cpp) sees every write to the pages of a large texture
+    texture_cache.init(cfg.switch_texture_protection, texture_folder(), game_id);
+    surface_cache.set_write_watch_enabled(cfg.switch_texture_protection);
+#else
     // guest writes cannot be trapped, so textures are checked with a hash
     texture_cache.init(false, texture_folder(), game_id);
+#endif
 }
 
 void DKState::set_app(const char *title_id, const char *self_name) {
@@ -256,7 +283,13 @@ void DKState::cleanup() {
         for (auto &[address, mapping] : mapped_memories)
             mapping.block.destroy();
         mapped_memories.clear();
+#ifdef VITA3K_IDENTITY_MEMORY
+        last_mapping_end = 0;
+#endif
     }
+#ifdef VITA3K_IDENTITY_MEMORY
+    guest_mirror.destroy();
+#endif
 
     image_heap.free(blank_image.memory);
     blank_image = {};
@@ -377,6 +410,7 @@ void DKState::write_sampler(uint32_t slot, const DkSampler &sampler) {
     dkSamplerDescriptorInitialize(reinterpret_cast<DkSamplerDescriptor *>(sampler_descriptors.cpu) + slot, &sampler);
 }
 
+#ifndef VITA3K_IDENTITY_MEMORY
 // A mapping spanning several pool runs (not one contiguous host range) must not be imported.
 static bool range_is_flat(const MemState &mem, Address addr, uint32_t size) {
     const uint8_t *const base = Ptr<uint8_t>(addr).get(mem);
@@ -403,10 +437,12 @@ static bool is_importable([[maybe_unused]] const void *host, [[maybe_unused]] ui
     return true;
 #endif
 }
+#endif
 
 bool DKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
     MappedMemory mapping{ address.address(), size };
 
+#ifndef VITA3K_IDENTITY_MEMORY
     // what is not imported is copied to the rings, draw by draw
     const bool is_imported = get_matching_mapping(address.address(), size) != 0;
     const bool can_import = import_guest_memory && !is_imported && (address.address() % KiB(4)) == 0 && (size % KiB(4)) == 0 && size > 0
@@ -415,8 +451,12 @@ bool DKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         LOG_INFO_ONCE("Guest memory import active: guest={} size={} KiB", log_hex(address.address()), size / 1024);
     else if (import_guest_memory && !is_imported)
         LOG_WARN("Mapping at {} ({} KiB) cannot be imported; copying what is read from it", log_hex(address.address()), size / 1024);
+#endif
 
     const std::lock_guard<std::mutex> lock(mapped_memories_mutex);
+#ifdef VITA3K_IDENTITY_MEMORY
+    last_mapping_end = 0;
+#endif
     mapped_memories.insert_or_assign(address.address(), std::move(mapping));
     return true;
 }
@@ -434,10 +474,49 @@ void DKState::unmap_memory(MemState &mem, Ptr<void> address) {
     drain_request_queue(false);
 
     const std::lock_guard<std::mutex> lock(mapped_memories_mutex);
+#ifdef VITA3K_IDENTITY_MEMORY
+    guest_mirror.forget(ite->second.address, ite->second.size);
+    cleaned_range_count = 0;
+    last_mapping_end = 0;
+#endif
     ite->second.block.destroy();
     mapped_memories.erase(ite);
 }
 
+#ifdef VITA3K_IDENTITY_MEMORY
+// the bytes from address to the end of the mapping that has the most of them, at most size
+static uint32_t get_mapped_size(const std::map<Address, MappedMemory, std::greater<Address>> &mappings, const Address address, const uint32_t size) {
+    uint32_t result = 0;
+    for (auto mapping = mappings.lower_bound(address); mapping != mappings.end() && result < size; ++mapping) {
+        const uint64_t end = static_cast<uint64_t>(mapping->first) + mapping->second.size;
+        if (end > address)
+            result = std::max(result, static_cast<uint32_t>(std::min<uint64_t>(end - address, size)));
+    }
+    return result;
+}
+
+DkGpuAddr DKState::get_matching_mapping(Address address, uint32_t size) {
+    if (!use_guest_mirror)
+        return 0;
+    const uint64_t end = static_cast<uint64_t>(address) + size;
+    if (address < last_mapping_begin || end > last_mapping_end) {
+        auto mapping = mapped_memories.lower_bound(address);
+        while (mapping != mapped_memories.end() && static_cast<uint64_t>(mapping->first) + mapping->second.size < end)
+            ++mapping;
+        if (mapping == mapped_memories.end())
+            return 0;
+        last_mapping_begin = mapping->first;
+        last_mapping_end = static_cast<uint64_t>(mapping->first) + mapping->second.size;
+    }
+    return guest_mirror.find(address, size);
+}
+
+DkBufExtents DKState::get_mapping_from(Address address, uint32_t size) {
+    size = use_guest_mirror ? get_mapped_size(mapped_memories, address, size) : 0;
+    const DkGpuAddr mirrored = guest_mirror.find(address, size);
+    return mirrored ? DkBufExtents{ mirrored, size } : DkBufExtents{};
+}
+#else
 DkGpuAddr DKState::get_matching_mapping(Address address, uint32_t size) {
     // A game can map a range inside one it already mapped. The nearest base below an address can
     // be such an inner range and need not reach the address, so walk down to the one enclosing it.
@@ -449,20 +528,34 @@ DkGpuAddr DKState::get_matching_mapping(Address address, uint32_t size) {
     return 0;
 }
 
-DkBufExtents DKState::get_mapping_from(Address address) {
+DkBufExtents DKState::get_mapping_from(Address address, uint32_t size) {
     for (auto mapping = mapped_memories.lower_bound(address); mapping != mapped_memories.end(); ++mapping) {
         const uint64_t end = static_cast<uint64_t>(mapping->first) + mapping->second.size;
         if (mapping->second.block && end > address)
-            return { mapping->second.block.gpu + (address - mapping->first), static_cast<uint32_t>(end - address) };
+            return { mapping->second.block.gpu + (address - mapping->first), static_cast<uint32_t>(std::min<uint64_t>(end - address, size)) };
     }
     return {};
 }
+#endif
 
 void DKState::clean_guest_range(void *host, uint32_t size) {
+#ifdef VITA3K_IDENTITY_MEMORY
+    // faster than the ranges below, which are for the pages that the game keeps writing to
+    if (guest_mirror.is_current(static_cast<Address>(reinterpret_cast<uintptr_t>(host)), size))
+        return;
+#endif
     if (cleaned_generation != texture_cache.hash_generation) {
         cleaned_generation = texture_cache.hash_generation;
         cleaned_range_count = 0;
     }
+
+    const auto clean = [this](const uintptr_t from, const uintptr_t to) {
+#ifdef VITA3K_IDENTITY_MEMORY
+        guest_mirror.update(*mem, static_cast<Address>(from), to - from);
+#else
+        armDCacheClean(reinterpret_cast<void *>(from), to - from);
+#endif
+    };
 
     const uintptr_t begin = reinterpret_cast<uintptr_t>(host) & ~uintptr_t{ 63 };
     const uintptr_t end = (reinterpret_cast<uintptr_t>(host) + size + 63) & ~uintptr_t{ 63 };
@@ -470,19 +563,19 @@ void DKState::clean_guest_range(void *host, uint32_t size) {
         CleanedRange &range = cleaned_ranges[i];
         if (begin >= range.begin && begin <= range.end) {
             if (end > range.end) {
-                armDCacheClean(reinterpret_cast<void *>(range.end), end - range.end);
+                clean(range.end, end);
                 range.end = end;
             }
             return;
         }
         if (end >= range.begin && end <= range.end) {
-            armDCacheClean(reinterpret_cast<void *>(begin), range.begin - begin);
+            clean(begin, range.begin);
             range.begin = begin;
             return;
         }
     }
 
-    armDCacheClean(reinterpret_cast<void *>(begin), end - begin);
+    clean(begin, end);
     const uint32_t slot = cleaned_range_count < cleaned_ranges.size() ? cleaned_range_count++ : cleaned_range_next++ % cleaned_ranges.size();
     cleaned_ranges[slot] = { begin, end };
 }
@@ -531,6 +624,18 @@ std::string_view DKState::get_gpu_name() {
 void DKState::precompile_shader(const ShadersHash &hash) {
     // compiled shaders are read from the pack when a draw first needs them
     programs_count_pre_compiled++;
+}
+
+bool DKState::prepare_shader(const SceGxmProgram &program) {
+    return shader_cache.prepare_shader(program);
+}
+
+bool DKState::is_prepared(const std::string &signature) {
+    return shader_cache.is_prepared(signature);
+}
+
+void DKState::set_prepared(const std::string &signature) {
+    shader_cache.set_prepared(signature);
 }
 
 void DKState::preclose_action() {

@@ -25,6 +25,7 @@
 #include <util/lock_and_find.h>
 
 #include <util/vector_utils.h>
+#include <util/log.h>
 
 #include <unordered_map>
 
@@ -34,16 +35,69 @@ struct VoiceHostState {
     std::vector<ModuleData> datas;
     Voice::PatchTable patches;
     std::mutex mutex;
+    VoiceHwState hw;
 };
+
+struct MasterReadSnapshot {
+    uint64_t seq = 0;
+    const void *guest_ptr = nullptr;
+    bool non_zero = false;
+    uint32_t bytes = 0;
+    std::vector<uint8_t> data;
+};
+
+struct MasterPassthroughState {
+    static constexpr size_t RING_SIZE = 4;
+    static constexpr uint32_t REQUIRED_PROBE_MATCHES = 8;
+    static constexpr uint32_t MAX_MISSED_OUTPUTS = 16;
+
+    std::mutex mutex;
+    std::array<MasterReadSnapshot, RING_SIZE> reads{};
+    size_t write_idx = 0;
+    uint64_t next_seq = 1;
+
+    bool active = false;
+    bool disabled = false;
+    const void *probe_port = nullptr;
+    uint32_t probe_matches = 0;
+
+    const void *bound_port = nullptr;
+    float bound_mix_volume = 1.0f;
+    uint32_t bound_queued_us = 0;
+    uint32_t updates_without_output = 0;
+};
+
+bool buffer_is_non_zero(const void *buf, const uint32_t bytes) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    uint64_t acc = 0;
+    uint32_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, sizeof(w));
+        acc |= w;
+    }
+    for (; i < bytes; i++)
+        acc |= p[i];
+    return acc != 0;
+}
 
 struct SystemHostState {
     std::vector<Rack *> racks;
     VoiceScheduler voice_scheduler;
+    HardwareMixer *hw_mixer = nullptr;
+    std::shared_ptr<MasterPassthroughState> passthrough = std::make_shared<MasterPassthroughState>();
+};
+
+struct PatchOwner {
+    System *system = nullptr;
+    Rack *rack = nullptr;
+    Voice *voice = nullptr;
 };
 
 std::mutex host_states_mutex;
 std::unordered_map<const Voice *, std::unique_ptr<VoiceHostState>> voice_host_states;
 std::unordered_map<const System *, std::unique_ptr<SystemHostState>> system_host_states;
+std::unordered_map<Address, PatchOwner> patch_owners;
 
 template <typename Owner, typename HostState>
 HostState &find_host_state(std::unordered_map<const Owner *, std::unique_ptr<HostState>> &states, const Owner *owner) {
@@ -66,6 +120,11 @@ void erase_host_state(std::unordered_map<const Owner *, std::unique_ptr<HostStat
 }
 } // namespace
 
+Voice::HostRef Voice::host_ref() {
+    VoiceHostState &state = find_host_state(voice_host_states, this);
+    return HostRef{ &state.datas, &state.patches, &state.mutex, &state.hw };
+}
+
 std::vector<ModuleData> &Voice::datas() {
     return find_host_state(voice_host_states, this).datas;
 }
@@ -78,7 +137,40 @@ std::mutex &Voice::mutex() {
     return find_host_state(voice_host_states, this).mutex;
 }
 
+VoiceHwState &Voice::hw_state() {
+    return find_host_state(voice_host_states, this).hw;
+}
+
+bool find_patch_owner(const Address patch_addr, System *&out_system, Rack *&out_rack, Voice *&out_voice) {
+    const std::lock_guard<std::mutex> guard(host_states_mutex);
+    const auto it = patch_owners.find(patch_addr);
+    if (it == patch_owners.end())
+        return false;
+    out_system = it->second.system;
+    out_rack = it->second.rack;
+    out_voice = it->second.voice;
+    return true;
+}
+
 void Voice::release_host_state() {
+    HwVoiceHandle handle = INVALID_HW_VOICE;
+    HardwareMixer *mixer = (rack && rack->system) ? rack->system->hw_mixer() : nullptr;
+    {
+        const std::lock_guard<std::mutex> guard(host_states_mutex);
+        const auto it = voice_host_states.find(this);
+        if (it != voice_host_states.end() && it->second) {
+            handle = it->second->hw.handle;
+            it->second->hw.handle = INVALID_HW_VOICE;
+            for (const Patches &port : it->second->patches) {
+                for (const Ptr<Patch> &owned_patch : port) {
+                    if (owned_patch)
+                        patch_owners.erase(owned_patch.address());
+                }
+            }
+        }
+    }
+    if (mixer && handle != INVALID_HW_VOICE)
+        mixer->release_voice(handle, false);
     erase_host_state(voice_host_states, this);
 }
 
@@ -90,8 +182,206 @@ VoiceScheduler &System::voice_scheduler() {
     return find_host_state(system_host_states, this).voice_scheduler;
 }
 
+HardwareMixer *System::hw_mixer() const {
+    const std::lock_guard<std::mutex> guard(host_states_mutex);
+    const auto it = system_host_states.find(this);
+    return (it != system_host_states.end() && it->second) ? it->second->hw_mixer : nullptr;
+}
+
+void System::set_hw_mixer(HardwareMixer *mixer) {
+    find_host_state(system_host_states, this).hw_mixer = mixer;
+}
+
+bool System::query_hw_passthrough(float &out_mix_volume, uint32_t &out_lead_in_us) {
+    std::shared_ptr<MasterPassthroughState> pt;
+    {
+        const std::lock_guard<std::mutex> guard(host_states_mutex);
+        const auto it = system_host_states.find(this);
+        if (it == system_host_states.end() || !it->second)
+            return false;
+        pt = it->second->passthrough;
+    }
+    const std::lock_guard<std::mutex> guard(pt->mutex);
+    if (!pt->active)
+        return false;
+    if (++pt->updates_without_output > MasterPassthroughState::MAX_MISSED_OUTPUTS) {
+        pt->active = false;
+        pt->bound_port = nullptr;
+        pt->probe_port = nullptr;
+        pt->probe_matches = 0;
+        return false;
+    }
+    out_mix_volume = pt->bound_mix_volume;
+    const uint32_t q = pt->bound_queued_us;
+    out_lead_in_us = (q > 15000) ? std::clamp<uint32_t>(q - 15000, 20000u, 40000u) : 25000u;
+    return true;
+}
+
 void System::release_host_state() {
     erase_host_state(system_host_states, this);
+}
+
+void note_master_state_read(System *system, const void *guest_buf, const uint32_t bytes) {
+    if (!system || !guest_buf || bytes == 0 || system->granularity <= 0)
+        return;
+    if (bytes != static_cast<uint32_t>(system->granularity) * 4)
+        return;
+
+    std::shared_ptr<MasterPassthroughState> pt;
+    {
+        const std::lock_guard<std::mutex> guard(host_states_mutex);
+        const auto it = system_host_states.find(system);
+        if (it == system_host_states.end() || !it->second || !it->second->hw_mixer)
+            return;
+        pt = it->second->passthrough;
+    }
+
+    const std::lock_guard<std::mutex> guard(pt->mutex);
+    if (pt->disabled)
+        return;
+
+    MasterReadSnapshot &slot = pt->reads[pt->write_idx % MasterPassthroughState::RING_SIZE];
+    pt->write_idx++;
+    slot.seq = pt->next_seq++;
+    slot.guest_ptr = guest_buf;
+    slot.non_zero = buffer_is_non_zero(guest_buf, bytes);
+    slot.bytes = bytes;
+    slot.data.resize(bytes);
+    std::memcpy(slot.data.data(), guest_buf, bytes);
+}
+
+void note_audio_out_output(State &ngs, const OutputPortRef &port, const void *buf, const uint32_t bytes) {
+    if (!ngs.hw_mixer || !ngs.hw_mixer->available() || !buf || bytes == 0)
+        return;
+
+    const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+    for (System *system : ngs.systems) {
+        if (!system || port.channels != 2 || port.freq != system->sample_rate
+            || port.len != system->granularity || bytes != static_cast<uint32_t>(system->granularity) * 4)
+            continue;
+
+        std::shared_ptr<MasterPassthroughState> pt;
+        {
+            const std::lock_guard<std::mutex> guard(host_states_mutex);
+            const auto it = system_host_states.find(system);
+            if (it == system_host_states.end() || !it->second)
+                continue;
+            pt = it->second->passthrough;
+        }
+
+        const std::lock_guard<std::mutex> guard(pt->mutex);
+        if (pt->disabled)
+            continue;
+
+        MasterReadSnapshot *matched = nullptr;
+        bool has_unconsumed = false;
+        bool same_ptr_modified = false;
+        for (MasterReadSnapshot &snap : pt->reads) {
+            if (snap.bytes != bytes)
+                continue;
+            has_unconsumed = true;
+            if (std::memcmp(snap.data.data(), buf, bytes) == 0) {
+                if (!matched || snap.seq < matched->seq)
+                    matched = &snap;
+            } else if (snap.guest_ptr == buf) {
+                same_ptr_modified = true;
+            }
+        }
+
+        if (pt->active) {
+            if (port.token != pt->bound_port)
+                continue;
+            pt->bound_mix_volume = port.mix_volume;
+            pt->bound_queued_us = port.queued_us;
+            pt->updates_without_output = 0;
+            if (matched) {
+                matched->bytes = 0;
+            } else if (has_unconsumed || buffer_is_non_zero(buf, bytes)) {
+                pt->active = false;
+                pt->disabled = true;
+                pt->bound_port = nullptr;
+                pt->probe_port = nullptr;
+                pt->probe_matches = 0;
+                LOG_INFO("NGS hardware mixer disabled: master buss output was modified; using software mixer");
+            }
+        } else {
+            if (matched) {
+                const bool nz = matched->non_zero;
+                matched->bytes = 0;
+                if (nz) {
+                    if (pt->probe_port != port.token) {
+                        pt->probe_port = port.token;
+                        pt->probe_matches = 0;
+                    }
+                    pt->probe_matches++;
+                    if (pt->probe_matches >= MasterPassthroughState::REQUIRED_PROBE_MATCHES) {
+                        pt->active = true;
+                        pt->bound_port = port.token;
+                        pt->bound_mix_volume = port.mix_volume;
+                        pt->bound_queued_us = port.queued_us;
+                        pt->updates_without_output = 0;
+                        LOG_INFO("NGS hardware mixer enabled ({} Hz, {} samples)", system->sample_rate, system->granularity);
+                    }
+                }
+            } else if (same_ptr_modified) {
+                pt->disabled = true;
+                pt->probe_port = nullptr;
+                pt->probe_matches = 0;
+                LOG_INFO("NGS hardware mixer skipped: game modifies master buss buffer");
+            } else if (pt->probe_port == port.token && has_unconsumed) {
+                pt->probe_matches = 0;
+            }
+        }
+    }
+}
+
+void note_audio_out_volume(State &ngs, const void *port_token, const float mix_volume) {
+    if (!ngs.hw_mixer || !port_token)
+        return;
+    const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+    for (System *system : ngs.systems) {
+        if (!system)
+            continue;
+        std::shared_ptr<MasterPassthroughState> pt;
+        {
+            const std::lock_guard<std::mutex> guard(host_states_mutex);
+            const auto it = system_host_states.find(system);
+            if (it == system_host_states.end() || !it->second)
+                continue;
+            pt = it->second->passthrough;
+        }
+        const std::lock_guard<std::mutex> guard(pt->mutex);
+        if (pt->active && pt->bound_port == port_token)
+            pt->bound_mix_volume = mix_volume;
+    }
+}
+
+void note_audio_out_release(State &ngs, const void *port_token) {
+    if (!ngs.hw_mixer || !port_token)
+        return;
+    const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+    for (System *system : ngs.systems) {
+        if (!system)
+            continue;
+        std::shared_ptr<MasterPassthroughState> pt;
+        {
+            const std::lock_guard<std::mutex> guard(host_states_mutex);
+            const auto it = system_host_states.find(system);
+            if (it == system_host_states.end() || !it->second)
+                continue;
+            pt = it->second->passthrough;
+        }
+        const std::lock_guard<std::mutex> guard(pt->mutex);
+        if (pt->bound_port == port_token) {
+            pt->active = false;
+            pt->bound_port = nullptr;
+            pt->probe_matches = 0;
+        }
+        if (pt->probe_port == port_token) {
+            pt->probe_port = nullptr;
+            pt->probe_matches = 0;
+        }
+    }
 }
 
 Rack::Rack(System *mama, const Ptr<void> memspace, const uint32_t memspace_size)
@@ -172,6 +462,7 @@ int32_t VoiceInputManager::receive(const MemState &mem, ngs::Patch *patch, const
         dest_buffer[k * 2 + 1] = std::clamp(dest_buffer[k * 2 + 1] + data_to_mix_in[k * 2] * volume_matrix[0][1] + data_to_mix_in[k * 2 + 1] * volume_matrix[1][1], -1.0f, 1.0f);
     }
 
+    dest->hw_state().has_sw_input = true;
     return 0;
 }
 
@@ -180,6 +471,30 @@ ModuleData::ModuleData()
     , user_data(0)
     , is_bypassed(false)
     , flags(0) {
+}
+
+std::atomic<uint32_t> starved_voice_ends{ 0 };
+
+void log_starved_end(const char *module, const int32_t buffer_index, const uint32_t buffer, const int32_t bytes_count,
+    const int32_t loop_count, const int32_t next_buffer_index, const int32_t bytes_played) {
+    const uint32_t ended = starved_voice_ends.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ended <= 40)
+        LOG_INFO("NGS: ended a {} voice after a second on an empty buffer (buffer {} at 0x{:X}: {} bytes, loop {}, next {}; {} bytes played since key-on)",
+            module, buffer_index, buffer, bytes_count, loop_count, next_buffer_index, bytes_played);
+    else if (ended == 41)
+        LOG_INFO("NGS: more voices ended after a second on an empty buffer; the census counts them");
+}
+
+bool ModuleData::starved(const bool waiting) {
+    if (!waiting) {
+        starved_updates = 0;
+        return false;
+    }
+    const System *system = parent->rack->system;
+    const uint32_t second = system->granularity > 0 && system->sample_rate > 0
+        ? std::max<uint32_t>(1, static_cast<uint32_t>(system->sample_rate / system->granularity))
+        : 94;
+    return ++starved_updates >= second;
 }
 
 SceNgsBufferInfo *ModuleData::lock_params(const MemState &mem) {
@@ -241,9 +556,12 @@ void Voice::init(Rack *mama) {
 
     // Drop what a voice left at this address without being released.
     release_host_state();
-    datas().resize(mama->modules.size());
+    const HostRef host = host_ref();
+    host.datas->resize(mama->modules.size());
+    for (ModuleData &md : *host.datas)
+        md.hw = host.hw;
 
-    for (Patches &port : patches())
+    for (Patches &port : *host.patches)
         port.resize(mama->patches_per_output);
 
     const auto input_count = std::count_if(mama->modules.begin(), mama->modules.end(), [](const auto &module) {
@@ -300,6 +618,11 @@ Ptr<Patch> Voice::patch(const MemState &mem, const int32_t index, int32_t subind
     // Initialize the matrix
     memset(patch->volume_matrix, 0, sizeof(patch->volume_matrix));
 
+    {
+        const std::lock_guard<std::mutex> owner_guard(host_states_mutex);
+        patch_owners[patches[index][subindex].address()] = { rack ? rack->system : nullptr, rack, this };
+    }
+
     return patches[index][subindex];
 }
 
@@ -339,6 +662,9 @@ void Voice::transition(const MemState &mem, const VoiceState new_state) {
     state_generation++;
 
     std::vector<ModuleData> &datas = this->datas();
+    if (new_state == VOICE_STATE_ACTIVE && old == VOICE_STATE_AVAILABLE)
+        for (ModuleData &module_data : datas)
+            module_data.starved_updates = 0;
     for (size_t i = 0; i < datas.size(); i++) {
         rack->modules[i]->on_state_change(mem, datas[i], old);
     }
@@ -463,13 +789,21 @@ bool init(State &ngs, MemState &mem) {
 }
 
 void deinit(State &ngs, MemState &mem) {
-    while (!ngs.systems.empty()) {
-        release_system(ngs, mem, ngs.systems.back());
+    for (;;) {
+        System *system = nullptr;
+        {
+            const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+            if (ngs.systems.empty())
+                break;
+            system = ngs.systems.back();
+        }
+        release_system(ngs, mem, system);
     }
 
     Atrac9Module::free_swr_contexts();
 
     ngs.definitions = Ptr<VoiceDefinition>(0);
+    ngs.hw_mixer = nullptr;
 }
 
 Ptr<System> init_system(State &ngs, MemState &mem, const SceNgsSystemInitParams *parameters) {
@@ -480,18 +814,28 @@ Ptr<System> init_system(State &ngs, MemState &mem, const SceNgsSystemInitParams 
 
     // Drop what a system left at this address without being released.
     sys->release_host_state();
+    sys->set_hw_mixer(ngs.hw_mixer);
     sys->racks().resize(parameters->max_racks);
 
     sys->max_voices = parameters->max_voices;
     sys->granularity = parameters->granularity;
     sys->sample_rate = parameters->sample_rate;
+    LOG_INFO("NGS system: {} Hz in blocks of {} samples, up to {} racks and {} voices",
+        parameters->sample_rate, parameters->granularity, parameters->max_racks, parameters->max_voices);
 
-    ngs.systems.push_back(sys);
+    {
+        const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+        ngs.systems.push_back(sys);
+    }
     return memspace.cast<System>();
 }
 
 void release_system(State &ngs, MemState &mem, System *system) {
     // this function assumes no ngs mutex is being held
+    {
+        const std::lock_guard<std::mutex> systems_lock(ngs.systems_mutex);
+        vector_utils::erase_first(ngs.systems, system);
+    }
     for (Rack *rack : system->racks()) {
         if (!rack)
             continue;
@@ -513,7 +857,6 @@ void release_system(State &ngs, MemState &mem, System *system) {
 
     system->racks().clear();
 
-    vector_utils::erase_first(ngs.systems, system);
     system->release_host_state();
     const Address memspace = system->memspace.address();
     system->~System();
@@ -559,7 +902,8 @@ Ptr<Rack> init_rack(MemState &mem, System *system, const SceNgsRackDescription *
         v->init(rack);
 
         // Allocate parameter buffer info for each voice
-        std::vector<ModuleData> &datas = v->datas();
+        const Voice::HostRef host = v->host_ref();
+        std::vector<ModuleData> &datas = *host.datas;
         for (size_t i = 0; i < rack->modules.size(); i++) {
             datas[i].info.size = rack->modules[i]->get_buffer_parameter_size();
             datas[i].info.data = Ptr<void>(parameters);
@@ -567,6 +911,7 @@ Ptr<Rack> init_rack(MemState &mem, System *system, const SceNgsRackDescription *
 
             datas[i].parent = v;
             datas[i].index = static_cast<uint32_t>(i);
+            datas[i].hw = host.hw;
             rack->modules[i]->initialize_voice_data(datas[i]);
         }
     }

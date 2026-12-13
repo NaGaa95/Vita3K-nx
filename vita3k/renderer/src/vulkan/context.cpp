@@ -34,27 +34,80 @@ extern "C" void armDCacheFlush(void *addr, size_t size);
 #include <util/switch_thread.h>
 
 #include <algorithm>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <chrono>
+#include <utility>
 #include <array>
 #include <numeric>
 
 namespace renderer::vulkan {
 
 #ifdef __SWITCH__
-static void copy_readback_to_guest(const MemState &mem, Address address, const uint8_t *source,
-    uint32_t size, const renderer::texture::ReadbackRows &rows) {
-    const uint32_t row_count = rows.count ? rows.count : 1;
-    const uint32_t row_stride = rows.count ? rows.stride : size;
-    const uint32_t row_bytes = rows.count ? rows.row_bytes : size;
-    for (uint32_t row = 0; row < row_count; ++row) {
-        const uint32_t row_offset = row * row_stride;
-        uint32_t copied = 0;
-        while (copied < row_bytes) {
-            const Address destination = address + row_offset + copied;
-            const uint32_t bytes = std::min<uint32_t>(row_bytes - copied, KiB(4) - destination % KiB(4));
-            memcpy(Ptr<uint8_t>(destination).get(mem), source + row_offset + copied, bytes);
-            copied += bytes;
-        }
+// For the performance log (renderer::take_present_stats).
+std::atomic<uint32_t> g_vk_gpu_frames{ 0 };
+std::atomic<uint64_t> g_vk_gpu_busy_us{ 0 };
+std::atomic<uint64_t> g_vk_gpu_span_us{ 0 };
+std::atomic<uint64_t> g_vk_frame_wait_us{ 0 };
+std::atomic<uint64_t> g_vk_acquire_wait_us{ 0 };
+std::atomic<uint32_t> g_vk_presents{ 0 };
+std::atomic<uint64_t> g_vk_present_us{ 0 };
+std::atomic<uint64_t> g_vk_longest_present_us{ 0 };
+std::atomic<uint64_t> g_vk_hashed_hot_vertex_bytes{ 0 };
+std::atomic<uint64_t> g_vk_hashed_hot_other_bytes{ 0 };
+std::atomic<uint64_t> g_vk_hashed_verify_bytes{ 0 };
+std::atomic<uint32_t> g_vk_protected_pages{ 0 };
+// Draws split into one draw per primitive (framebuffer fetch in order, scene.cpp).
+std::atomic<uint32_t> g_vk_ordered_draws{ 0 };
+std::atomic<uint64_t> g_vk_ordered_primitives{ 0 };
+std::atomic<uint64_t> g_vk_gpu_block_bytes{ 0 };
+std::atomic<uint64_t> g_vk_gpu_allocated_bytes{ 0 };
+std::atomic<uint64_t> g_vk_mapped_bytes{ 0 };
+
+static uint64_t micros_since(std::chrono::steady_clock::time_point start) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start)
+            .count());
+}
+
+// The GPU time of the frame that used this slot, now that it has finished.
+static void read_gpu_timers(VKContext &context, uint32_t slot) {
+    const uint32_t used = context.gpu_timer_used[slot];
+    context.gpu_timer_used[slot] = 0;
+    if (!context.gpu_timer_pool || used == 0)
+        return;
+    uint64_t stamps[VKContext::GPU_TIMER_RECORDINGS * 2];
+    const vk::Result result = context.state.device.getQueryPoolResults(context.gpu_timer_pool,
+        slot * VKContext::GPU_TIMER_RECORDINGS * 2, used * 2, used * 2 * sizeof(uint64_t), stamps,
+        sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+    if (result != vk::Result::eSuccess)
+        return;
+    uint64_t busy = 0, first = UINT64_MAX, last = 0;
+    const double scene_ns = context.gpu_timer_period_ns;
+    for (uint32_t i = 0; i < used; i++) {
+        const uint64_t start = stamps[i * 2], end = stamps[i * 2 + 1];
+        if (end < start)
+            continue;
+        switch_trace(SwitchTrace::GpuScene, (static_cast<uint32_t>(context.gpu_timer_target[slot][i]) << 16)
+                | std::min<uint32_t>(static_cast<uint32_t>((end - start) * scene_ns / 1000.0), 0xFFFF));
+        busy += end - start;
+        first = std::min(first, start);
+        last = std::max(last, end);
     }
+    if (last < first)
+        return;
+    const double ns = context.gpu_timer_period_ns;
+    // GPU idle between the previous frame's last scene and this one's first.
+    static uint64_t previous_last = 0;
+    if (previous_last && first > previous_last)
+        switch_trace(SwitchTrace::GpuGap, static_cast<uint32_t>((first - previous_last) * ns / 1000.0));
+    previous_last = last;
+    switch_trace(SwitchTrace::GpuFrame, static_cast<uint32_t>(busy * ns / 1000.0));
+    switch_trace(SwitchTrace::GpuSpan, static_cast<uint32_t>((last - first) * ns / 1000.0));
+    g_vk_gpu_frames.fetch_add(1, std::memory_order_relaxed);
+    g_vk_gpu_busy_us.fetch_add(static_cast<uint64_t>(busy * ns / 1000.0), std::memory_order_relaxed);
+    g_vk_gpu_span_us.fetch_add(static_cast<uint64_t>((last - first) * ns / 1000.0), std::memory_order_relaxed);
 }
 #endif
 
@@ -125,6 +178,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                                lock.unlock();
                                notification_ready.notify_all();
                                renderer::signal_gpu_event();
+                               switch_trace(SwitchTrace::Notify);
                            }
                        },
                        [&](FrameDoneRequest &request) {
@@ -136,6 +190,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                            last_frame_waited = request.frame_timestamp;
                            lock.unlock();
                            new_frame_condv.notify_one();
+                           switch_trace(SwitchTrace::FrameDone, static_cast<uint32_t>(request.frame_timestamp));
                        },
                        [&](BufferSyncRequest &request) {
                            wait_for_fences();
@@ -158,6 +213,7 @@ void VKState::wait_thread_function(const MemState &mem) {
                                // The GPU wrote guest memory directly; drop
                                // the stale CPU cache lines.
                                armDCacheFlush(Ptr<void>(request.location).get(mem), request.size);
+                               surface_cache.record_buffer_sync_hash(mem, request);
                                return;
                            }
 #endif
@@ -168,10 +224,12 @@ void VKState::wait_thread_function(const MemState &mem) {
                                LOG_ERROR("Surface readback exceeds its host buffer");
                                return;
                            }
+                           switch_trace(SwitchTrace::BufferSyncBegin, request.size / 1024);
                            mapped_buffer->invalidate(buffer_offset, request.size);
                            const auto *src = static_cast<const uint8_t *>(mapped_buffer->mapped_data) + buffer_offset;
 #ifdef __SWITCH__
-                           copy_readback_to_guest(mem, request.location, src, request.size, request.rows);
+                           surface_cache.perform_buffer_surface_sync(mem, request, src);
+                           switch_trace(SwitchTrace::BufferSyncEnd);
 #else
                            auto *dst = Ptr<uint8_t>(request.location).get(mem);
                            if (request.rows.count)
@@ -183,12 +241,15 @@ void VKState::wait_thread_function(const MemState &mem) {
                        [&](PostSurfaceSyncRequest &request) {
                            wait_for_fences();
 
+                           switch_trace(SwitchTrace::PostSyncBegin, request.rect.extent.width * request.rect.extent.height);
                            surface_cache.perform_post_surface_sync(mem, request);
+                           switch_trace(SwitchTrace::PostSyncEnd);
                        },
                        [&](SyncSignalRequest &request) {
                            wait_for_fences();
 
                            renderer::subject_done(request.sync, request.timestamp);
+                           switch_trace(SwitchTrace::SyncSignal, request.timestamp);
                        },
                        [&](CallbackRequest &request) {
                            if (request.wait_for_gpu)
@@ -197,6 +258,10 @@ void VKState::wait_thread_function(const MemState &mem) {
                                (*request.callback)();
                                delete request.callback;
                            }
+                       },
+                       [&](DisplayFrameDoneRequest &request) {
+                           wait_for_fences();
+                           mark_display_frame_done(request.frame_id);
                        } },
             *wait_request);
     }
@@ -238,6 +303,10 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.draw_rect_y0 = INT32_MAX;
     context.draw_rect_x1 = 0;
     context.draw_rect_y1 = 0;
+    context.small_draw_x0 = INT32_MAX;
+    context.small_draw_y0 = INT32_MAX;
+    context.small_draw_x1 = 0;
+    context.small_draw_y1 = 0;
 
     context.render_target = rt;
     context.scene_timestamp++;
@@ -305,6 +374,12 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     if (features.use_mask_bit) {
         rt->mask_may_reject = !context.record.depth_stencil_surface.mask;
         // a mask of ones is only needed once the scene updates it, which few games do
+        if (state.mask_logs.load(std::memory_order_relaxed) < 24) {
+            static int scenes_logged = 0;
+            if (scenes_logged++ < 6)
+                LOG_INFO("Mask: a scene starts with the mask at {} (depth/stencil surface {}), render target {}x{}", rt->mask_may_reject ? 0 : 1,
+                    ds_surface_fin ? "set" : "none", rt->width, rt->height);
+        }
         rt->mask_clear_pending = !rt->mask_may_reject;
         if (rt->mask_may_reject || rt->mask.layout == vkutil::ImageLayout::Undefined)
             clear_mask(context.render_cmd, *rt, rt->mask_may_reject ? 0.0f : 1.0f);
@@ -420,6 +495,19 @@ void VKContext::start_recording(bool first_in_scene) {
     prerender_cmd.begin(begin_info);
 
     is_recording = true;
+
+#ifdef __SWITCH__
+    gpu_timer_query = -1;
+    uint32_t &timed = gpu_timer_used[state.current_frame_idx];
+    if (gpu_timer_pool && timed < GPU_TIMER_RECORDINGS) {
+        gpu_timer_query = static_cast<int>((state.current_frame_idx * GPU_TIMER_RECORDINGS + timed) * 2);
+        gpu_timer_target[state.current_frame_idx][timed] = static_cast<uint16_t>(
+            (std::min<uint32_t>(render_target->width / 8, 255) << 8) | std::min<uint32_t>(render_target->height / 8, 255));
+        timed++;
+        prerender_cmd.resetQueryPool(gpu_timer_pool, gpu_timer_query, 2);
+        prerender_cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, gpu_timer_pool, gpu_timer_query);
+    }
+#endif
 
     // set all the dynamic state here
     render_cmd.setViewport(0, viewport);
@@ -844,8 +932,8 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 
     state.surface_cache.note_scene_draw_rect(draw_rect_x0, draw_rect_y0, draw_rect_x1, draw_rect_y1);
     ColorSurfaceCacheInfo *surface_info = nullptr;
-    if (state.features.enable_memory_mapping && !state.disable_surface_sync && submit)
-        surface_info = state.surface_cache.perform_surface_sync();
+    if (state.features.enable_memory_mapping && (!state.disable_surface_sync || state.surface_cache.last_written_surface_read_by_gpu()) && submit)
+        surface_info = state.surface_cache.perform_surface_sync(true);
     if (surface_info)
         scene_has_unsynced_color_draw = false;
 
@@ -868,6 +956,12 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         if (const auto range = surface_info->get_synced_range())
             flush_external_write_dst(range->location, range->size);
     }
+#endif
+
+#ifdef __SWITCH__
+    if (gpu_timer_query >= 0)
+        render_cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, gpu_timer_pool, gpu_timer_query + 1);
+    gpu_timer_query = -1;
 #endif
 
     prerender_cmd.end();
@@ -900,6 +994,9 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     if (fence)
         pending_submissions.push_back({ fence, ring_heads() });
     info_blocks_stale = true;
+#ifdef __SWITCH__
+    switch_trace(SwitchTrace::SceneSubmit, gpu_timer_used[state.current_frame_idx]);
+#endif
 
     if (state.features.enable_memory_mapping) {
         // send it to the wait queue
@@ -917,9 +1014,13 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             }
         }
 
-        if (surface_info && surface_info->need_post_surface_sync) {
+        // A small-pass write-back (surface-sync-max-pixels) converts its float
+        // texels on the CPU after the game is told the scene is done: the game
+        // reads that memory now and then, a moment late is fine, and waiting
+        // for the conversion cost Sonic & All-Stars Racing Transformed frames.
+        const bool post_sync_after = surface_info && surface_info->need_post_surface_sync && surface_info->sync_rect_only;
+        if (surface_info && surface_info->need_post_surface_sync && !post_sync_after)
             state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
-        }
 
         if (notif1.address || notif2.address) {
             // notifications last
@@ -928,6 +1029,9 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             };
             state.request_queue.push(request);
         }
+
+        if (post_sync_after)
+            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
     }
     visibility_sync_ranges.clear();
 }
@@ -1021,13 +1125,78 @@ void new_frame(VKContext &context) {
         state.request_queue.push(request);
 
         state.surface_cache.clear_surfaces_changed();
+#ifdef __SWITCH__
+        // Switch Double Buffer keeps an entry per index buffer address, and
+        // games that draw from rings of index data ask for a new one every
+        // draw. Callers use an entry only within the draw, so dropping them
+        // between frames only costs a recomputed index maximum.
+        if (state.buffer_trapping.switch_entries.size() > 4096)
+            state.buffer_trapping.switch_entries.clear();
+#endif
+#ifdef VITA3K_IDENTITY_MEMORY
+        // The render thread's counters, handed to the performance log once a
+        // frame.
+        BufferTrapping &trapping = state.buffer_trapping;
+        trapping.render_thread = std::this_thread::get_id();
+        g_vk_hashed_hot_vertex_bytes.fetch_add(std::exchange(trapping.hashed_hot_vertex_bytes, 0), std::memory_order_relaxed);
+        g_vk_hashed_hot_other_bytes.fetch_add(std::exchange(trapping.hashed_hot_other_bytes, 0), std::memory_order_relaxed);
+        g_vk_hashed_verify_bytes.fetch_add(std::exchange(trapping.hashed_verify_bytes, 0), std::memory_order_relaxed);
+        g_vk_protected_pages.fetch_add(std::exchange(trapping.protected_pages, 0), std::memory_order_relaxed);
+#endif
     }
+
+#ifdef __SWITCH__
+    {
+        // The allocator's totals, for the performance log (the allocator is only
+        // touched on this thread).
+        if (state.frame_timestamp % 150 == 0) {
+            const vma::TotalStatistics totals = state.allocator.calculateStatistics();
+            g_vk_gpu_block_bytes.store(totals.total.statistics.blockBytes, std::memory_order_relaxed);
+            g_vk_gpu_allocated_bytes.store(totals.total.statistics.allocationBytes, std::memory_order_relaxed);
+            uint64_t mapped = 0;
+            for (const auto &[address, mapping] : state.mapped_memories)
+                mapped += mapping.size;
+            g_vk_mapped_bytes.store(mapped, std::memory_order_relaxed);
+
+            // Every ~900 frames: what the allocated memory holds, and the texture formats taking the most.
+            if (state.frame_timestamp % 900 == 0) {
+                vkutil::MemoryUsage usage;
+                vkutil::get_memory_usage(usage);
+                static const char *const kind_names[] = { "other", "textures", "render targets", "depth/stencil", "guest copy", "rings" };
+                std::string kinds;
+                int64_t tracked = 0;
+                for (uint32_t i = 0; i < static_cast<uint32_t>(vkutil::MemoryKind::Count); i++) {
+                    tracked += usage.bytes[i];
+                    kinds += fmt::format("{}{} {} MiB ({})", i ? ", " : "", kind_names[i], usage.bytes[i] >> 20, usage.count[i]);
+                }
+                std::vector<std::pair<int64_t, uint32_t>> formats;
+                for (uint32_t i = 0; i < vkutil::MEMORY_FORMAT_SLOTS; i++)
+                    if (usage.texture_format_bytes[i] > 0)
+                        formats.emplace_back(usage.texture_format_bytes[i], i);
+                std::sort(formats.begin(), formats.end(), std::greater<>());
+                std::string top;
+                for (size_t i = 0; i < formats.size() && i < 6; i++)
+                    top += fmt::format("{}{} {} MiB", i ? ", " : "",
+                        formats[i].second == vkutil::MEMORY_FORMAT_SLOTS - 1 ? std::string("other formats") : vk::to_string(static_cast<vk::Format>(formats[i].second)),
+                        formats[i].first >> 20);
+                LOG_INFO("perf: GPU memory by kind: {}, untracked {} MiB | textures by format: {}", kinds,
+                    (static_cast<int64_t>(totals.total.statistics.allocationBytes) - tracked) >> 20, top);
+            }
+        }
+    }
+#endif
 
     state.frame_timestamp++;
     state.current_frame_idx = state.frame_timestamp % MAX_FRAMES_RENDERING;
 
     vk::Device device = state.device;
     FrameObject &frame = state.frame();
+#ifdef __SWITCH__
+    const auto wait_start = std::chrono::steady_clock::now();
+    const bool had_fences = !frame.rendered_fences.empty();
+    if (had_fences)
+        switch_trace(SwitchTrace::NewFrameWaitBegin);
+#endif
 
     // wait on all fences still present to make sure
     if (!frame.rendered_fences.empty()) {
@@ -1067,6 +1236,15 @@ void new_frame(VKContext &context) {
         device.resetFences(frame.rendered_fences);
         frame.rendered_fences.clear();
     }
+#ifdef __SWITCH__
+    if (had_fences) {
+        switch_trace(SwitchTrace::NewFrameWaitEnd, static_cast<uint32_t>(state.frame_timestamp));
+        g_vk_frame_wait_us.fetch_add(micros_since(wait_start), std::memory_order_relaxed);
+        read_gpu_timers(context, context.state.current_frame_idx);
+    } else {
+        context.gpu_timer_used[context.state.current_frame_idx] = 0;
+    }
+#endif
 
     if (abort_requested())
         return;
@@ -1103,3 +1281,31 @@ void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t 
 }
 
 } // namespace renderer::vulkan
+
+#ifdef __SWITCH__
+void renderer::take_vulkan_frame_stats(renderer::PresentStats &stats) {
+    using namespace renderer::vulkan;
+    stats.gpu_frames = g_vk_gpu_frames.exchange(0, std::memory_order_relaxed);
+    stats.gpu_busy_us = g_vk_gpu_busy_us.exchange(0, std::memory_order_relaxed);
+    stats.gpu_span_us = g_vk_gpu_span_us.exchange(0, std::memory_order_relaxed);
+    stats.frame_wait_us = g_vk_frame_wait_us.exchange(0, std::memory_order_relaxed);
+    stats.acquire_wait_us = g_vk_acquire_wait_us.exchange(0, std::memory_order_relaxed);
+    stats.buffer_hashed_hot_vertex_bytes = g_vk_hashed_hot_vertex_bytes.exchange(0, std::memory_order_relaxed);
+    stats.buffer_hashed_hot_other_bytes = g_vk_hashed_hot_other_bytes.exchange(0, std::memory_order_relaxed);
+    stats.buffer_hashed_verify_bytes = g_vk_hashed_verify_bytes.exchange(0, std::memory_order_relaxed);
+    stats.buffer_protected_pages = g_vk_protected_pages.exchange(0, std::memory_order_relaxed);
+    stats.ordered_draws = g_vk_ordered_draws.exchange(0, std::memory_order_relaxed);
+    stats.ordered_primitives = g_vk_ordered_primitives.exchange(0, std::memory_order_relaxed);
+    stats.textures_replaced = renderer::g_textures_replaced.exchange(0, std::memory_order_relaxed);
+    stats.gpu_block_bytes = g_vk_gpu_block_bytes.load(std::memory_order_relaxed);
+    stats.gpu_allocated_bytes = g_vk_gpu_allocated_bytes.load(std::memory_order_relaxed);
+    stats.gpu_mapped_bytes = g_vk_mapped_bytes.load(std::memory_order_relaxed);
+    const uint32_t presents = g_vk_presents.exchange(0, std::memory_order_relaxed);
+    if (presents) {
+        stats.presents += presents;
+        stats.swap_wait_us += g_vk_present_us.exchange(0, std::memory_order_relaxed);
+        stats.longest_swap_us = std::max<uint64_t>(stats.longest_swap_us,
+            g_vk_longest_present_us.exchange(0, std::memory_order_relaxed));
+    }
+}
+#endif

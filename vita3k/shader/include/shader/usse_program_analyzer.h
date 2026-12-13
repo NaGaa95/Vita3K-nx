@@ -20,6 +20,7 @@
 #include <shader/usse_types.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -199,7 +200,7 @@ public:
 struct AttributeInformation {
     uint16_t location;
     SceGxmParameterType gxm_type;
-    uint8_t component_count;
+    uint16_t component_count;
     // this is needed for Vulkan as it doesn't implicitly convert between integers and floats and between signed and unsigned
     bool is_integer;
     // only meaningful is is_integer is true
@@ -215,7 +216,7 @@ struct AttributeInformation {
         , regformat(false) {
     }
 
-    explicit AttributeInformation(uint16_t loc, SceGxmParameterType type, uint8_t count, bool is_integer, bool is_signed, bool regformat)
+    explicit AttributeInformation(uint16_t loc, SceGxmParameterType type, uint16_t count, bool is_integer, bool is_signed, bool regformat)
         : location(loc)
         , gxm_type(type)
         , component_count(count)
@@ -237,5 +238,18 @@ int get_uniform_buffer_sizes(const SceGxmProgram &program, UniformBufferSizes &s
 // Bytes of each buffer the program can read, 0 when it is not known
 UniformBufferSizes get_uniform_read_sizes(const SceGxmProgram &program);
 
+// Throws std::runtime_error for control flow it cannot follow (it used to go round such a
+// program for ever, taking a core with it).
 void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFunction &read_func);
+
+// A time limit for the translations on this thread (shader preparation sets one for each
+// program it finds in a game's files): past it the translation stops with an exception.
+// time_point::max() (the default) is none.
+void set_translation_deadline(std::chrono::steady_clock::time_point deadline);
+std::chrono::steady_clock::time_point get_translation_deadline();
+// Throws std::runtime_error once this thread's limit has passed.
+void check_translation_deadline();
+// Ends every translation that has a deadline (shader preparation's) at its next check,
+// until called again with false.
+void stop_translations(bool stop);
 } // namespace shader::usse

@@ -21,6 +21,14 @@
 #include <modules/guest_code_fixes.h>
 #include <modules/module_parent.h>
 
+#include <modules/pvr_psp2.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <iterator>
+#include <string>
+
 #include <cpu/arm.h>
 #include <cpu/state.h>
 #include <emuenv/state.h>
@@ -29,6 +37,7 @@
 #include <io/vfs.h>
 #include <kernel/load_self.h>
 #include <kernel/state.h>
+#include <mem/functions.h>
 #include <module/load_module.h>
 #include <nids/functions.h>
 #include <packages/license.h>
@@ -38,7 +47,10 @@
 #include <util/log.h>
 #include <util/string_utils.h>
 
-#include <array>
+#ifdef VITA3K_NATIVE_CPU
+#include <cpu/native.h>
+#endif
+
 #include <unordered_set>
 
 static constexpr bool LOG_UNK_NIDS_ALWAYS = false;
@@ -97,24 +109,71 @@ void init_exported_vars(EmuEnvState &emuenv) {
     }
 }
 
-Ptr<void> create_vtable(const std::vector<uint32_t> &nids, MemState &mem) {
-    // we need 4 bytes for the function pointer and 12 bytes for the syscall
-    const uint32_t vtable_size = nids.size() * 4 * sizeof(uint32_t);
-    Ptr<void> vtable = Ptr<void>(alloc(mem, vtable_size, "vtable"));
-    uint32_t *function_pointer = vtable.cast<uint32_t>().get(mem);
-    uint32_t *function_svc = function_pointer + nids.size();
-    uint32_t function_location = vtable.address() + nids.size() * sizeof(uint32_t);
-    for (uint32_t nid : nids) {
-        *function_pointer = function_location;
-        // encode svc call
-        function_svc[0] = arm::ARM_SVC; // Call our interrupt hook.
-        function_svc[1] = arm::ARM_MOV_PC_LR; // Return to the caller.
-        function_svc[2] = nid; // Our interrupt hook will read this.
+// Guest code calling the HLE function `nid`: an svc with the NID after it, or,
+// with native execution (where an svc would reach the Switch's kernel), a
+// veneer into Vita3K.
+#ifdef VITA3K_NATIVE_CPU
+static constexpr uint32_t HLE_STUB_SIZE = NATIVE_IMPORT_VENEER_SIZE;
+#else
+static constexpr uint32_t HLE_STUB_SIZE = 3 * sizeof(uint32_t);
+#endif
 
-        function_pointer++;
-        function_svc += 3;
-        function_location += 3 * sizeof(uint32_t);
+static void write_hle_stub(uint32_t *code, uint32_t nid) {
+#ifdef VITA3K_NATIVE_CPU
+    native_make_import_veneer(code, nid);
+#else
+    code[0] = arm::ARM_SVC; // Call our interrupt hook.
+    code[1] = arm::ARM_MOV_PC_LR; // Return to the caller.
+    code[2] = nid; // Our interrupt hook will read this.
+#endif
+}
+
+static bool make_hle_stubs_executable(MemState &mem, Address code, uint32_t size) {
+#ifdef VITA3K_NATIVE_CPU
+    return set_guest_code_executable(mem, code, size);
+#else
+    (void)mem;
+    (void)code;
+    (void)size;
+    return true;
+#endif
+}
+
+Address create_hle_stub(MemState &mem, uint32_t nid, const char *name) {
+    const Address stub = alloc(mem, HLE_STUB_SIZE, name);
+    if (!stub)
+        return 0;
+    write_hle_stub(Ptr<uint32_t>(stub).get(mem), nid);
+    if (!make_hle_stubs_executable(mem, stub, HLE_STUB_SIZE)) {
+        free(mem, stub);
+        return 0;
     }
+    return stub;
+}
+
+bool is_hle_stub(const uint32_t *code) {
+#ifdef VITA3K_NATIVE_CPU
+    if (code[0] == 0xE1A0C00F && code[1] == 0xE59FF004) // native_make_import_veneer's
+        return true;
+#endif
+    return code[0] == arm::ARM_SVC && code[1] == arm::ARM_MOV_PC_LR;
+}
+
+Ptr<void> create_vtable(const std::vector<uint32_t> &nids, MemState &mem) {
+    // The function pointers, then the code each one points to (its own pages,
+    // made executable).
+    const uint32_t table_size = static_cast<uint32_t>(nids.size() * sizeof(uint32_t));
+    const uint32_t code_size = static_cast<uint32_t>(nids.size() * HLE_STUB_SIZE);
+    Ptr<void> vtable = Ptr<void>(alloc(mem, table_size, "vtable"));
+    const Address code = alloc(mem, code_size, "vtable code");
+    uint32_t *function_pointer = vtable.cast<uint32_t>().get(mem);
+    for (size_t i = 0; i < nids.size(); i++) {
+        const Address function = code + static_cast<Address>(i) * HLE_STUB_SIZE;
+        write_hle_stub(Ptr<uint32_t>(function).get(mem), nids[i]);
+        function_pointer[i] = function;
+    }
+    if (!make_hle_stubs_executable(mem, code, code_size))
+        LOG_ERROR("Could not make the vtable's code executable");
     return vtable;
 }
 
@@ -199,12 +258,18 @@ constexpr uint32_t nid_sceKernelBootimageInfo = 0x9C08E88A;
 
 SceUID load_module(EmuEnvState &emuenv, const std::string &module_path, uint16_t flags) {
     LOG_INFO("Loading module \"{}\"", module_path);
-    if (module_path.starts_with("vs0:sys/external/")) {
+    // The PowerVR driver a port carries (PVR_PSP2) drives the Vita's GPU: its
+    // functions are answered by Vista (modules/PvrPsp2), so it is not loaded.
+    const bool pvr_driver = pvr_psp2_is_driver_module(module_path);
+    if (pvr_driver)
+        LOG_INFO("Module {} is the PowerVR driver: answered with the host's OpenGL ES, not loaded", module_path);
+    if (pvr_driver || module_path.starts_with("vs0:sys/external/")) {
         // check if module is LLEd or not
         // check only for this path because app modules are always LLEd and os0 modules can be loaded only by developer.
         const auto module_name = fs::path(module_path).stem().string();
-        if (!is_lle_module(module_name, emuenv)) {
-            LOG_INFO("Module {} is HLE. Skipping load.", module_name);
+        if (pvr_driver || !is_lle_module(module_name, emuenv)) {
+            if (!pvr_driver)
+                LOG_INFO("Module {} is HLE. Skipping load.", module_name);
             const SceKernelModulePtr kernelModuleInfo = std::make_shared<KernelModule>();
 
             auto *sceKernelModuleInfo = &kernelModuleInfo->info;
@@ -240,6 +305,7 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path, uint16_t
     };
 
     VitaIoDevice device = device::get_device(module_path);
+    const VitaIoDevice module_device = device;
     auto device_for_icase = device;
     fs::path translated_module_path = translate_path(module_path.c_str(), device, emuenv.io.device_paths);
     auto system_path = device::construct_emulated_path(device, translated_module_path, emuenv.vita_fs_path, emuenv.io.redirect_stdio);
@@ -293,7 +359,12 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path, uint16_t
 
     vfs::FileBuffer module_buffer;
     bool res;
-    if (device == VitaIoDevice::app0)
+    // rePatch: a module in ux0:rePatch/<title id>/ (a patched eboot.bin, as 60 fps and
+    // translation patches are) loads in place of the game's own, as files it opens do.
+    if (const fs::path modded = find_mod_file(emuenv.io, module_device, translated_module_path.string(), emuenv.vita_fs_path); !modded.empty()) {
+        LOG_INFO("Mods: {} from {}", module_path, modded);
+        res = fs_utils::read_data(modded, module_buffer);
+    } else if (device == VitaIoDevice::app0)
         res = vfs::read_app_file(module_buffer, emuenv.vita_fs_path, emuenv.io.app_path, translated_module_path);
     else
         res = vfs::read_file(device, module_buffer, emuenv.vita_fs_path, translated_module_path);
@@ -665,4 +736,16 @@ void init_libraries(EmuEnvState &emuenv) {
 #define LIBRARY(name) import_library_init_##name(emuenv);
 #include <modules/library_init_list.inc>
 #undef LIBRARY
+}
+
+SceUID builtin_kernel_module_uid(const char *module_name) {
+    if (!module_name)
+        return 0;
+    static constexpr const char *BUILTIN[] = { "kubridge", "taihen", "ioplus" };
+    std::string name(module_name);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (size_t i = 0; i < std::size(BUILTIN); i++)
+        if (name == BUILTIN[i])
+            return static_cast<SceUID>(0x7F000001 + i);
+    return 0;
 }

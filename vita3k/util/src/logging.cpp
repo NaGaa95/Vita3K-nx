@@ -42,11 +42,17 @@
 
 namespace logging {
 
+#ifdef VITA3K_SWITCH32
+static const fs::path &LOG_FILE_NAME = "vista.log"; // Vista's own folder, its own name
+#else
 static const fs::path &LOG_FILE_NAME = "vita3k.log";
+#endif
 static const char *LOG_PATTERN = "%^[%H:%M:%S.%e] |%L| [%!]: %v%$";
 static constexpr size_t ASYNC_LOG_QUEUE_SIZE = 65536;
 static std::vector<spdlog::sink_ptr> sinks;
 static std::vector<spdlog::sink_ptr> file_sinks;
+static std::shared_ptr<spdlog::sinks::dup_filter_sink_mt> s_root_sink;
+static std::mutex s_logging_mutex;
 static fs::path primary_log_path;
 // Only ever holds a string literal, so reading it needs no allocation and stays
 // valid however badly the heap has been damaged by the time terminate runs.
@@ -61,6 +67,7 @@ static std::mutex s_log_callback_mutex;
 
 static void register_log_exception_handler();
 static void rebuild_default_logger();
+static ExitCode add_sink_locked(const fs::path &log_path);
 
 static void flush() {
     spdlog::details::registry::instance().flush_all();
@@ -120,22 +127,26 @@ void set_log_callback(std::function<void(std::string, int)> cb) {
 }
 
 ExitCode init(const Root &root_paths, bool use_stdout) {
-    sinks.clear();
-    file_sinks.clear();
-    primary_log_path = root_paths.get_log_path() / LOG_FILE_NAME;
-    if (use_stdout)
+    {
+        const std::lock_guard<std::mutex> lock(s_logging_mutex);
+        s_root_sink.reset();
+        sinks.clear();
+        file_sinks.clear();
+        primary_log_path = root_paths.get_log_path() / LOG_FILE_NAME;
+        if (use_stdout)
 #ifdef __ANDROID__
-        sinks.push_back(std::make_shared<spdlog::sinks::android_sink_mt>("Vita3K"));
+            sinks.push_back(std::make_shared<spdlog::sinks::android_sink_mt>("Vita3K"));
 #else
-        sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+            sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
 #endif
 
 #ifndef __ANDROID__
-    sinks.push_back(std::make_shared<callback_sink_mt>());
+        sinks.push_back(std::make_shared<callback_sink_mt>());
 #endif
 
-    if (add_sink(primary_log_path) != Success)
-        return InitConfigFailed;
+        if (add_sink_locked(primary_log_path) != Success)
+            return InitConfigFailed;
+    }
 
     spdlog::set_error_handler([](const std::string &msg) {
         std::cerr << "spdlog error: " << msg << std::endl;
@@ -161,9 +172,10 @@ void set_level(spdlog::level::level_enum log_level) {
     spdlog::set_level(log_level);
 }
 
-ExitCode add_sink(const fs::path &log_path) {
+static ExitCode add_sink_locked(const fs::path &log_path) {
     if (!file_logging_enabled) {
-        rebuild_default_logger();
+        if (!s_root_sink)
+            rebuild_default_logger();
         return Success;
     }
 
@@ -174,8 +186,16 @@ ExitCode add_sink(const fs::path &log_path) {
         std::cerr << "File log initialization failed: " << ex.what() << std::endl;
         return InitConfigFailed;
     }
+    file_sink->set_pattern(LOG_PATTERN);
     sinks.push_back(file_sink);
-    file_sinks.push_back(std::move(file_sink));
+    file_sinks.push_back(file_sink);
+
+    if (s_root_sink) {
+        // Update the existing dup_filter_sink_mt in place (under its internal mutex)
+        // instead of replacing and destroying the default logger while worker threads log.
+        s_root_sink->add_sink(std::move(file_sink));
+        return Success;
+    }
 
 #ifdef _MSC_VER
     sinks.push_back(std::make_shared<spdlog::sinks::msvc_sink_mt>());
@@ -185,7 +205,13 @@ ExitCode add_sink(const fs::path &log_path) {
     return Success;
 }
 
+ExitCode add_sink(const fs::path &log_path) {
+    const std::lock_guard<std::mutex> lock(s_logging_mutex);
+    return add_sink_locked(log_path);
+}
+
 ExitCode set_file_logging_enabled(bool enabled) {
+    const std::lock_guard<std::mutex> lock(s_logging_mutex);
     if (file_logging_enabled == enabled)
         return Success;
 
@@ -193,13 +219,20 @@ ExitCode set_file_logging_enabled(bool enabled) {
     if (enabled) {
         if (primary_log_path.empty())
             return Success;
-        return add_sink(primary_log_path);
+        const ExitCode rc = add_sink_locked(primary_log_path);
+        if (rc != Success)
+            file_logging_enabled = false;
+        return rc;
     }
 
-    for (const auto &file_sink : file_sinks)
+    for (const auto &file_sink : file_sinks) {
+        if (s_root_sink)
+            s_root_sink->remove_sink(file_sink);
         sinks.erase(std::remove(sinks.begin(), sinks.end(), file_sink), sinks.end());
+    }
     file_sinks.clear();
-    rebuild_default_logger();
+    if (!s_root_sink)
+        rebuild_default_logger();
     return Success;
 }
 
@@ -216,6 +249,7 @@ void rebuild_default_logger() {
     auto duplicate_filter = std::make_shared<spdlog::sinks::dup_filter_sink_mt>(std::chrono::seconds(2));
     for (const auto &sink : sinks)
         duplicate_filter->add_sink(sink);
+    s_root_sink = duplicate_filter;
 
 #ifdef __SWITCH__
     // On Horizon a guest fault is delivered as a process-killing exception with no
@@ -224,9 +258,20 @@ void rebuild_default_logger() {
     // errors and once a second: flushing every line performs heavy SD-card I/O and
     // can race process teardown. An error flush also commits all earlier buffered lines.
     auto logger = std::make_shared<spdlog::logger>("vita3k logger", duplicate_filter);
+#ifdef VITA3K_SWITCH32
+    // A flush is an SD card write of a few ms, and a game that logs an error
+    // per file it probes (Asphalt: Injection, thousands per load) stalled for
+    // most of a minute flushing every line. Flush critical lines at once and
+    // the rest once a second; the exit paths in main_switch.cpp flush as well,
+    // so a crash loses at most the last second.
+    logger->flush_on(spdlog::level::critical);
+    static std::once_flag s_flush_every_once;
+    std::call_once(s_flush_every_once, []() { spdlog::flush_every(std::chrono::seconds(1)); });
+#else
     logger->flush_on(spdlog::level::err);
     static std::once_flag s_flush_every_once;
     std::call_once(s_flush_every_once, []() { spdlog::flush_every(std::chrono::seconds(1)); });
+#endif
 #else
     auto logger = std::make_shared<spdlog::async_logger>(
         "vita3k logger",
@@ -237,7 +282,6 @@ void rebuild_default_logger() {
     spdlog::set_default_logger(std::move(logger));
     spdlog::set_pattern(LOG_PATTERN);
 #ifndef __SWITCH__
-    // The registry's flush level applies to every registered logger, the default one included.
     spdlog::flush_on(spdlog::level::trace);
 #endif
 }

@@ -18,9 +18,12 @@
 #pragma once
 
 #include "../state.h"
+#include <ngs/hw_mixer.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -36,7 +39,7 @@
 // performs sample-rate conversion and mixing in hardware, matching Vita3K's
 // multi-port push model. PCM pushed by the guest is copied into a per-port
 // memory-pool ring of wavebufs and queued to the voice.
-class SwitchAudioAdapter : public AudioAdapter {
+class SwitchAudioAdapter : public AudioAdapter, public ngs::HardwareMixer {
 public:
     explicit SwitchAudioAdapter(AudioState &audio_state);
     ~SwitchAudioAdapter() override;
@@ -49,13 +52,28 @@ public:
     int get_rest_sample(AudioOutPort &out_port) override;
     void wake_all_ports() override;
     bool handles_output_pacing() const override { return true; }
+    ngs::HardwareMixer *get_ngs_hw_mixer() override { return this; }
+    uint32_t get_port_queued_us(AudioOutPort &out_port) override;
+
+    // ngs::HardwareMixer interface for offloading NGS voices to audren.
+    bool available() const override;
+    bool has_capacity(int channels) const override;
+    void begin_batch() override;
+    void end_batch() override;
+    ngs::HwVoiceHandle acquire_voice(int channels, int sample_rate, const ngs::HwVoiceParams &params) override;
+    bool submit_voice(ngs::HwVoiceHandle handle, const int16_t *pcm16, uint32_t frames,
+        const ngs::HwVoiceParams &params, uint32_t lead_in_us) override;
+    void update_voice(ngs::HwVoiceHandle handle, const ngs::HwVoiceParams &params) override;
+    void set_voice_paused(ngs::HwVoiceHandle handle, bool paused) override;
+    void release_voice(ngs::HwVoiceHandle handle, bool drain) override;
+    void release_all_voices() override;
 
     // Serialises every audrv* call between the guest audio threads and the
     // renderer-update thread.
     std::mutex driver_mutex;
     AudioDriver driver{};
 
-    int alloc_voice();
+    int alloc_voice(int channels);
     void free_voice(int voice_id);
 
     // Backpressure: the update thread notifies this after each renderer frame so
@@ -79,14 +97,61 @@ public:
     void reap_detached_pools();
 
 private:
+    friend struct SwitchAudioOutPort;
+    static constexpr int NGS_MAX_SLOTS = 96;
+    static constexpr int NGS_WAVEBUFS_PER_VOICE = 10;
+
+    struct NgsVoiceSlot {
+        bool allocated = false;
+        bool draining = false;
+        bool started = false;
+        bool individually_paused = false;
+        int voice_id = -1;
+        int channels = 1;
+        int sample_rate = 48000;
+        uint64_t drain_seq = 0;
+        int next_wb = 0;
+        std::array<AudioDriverWaveBuf, NGS_WAVEBUFS_PER_VOICE> wavebufs{};
+        ngs::HwVoiceParams last_params{};
+        bool have_params = false;
+    };
+
     void update_thread_func();
+    bool ensure_ngs_pool_locked();
+    void apply_ngs_voice_params_locked(NgsVoiceSlot &slot, const ngs::HwVoiceParams &params);
+    int alloc_voice_locked(int channels, bool for_ngs);
+    void free_voice_locked(int voice_id, bool was_draining = false);
+    void drop_ngs_slot_locked(NgsVoiceSlot &slot);
+    bool reclaim_oldest_draining_locked();
+    bool has_ready_draining_ngs_locked() const;
+    void reap_draining_ngs_voices();
 
     bool initialized = false;
     std::atomic<bool> running{ false };
     std::thread update_thread;
 
+    // Lock order: always acquire voice_mutex before driver_mutex when both are needed.
     std::mutex voice_mutex;
-    std::vector<bool> voice_used;
+    std::vector<uint8_t> voice_used;
+    std::vector<int> voice_channels;
+    int used_channels = 0;
+    int active_channels = 0;
+    std::atomic<int> active_channels_atomic{ 0 };
+
+    // Guarded by driver_mutex.
+    std::vector<uint8_t> voice_started;
+    std::vector<uint8_t> voice_individually_paused;
+    bool system_paused = false;
+
+    void *ngs_pool = nullptr;
+    size_t ngs_pool_size = 0;
+    int ngs_mempool_id = -1;
+    std::unique_ptr<NgsVoiceSlot[]> ngs_slots;
+    uint64_t next_drain_seq = 0;
+    int active_slots = 0;
+    std::atomic<int> active_slots_atomic{ 0 };
+    std::atomic<uint32_t> draining_count{ 0 };
+    std::atomic<bool> ngs_pool_failed{ false };
 };
 
 struct SwitchAudioOutPort : public AudioOutPort {
@@ -96,6 +161,7 @@ struct SwitchAudioOutPort : public AudioOutPort {
     int freq = 48000;
     // The voice's volume (the port's times the global one), for GameShare's software copy
     float mix_volume = 1.0f;
+    std::atomic<uint32_t> queued_us{ 0 };
 
     // memory-pool-backed ring of PCM slots and their wavebufs
     void *pool = nullptr;

@@ -26,6 +26,7 @@
 #include <util/align.h>
 
 #include <util/log.h>
+#include <util/switch_thread.h>
 
 #include <algorithm>
 #include <array>
@@ -148,7 +149,7 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
         };
         this->cpu->light_import_context = this;
     }
-    // The Vita fills a new thread's stack with 0xFF.
+    // The Vita fills a new thread's stack with 0xFF. From Vita3K-Plus (nckstwrt).
     memset(stack.get_ptr<void>().get(mem), 0xff, this->stack_size);
     memset(tls.get_ptr<void>().get(mem), 0, SCE_KERNEL_TLS_SIZE + kernel.tls_msize);
 
@@ -164,6 +165,12 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
 
     const Ptr<uint8_t> user_tls_ptr = tls.get_ptr<uint8_t>() + SCE_KERNEL_TLS_SIZE;
     this->cpu->set_tpidruro(user_tls_ptr.address());
+#ifdef VITA3K_NATIVE_CPU
+    if (switch_fast_imports_enabled) {
+        this->cpu->fast_import = &ThreadState::run_fast_import;
+        this->cpu->fast_import_thread = this;
+    }
+#endif
     if (kernel.tls_address) {
         assert(kernel.tls_psize <= kernel.tls_msize);
         memcpy(user_tls_ptr.get(mem), kernel.tls_address.get(mem), kernel.tls_psize);
@@ -374,6 +381,12 @@ void sched_report(int64_t now_us) {
 
 void sched_acquire(int priority, SceInt32 affinity_mask, bool enabled, CPUState *cpu,
     const char *name, SceUID id) {
+#ifdef VITA3K_NATIVE_CPU
+    // Guest threads are host threads running guest code directly: Horizon's
+    // scheduler shares the cores, and a running guest thread cannot be
+    // stopped at a block boundary for a higher-priority one.
+    return;
+#endif
     if (affinity_mask != 0 || !enabled)
         return;
     if (tls_holds_token)
@@ -547,6 +560,141 @@ void guest_sched_forget_cpu(CPUState *cpu) {
         g_sched_cv.notify_all();
 }
 
+#ifdef VITA3K_NATIVE_CPU
+// Imports a native thread runs without returning to run_loop (NativeCPU::run):
+// frequent ones that never block, end or suspend the thread. GXM state and
+// draw calls only change the context or append to its command list (the
+// default uniform reserves may run the game's memory callback, which nests as
+// it does from run_loop); the rest read clocks, ids and voices or fill memory.
+static bool is_fast_import(uint32_t nid) {
+    switch (nid) {
+    case 0x65DD0C84: // sceGxmSetUniformDataF
+    case 0x5C79D59A: // sceGxmProgramParameterGetResourceIndex
+    case 0x1997DC17: // sceGxmProgramParameterGetCategory
+    case 0x277794C4: // sceGxmProgramFindParameterByName
+    case 0x895DF2E9: // sceGxmSetVertexStream
+    case 0x7B1FABB6: // sceGxmReserveFragmentDefaultUniformBuffer
+    case 0x97118913: // sceGxmReserveVertexDefaultUniformBuffer
+    case 0xEA0FC310: // sceGxmSetFragmentUniformBuffer
+    case 0xC68015E4: // sceGxmSetVertexUniformBuffer
+    case 0x29C34DF5: // sceGxmSetFragmentTexture
+    case 0x9EB4380F: // sceGxmSetVertexTexture
+    case 0x31FF8ABD: // sceGxmSetVertexProgram
+    case 0xAD2F48D9: // sceGxmSetFragmentProgram
+    case 0xBC059AFC: // sceGxmDraw
+    case 0x14C4E7D3: // sceGxmDrawInstanced
+    case 0xED3F78B8: // sceGxmDrawPrecomputed
+    case 0x70C86868: // sceGxmSetRegionClip
+    case 0x3EB3380B: // sceGxmSetViewport
+    case 0xE1CA72AE: // sceGxmSetCullMode
+    case 0x0DE9AEB7: // sceGxmSetTwoSidedEnable
+    case 0xFD93209D: // sceGxmSetFrontPolygonMode
+    case 0xF66EC6FE: // sceGxmSetBackPolygonMode
+    case 0x14BD831F: // sceGxmSetFrontDepthFunc
+    case 0xB042A4D2: // sceGxmSetBackDepthFunc
+    case 0xF32CBF34: // sceGxmSetFrontDepthWriteEnable
+    case 0xC18B706B: // sceGxmSetBackDepthWriteEnable
+    case 0xAAA97F81: // sceGxmSetFrontDepthBias
+    case 0x17B3BF86: // sceGxmSetBackDepthBias
+    case 0xB8645A9A: // sceGxmSetFrontStencilFunc
+    case 0x1A68C8D2: // sceGxmSetBackStencilFunc
+    case 0x8FA6FE44: // sceGxmSetFrontStencilRef
+    case 0x866A0517: // sceGxmSetBackStencilRef
+    case 0x575958A8: // sceGxmSetFrontFragmentProgramEnable
+    // Texture control words: getters and setters on the game's own struct.
+    case 0x5341BD46: // sceGxmTextureGetData
+    case 0xE868D2B3: // sceGxmTextureGetFormat
+    case 0xF23FCE81: // sceGxmTextureGetGammaMode
+    case 0x5420A086: // sceGxmTextureGetHeight
+    case 0x2DE55DA5: // sceGxmTextureGetLodBias
+    case 0xBE524A2C: // sceGxmTextureGetLodMin
+    case 0xAE7FBB51: // sceGxmTextureGetMagFilter
+    case 0x920666C6: // sceGxmTextureGetMinFilter
+    case 0xCE94CA15: // sceGxmTextureGetMipFilter
+    case 0xF7B7B1E4: // sceGxmTextureGetMipmapCount
+    case 0x4CC42929: // sceGxmTextureGetMipmapCountUnsafe
+    case 0x512BB86C: // sceGxmTextureGetNormalizeMode
+    case 0x0D189C30: // sceGxmTextureGetPalette
+    case 0xB0BD52F3: // sceGxmTextureGetStride
+    case 0xF65D4917: // sceGxmTextureGetType
+    case 0x2AE22788: // sceGxmTextureGetUAddrMode
+    case 0xC037DA83: // sceGxmTextureGetUAddrModeSafe
+    case 0x46136CA9: // sceGxmTextureGetVAddrMode
+    case 0xD2F0D9C1: // sceGxmTextureGetVAddrModeSafe
+    case 0x126A3EB3: // sceGxmTextureGetWidth
+    case 0x855814C4: // sceGxmTextureSetData
+    case 0xFC943596: // sceGxmTextureSetFormat
+    case 0xA6D9F4DA: // sceGxmTextureSetGammaMode
+    case 0xAEE7FDD1: // sceGxmTextureSetHeight
+    case 0xB65EE6F7: // sceGxmTextureSetLodBias
+    case 0xB79E43DD: // sceGxmTextureSetLodMin
+    case 0xFA695FD7: // sceGxmTextureSetMagFilter
+    case 0x416764E3: // sceGxmTextureSetMinFilter
+    case 0x1CA9FE0B: // sceGxmTextureSetMipFilter
+    case 0xD2DC4643: // sceGxmTextureSetMipmapCount
+    case 0xCE8DDAD0: // sceGxmTextureSetNormalizeMode
+    case 0xDD6AABFA: // sceGxmTextureSetPalette
+    case 0x58D0EB0A: // sceGxmTextureSetStride
+    case 0x4281763E: // sceGxmTextureSetUAddrMode
+    case 0x8699ECF4: // sceGxmTextureSetUAddrModeSafe
+    case 0x126CDAA3: // sceGxmTextureSetVAddrMode
+    case 0xFA22F6CC: // sceGxmTextureSetVAddrModeSafe
+    case 0x2EA178BE: // sceGxmTextureSetWidth
+    case 0xA0F5402D: // sceNgsVoicePatchSetVolumesMatrix
+    case 0x5551410D: // sceNgsVoiceGetInfo
+    case 0xC9B8C0B4: // sceNgsVoiceGetStateData
+    case 0xB110C123: // sceKernelGetProcessTimeWide
+    case 0xE9F973B1: // sceKernelGetProcessTimeLow
+    case 0xF4EE4FA9: // sceKernelGetSystemTimeWide
+    case 0x632980D7: // sceClibMemset
+    case 0x14E9DBD7: // sceClibMemcpy
+        return true;
+    default:
+        return false;
+    }
+}
+
+// A game that waits for its next frame by reading the clock in a loop (Need for
+// Speed Most Wanted, 2 million times a second) kept a core at 99%. After 0.2 ms
+// of nothing else, the thread sleeps 0.05 ms between two reads.
+void ThreadState::rest_between_clock_reads(uint32_t nid) {
+    if (nid != 0xB110C123) // sceKernelGetProcessTimeWide
+        return;
+    const uint64_t serial = cpu->import_serial.load(std::memory_order_relaxed);
+    const auto now = std::chrono::steady_clock::now();
+    if (serial != clock_reads.import_serial + 1 || now - clock_reads.last > std::chrono::microseconds(10))
+        clock_reads.first = now;
+    clock_reads.import_serial = serial;
+    clock_reads.last = now;
+    if (now - clock_reads.first > std::chrono::microseconds(200)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        clock_reads.last = std::chrono::steady_clock::now();
+    }
+}
+
+// What run_loop does for an import, minus its locking and scheduling.
+bool ThreadState::run_fast_import(void *thread_ptr, uint32_t nid) {
+    ThreadState &thread = *static_cast<ThreadState *>(thread_ptr);
+    CPUState &cpu = *thread.cpu;
+    if (is_fast_import(nid)) {
+        thread.rest_between_clock_reads(nid);
+        thread.current_import_nid.store(nid, std::memory_order_relaxed);
+        cpu.write_call_result(thread.kernel.call_import(cpu, nid, thread.id));
+        thread.current_import_nid.store(0, std::memory_order_relaxed);
+    } else if (!cpu.light_import || !cpu.light_import(cpu.light_import_context, nid)) {
+        // not a lightweight mutex that the thread can take or free at once
+        return false;
+    }
+    // only its own thread writes it
+    cpu.import_serial.store(cpu.import_serial.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    switch_perf_count_import(nid, thread.id);
+    switch_perf_count_fast_import();
+    cpu.clear_exclusive();
+    return true;
+}
+
+#endif
+
 void ThreadState::run_loop() {
     // Signal handlers find the thread's CPU for the whole host thread, also while the thread ends
     // outside run_guest
@@ -680,9 +828,15 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
         // the abort handler, then the debugger's hold
         switch (exit.kind) {
         case GuestExit::Kind::import: {
+#ifdef VITA3K_NATIVE_CPU
+            rest_between_clock_reads(exit.value);
+#endif
             current_import_nid.store(exit.value, std::memory_order_relaxed);
 #ifdef __SWITCH__
             cpu->import_serial.fetch_add(1, std::memory_order_relaxed);
+#endif
+#ifdef VITA3K_NATIVE_CPU
+            switch_perf_count_import(exit.value, id);
 #endif
             cpu->write_call_result(kernel.call_import(*cpu, exit.value, id));
             current_import_nid.store(0, std::memory_order_relaxed);
@@ -692,7 +846,15 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
             // Wakers still hold the object's lock when they end a wait. Yield after the import
             // releases it so the woken thread can go on.
             const int woken_priority = std::exchange(tls_best_woken_priority, 256);
+#ifdef VITA3K_NATIVE_CPU
+            // Guest threads are host threads at their mapped priorities: Horizon's
+            // scheduler already runs a woken higher-priority thread first, and
+            // spinning here would cost the waker up to a millisecond per wake.
+            (void)woken_priority;
+            if (false) {
+#else
             if (kernel.preempt_on_wake && woken_priority < run_priority && kernel.preempt_on_wake_us > 0) {
+#endif
                 guest_sched_release_for_block();
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(kernel.preempt_on_wake_us);
                 while (std::chrono::steady_clock::now() < deadline)

@@ -42,12 +42,23 @@ else()
 	message(FATAL_ERROR "DEVKITPRO is not set and /opt/devkitpro does not exist")
 endif()
 
-set(SWITCH_PORTLIBS "${DEVKITPRO}/portlibs/switch")
-set(LIBNX          "${DEVKITPRO}/libnx")
-if(NINTENDO_SWITCH2)
-	# libounce stands in for libnx (the toolchain's NX_ROOT); the Switch
-	# portlibs still provide the libraries that only use the C library.
-	set(LIBNX "${NX_ROOT}")
+if(SWITCH32)
+	# 32-bit (AArch32) build: the toolchain file, the 32-bit SDK's or deps32's, sets
+	# NX_ROOT (libnx32). SWITCH32_DEPS is deps32, with the 32-bit FFmpeg (prefix/) and
+	# OpenSSL (src/); its own toolchain file sets it. See cmake/switch32.cmake.
+	if(NOT SWITCH32_DEPS)
+		message(FATAL_ERROR "SWITCH32_DEPS is required: configure with -DSWITCH32_DEPS=<deps32>.")
+	endif()
+	set(SWITCH_PORTLIBS "${SWITCH32_DEPS}/prefix")
+	set(LIBNX          "${NX_ROOT}")
+else()
+	set(SWITCH_PORTLIBS "${DEVKITPRO}/portlibs/switch")
+	set(LIBNX          "${DEVKITPRO}/libnx")
+	if(NINTENDO_SWITCH2)
+		# libounce stands in for libnx (the toolchain's NX_ROOT); the Switch
+		# portlibs still provide the libraries that only use the C library.
+		set(LIBNX "${NX_ROOT}")
+	endif()
 endif()
 
 # Make the portlib + libnx headers/libs visible to plain find_path/find_library
@@ -63,6 +74,15 @@ link_directories("${SWITCH_PORTLIBS}/lib" "${LIBNX}/lib")
 # Re-assert them here so every __SWITCH__ guard works and the correct Cortex-A57
 # TLS/crypto codegen is used regardless of how CMAKE_*_FLAGS was set.
 add_compile_definitions(__SWITCH__ VITA3K_SWITCH)
+
+# The emulator's folder on the SD card. The 32-bit build has its own, so it
+# can sit next to a 64-bit Vita3K install.
+if(SWITCH32)
+	# VITA3K_IDENTITY_MEMORY: guest addresses are host addresses (mem.cpp).
+	add_compile_definitions(VITA3K_SWITCH32 VITA3K_IDENTITY_MEMORY VITA3K_SWITCH_SD_DIR="sdmc:/switch/vista/")
+else()
+	add_compile_definitions(VITA3K_SWITCH_SD_DIR="sdmc:/switch/vita3k/")
+endif()
 if(NINTENDO_SWITCH2)
 	# The Switch 2's Cortex-A78C flags, from libounce's switch2_cpu.mk (the
 	# toolchain's OUNCE_SWITCH2_CPU).
@@ -86,6 +106,18 @@ add_compile_options(
 	-mtune=cortex-a57
 	-mtp=soft
 	-ftls-model=local-exec)
+if(SWITCH32)
+	# libnx32's float ABI and FPU, and int-sized enums everywhere (FFmpeg writes
+	# enum fields as int; see deps32/build_deps32.sh).
+	# Override Generic-dkP's -fPIC with -fPIE so ARM32 avoids GOT indirections on
+	# this static PIE executable and keeps an extra register free in hot loops.
+	add_compile_options(-mfloat-abi=softfp -mfpu=neon-fp-armv8 -fno-short-enums -fPIE -fno-semantic-interposition)
+	if(CMAKE_BUILD_TYPE STREQUAL "Release")
+		set(CMAKE_C_VISIBILITY_PRESET hidden)
+		set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+		set(CMAKE_VISIBILITY_INLINES_HIDDEN 1)
+	endif()
+endif()
 endif()
 
 # devkitPro's NintendoSwitch platform uses -O2 for Release builds. Vita3K's
@@ -127,6 +159,10 @@ set(SPDLOG_NO_TZ_OFFSET ON CACHE BOOL "" FORCE)
 # pinned relocatable source/build directory.
 set(SWITCH_OPENSSL_DIR "" CACHE PATH
 	"Path to the Vita3K OpenSSL 4.0.1 Switch build (libcrypto.a, libssl.a, include/)")
+if(SWITCH32 AND NOT SWITCH_OPENSSL_DIR)
+	set(SWITCH_OPENSSL_DIR "${SWITCH32_DEPS}/src/openssl-4.0.1" CACHE PATH
+		"Path to the Vita3K OpenSSL 4.0.1 Switch build" FORCE)
+endif()
 if(NOT SWITCH_OPENSSL_DIR AND DEFINED ENV{VITA3K_SWITCH_OPENSSL_DIR})
 	set(SWITCH_OPENSSL_DIR "$ENV{VITA3K_SWITCH_OPENSSL_DIR}" CACHE PATH
 		"Path to the Vita3K OpenSSL 4.0.1 Switch build" FORCE)
@@ -140,13 +176,16 @@ endif()
 file(REAL_PATH "${SWITCH_OPENSSL_DIR}" SWITCH_OPENSSL_DIR EXPAND_TILDE)
 set(SWITCH_OPENSSL_DIR "${SWITCH_OPENSSL_DIR}" CACHE PATH
 	"Path to the Vita3K OpenSSL 4.0.1 Switch build" FORCE)
-foreach(_openssl_file
-		libcrypto.a
-		libssl.a
-		include/openssl/ssl.h
-		include/openssl/configuration.h
-		include/openssl/opensslv.h
-		.vita3k-switch-build)
+set(_switch_openssl_files
+	libcrypto.a
+	libssl.a
+	include/openssl/ssl.h
+	include/openssl/configuration.h
+	include/openssl/opensslv.h)
+if(NOT SWITCH32)
+	list(APPEND _switch_openssl_files .vita3k-switch-build)
+endif()
+foreach(_openssl_file IN LISTS _switch_openssl_files)
 	if(NOT EXISTS "${SWITCH_OPENSSL_DIR}/${_openssl_file}")
 		message(FATAL_ERROR
 			"Invalid Switch OpenSSL directory: missing ${SWITCH_OPENSSL_DIR}/${_openssl_file}")
@@ -158,17 +197,23 @@ if(NOT _switch_openssl_version_line MATCHES "OpenSSL 4\\.0\\.1")
 	message(FATAL_ERROR
 		"Vita3K Switch requires the pinned OpenSSL 4.0.1 build; found: ${_switch_openssl_version_line}")
 endif()
+# The 64-bit build's OpenSSL uses the ARMv8 crypto assembly; the 32-bit one
+# (deps32/build_deps32.sh) is a portable AArch32 build.
 file(STRINGS "${SWITCH_OPENSSL_DIR}/include/openssl/configuration.h"
 	_switch_openssl_no_asm REGEX "^# *define OPENSSL_NO_ASM")
-if(_switch_openssl_no_asm)
+if(SWITCH32)
+	# (checked by deps32)
+elseif(_switch_openssl_no_asm)
 	message(FATAL_ERROR
 		"Switch OpenSSL assembly is disabled. Rebuild with scripts/prepare-switch-openssl.sh.")
 endif()
-file(READ "${SWITCH_OPENSSL_DIR}/.vita3k-switch-build" _switch_openssl_build_id)
-string(STRIP "${_switch_openssl_build_id}" _switch_openssl_build_id)
-if(NOT _switch_openssl_build_id STREQUAL "openssl-4.0.1 aarch64-none-elf armv8-crypto-v1")
-	message(FATAL_ERROR
-		"Switch OpenSSL is outdated. Rebuild with scripts/prepare-switch-openssl.sh.")
+if(NOT SWITCH32)
+	file(READ "${SWITCH_OPENSSL_DIR}/.vita3k-switch-build" _switch_openssl_build_id)
+	string(STRIP "${_switch_openssl_build_id}" _switch_openssl_build_id)
+	if(NOT _switch_openssl_build_id STREQUAL "openssl-4.0.1 aarch64-none-elf armv8-crypto-v1")
+		message(FATAL_ERROR
+			"Switch OpenSSL is outdated. Rebuild with scripts/prepare-switch-openssl.sh.")
+	endif()
 endif()
 message(STATUS "Switch: using OpenSSL 4.0.1 at ${SWITCH_OPENSSL_DIR}")
 
@@ -181,13 +226,23 @@ set(USE_DISCORD_RICH_PRESENCE OFF CACHE BOOL "" FORCE)  # x86_64/APPLE only anyw
 # The port is now past early bring-up. Match the Ticu Release configuration and
 # let GCC optimize across Vita3K's many static libraries; this particularly
 # helps the small CPU/JIT/HLE helpers on the serial guest execution path.
-set(USE_LTO RELEASE_ONLY CACHE STRING "" FORCE)
+# Pass -DUSE_LTO=NEVER if building on an emulated host where LTO linking is slow.
+set(USE_LTO RELEASE_ONLY CACHE STRING "Use interprocedural optimization/link time optimization")
+if(NOT USE_LTO STREQUAL "NEVER")
+	# CMake selects -flto=auto for GCC, but Ninja does not provide GNU make's
+	# jobserver and devkitPro's GCC consequently runs the LTRANS partitions serially.
+	# Bound the Release link to eight workers explicitly. This changes build
+	# parallelism only; the objects remain regular GCC LTO objects.
+	add_link_options("$<$<CONFIG:Release>:-flto=8>")
+endif()
 
-# CMake selects -flto=auto for GCC, but Ninja does not provide GNU make's
-# jobserver and devkitA64 consequently runs the LTRANS partitions serially.
-# Bound the Release link to eight workers explicitly. This changes build
-# parallelism only; the objects remain regular GCC LTO objects.
-add_link_options("$<$<CONFIG:Release>:-flto=8>")
+# The 32-bit build has its own graphics stack (mesa-switch32).
+if(SWITCH32)
+	include("${CMAKE_CURRENT_LIST_DIR}/switch32.cmake")
+	# deko3d and its shader compiler, for the Deko3D renderer
+	include("${CMAKE_CURRENT_LIST_DIR}/switch_deko3d.cmake")
+	return()
+endif()
 
 # The Switch 2 uses its own Mesa SDK (and nx2_platform): cmake/switch2.cmake.
 if(NINTENDO_SWITCH2)

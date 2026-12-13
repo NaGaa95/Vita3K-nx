@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
@@ -40,11 +40,20 @@ inline uint32_t half_to_unsigned_f10(uint16_t value) {
 }
 
 inline uint32_t half_to_unorm2(uint16_t value) {
-    const float decoded = half_to_float(value);
-    if (!(decoded > 0.0f))
+    // Decided on the bits, as half_to_float would decide them: negatives, NaN,
+    // zero and denormals (all far below 1/6) give 0; +inf and 1.0 up give 3.
+    // A surface-sync repack calls this per pixel, and the denormal path through
+    // ldexp cost more than the rest of the repack (an alpha of 0 is common).
+    if (value & 0x8000)
         return 0;
-    if (decoded >= 1.0f)
+    const uint32_t exponent = (value >> 10) & 31;
+    if (exponent == 0)
+        return 0;
+    if (exponent == 31)
+        return (value & 0x3ff) ? 0 : 3;
+    if (value >= 0x3c00)
         return 3;
+    const float decoded = std::bit_cast<float>(((exponent + 112) << 23) | (uint32_t(value & 1023) << 13));
     return uint32_t(decoded * 3.0f + 0.5f);
 }
 
@@ -101,8 +110,24 @@ inline uint32_t pack_se5m9m9m9(const std::array<uint16_t, 4> &rgba, bool swap_rb
     return pack_rgb9e5(half_to_float(rgba[swap_rb ? 2 : 0]), half_to_float(rgba[1]), half_to_float(rgba[swap_rb ? 0 : 2]));
 }
 
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
 // The vector versions of the functions above, with the same results.
+inline float32x4_t half_to_float(const uint16x4_t value) {
+#if defined(__aarch64__)
+    return vcvt_f32_f16(vreinterpret_f16_u16(value));
+#else
+    // the instruction is there too, but not in what the compiler offers without -mfp16-format
+    const uint32x4_t sign = vshll_n_u16(vand_u16(value, vdup_n_u16(0x8000)), 16);
+    const uint32x4_t magnitude = vmovl_u16(vand_u16(value, vdup_n_u16(0x7fff)));
+    const uint32x4_t rebias = vdupq_n_u32(112U << 23);
+    const uint32x4_t special = vandq_u32(vcgeq_u32(magnitude, vdupq_n_u32(0x7c00)), rebias);
+    const uint32x4_t normal = vaddq_u32(vaddq_u32(vshlq_n_u32(magnitude, 13), rebias), special);
+    const float32x4_t denormal = vmulq_n_f32(vcvtq_f32_u32(magnitude), 0x1p-24f);
+    const uint32x4_t bits = vbslq_u32(vcltq_u32(magnitude, vdupq_n_u32(0x400)), vreinterpretq_u32_f32(denormal), normal);
+    return vreinterpretq_f32_u32(vorrq_u32(bits, sign));
+#endif
+}
+
 inline uint16x8_t half_to_unsigned_f10(const uint16x8_t value) {
     const uint16x8_t is_nan = vcgtq_u16(vandq_u16(value, vdupq_n_u16(0x7fff)), vdupq_n_u16(0x7c00));
     const uint16x8_t nan = vorrq_u16(vdupq_n_u16(0x3e0), vmaxq_u16(vshrq_n_u16(vandq_u16(value, vdupq_n_u16(0x3ff)), 5), vdupq_n_u16(1)));
@@ -152,7 +177,7 @@ inline uint32x4_t pack_rgb9e5(float32x4_t r, float32x4_t g, float32x4_t b) {
 // Packs a row of RGBA16F pixels.
 inline void pack_u2f10f10f10_row(uint8_t *dst, const uint8_t *src, const size_t count, const PackedColorOrder order) {
     size_t i = 0;
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
     const bool alpha_first = order == PackedColorOrder::RGBA || order == PackedColorOrder::BGRA;
     const bool red_first = order == PackedColorOrder::ABGR || order == PackedColorOrder::BGRA;
     for (; i + 8 <= count; i += 8) {
@@ -179,13 +204,12 @@ inline void pack_u2f10f10f10_row(uint8_t *dst, const uint8_t *src, const size_t 
 
 inline void pack_se5m9m9m9_row(uint8_t *dst, const uint8_t *src, const size_t count, const bool swap_rb) {
     size_t i = 0;
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
     for (; i + 4 <= count; i += 4) {
         const uint16x4x4_t rgba = vld4_u16(reinterpret_cast<const uint16_t *>(src + i * 8));
-        const auto channel = [&](const int index) { return vcvt_f32_f16(vreinterpret_f16_u16(rgba.val[index])); };
-        const float32x4_t r = channel(0);
-        const float32x4_t g = channel(1);
-        const float32x4_t b = channel(2);
+        const float32x4_t r = half_to_float(rgba.val[0]);
+        const float32x4_t g = half_to_float(rgba.val[1]);
+        const float32x4_t b = half_to_float(rgba.val[2]);
         vst1q_u8(dst + i * 4, vreinterpretq_u8_u32(swap_rb ? pack_rgb9e5(b, g, r) : pack_rgb9e5(r, g, b)));
     }
 #endif

@@ -51,6 +51,8 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
 bool delete_custom_config(const fs::path &config_path, const std::string &app_path);
 int delete_all_custom_configs(const fs::path &config_path);
 bool has_custom_config(const fs::path &config_path, const std::string &app_path);
+// What a game needs to look right, used while it has no settings of its own.
+void apply_game_defaults(Config::CurrentConfig &cc, const std::string &app_path);
 void set_current_config(Config &cfg, const fs::path &config_path, const std::string &app_path);
 void copy_current_config_to_global(Config &cfg);
 void save_current_config(Config &cfg, const fs::path &config_path, const std::string &app_path, bool create_custom_if_missing = false);

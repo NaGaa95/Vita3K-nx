@@ -110,7 +110,6 @@ EXPORT(int, sceAudioInGetStatus, int select) {
     if (emuenv.audio.in_port.running)
         return 0;
 
-#ifdef __SWITCH__
     // The microphone thread of LittleBigPlanet asks until it is not muted, without a rest: it took a whole core
     static thread_local uint64_t last_call = 0;
     static thread_local int repeats = 0;
@@ -119,7 +118,6 @@ EXPORT(int, sceAudioInGetStatus, int select) {
     last_call = call;
     if (repeats >= 100)
         CALL_EXPORT(sceKernelDelayThread, 5000);
-#endif
     return 1;
 }
 

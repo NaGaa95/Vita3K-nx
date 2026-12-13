@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <mem/functions.h>
 #include "SceNet.h"
 
 #include <kernel/state.h>
@@ -147,6 +148,7 @@ EXPORT(int, sceNetAccept, int sid, SceNetSockaddr *addr, unsigned int *addrlen) 
     if (!newsock)
         RET_NET_ERRNO(err);
 
+    const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
     auto id = ++emuenv.net.next_id;
     emuenv.net.socks.emplace(id, newsock);
     return id;
@@ -490,6 +492,8 @@ EXPORT(SceUInt16, sceNetNtohs, SceUInt16 n) {
 
 EXPORT(int, sceNetRecv, int sid, void *buf, unsigned int len, int flags) {
     TRACY_FUNC(sceNetRecv, sid, buf, len, flags);
+    // The receive lands straight in guest memory (see prepare_guest_write).
+    prepare_guest_write(emuenv.mem, static_cast<Address>(reinterpret_cast<uintptr_t>(buf)), len);
     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
 
     RET_NET_ERRNO(sock ? sock->recv_packet(buf, len, flags, nullptr, 0) : SCE_NET_ERROR_EBADF);
@@ -497,6 +501,8 @@ EXPORT(int, sceNetRecv, int sid, void *buf, unsigned int len, int flags) {
 
 EXPORT(int, sceNetRecvfrom, int sid, void *buf, unsigned int len, int flags, SceNetSockaddr *from, unsigned int *fromlen) {
     TRACY_FUNC(sceNetRecvfrom, sid, buf, len, flags, from, fromlen);
+    // The receive lands straight in guest memory (see prepare_guest_write).
+    prepare_guest_write(emuenv.mem, static_cast<Address>(reinterpret_cast<uintptr_t>(buf)), len);
     auto sock = lock_and_find(sid, emuenv.net.socks, emuenv.kernel.mutex);
 
     RET_NET_ERRNO(sock ? sock->recv_packet(buf, len, flags, from, fromlen) : SCE_NET_ERROR_EBADF);
@@ -646,6 +652,7 @@ EXPORT(int, sceNetSocket, const char *name, int domain, SceNetSocketType type, S
 
     SocketPtr sock = isP2P ? std::make_shared<P2PSocket>(domain, type, protocol) : std::make_shared<PosixSocket>(domain, type, protocol);
 
+    const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
     auto id = ++emuenv.net.next_id;
     emuenv.net.socks.emplace(id, sock);
     return id;
@@ -661,14 +668,16 @@ EXPORT(int, sceNetSocketAbort, int sid, int flags) {
 }
 
 int close_net_socket(EmuEnvState &emuenv, int sid) {
-    std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
-    const auto sock = util::find(sid, emuenv.net.socks);
-    if (!sock)
-        return SCE_NET_ERROR_EBADF;
-    const int result = sock->close();
-    if (result >= 0)
-        emuenv.net.socks.erase(sid);
-    return result;
+    SocketPtr sock;
+    {
+        std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
+        auto it = emuenv.net.socks.find(sid);
+        if (it == emuenv.net.socks.end())
+            return SCE_NET_ERROR_EBADF;
+        sock = std::move(it->second);
+        emuenv.net.socks.erase(it);
+    }
+    return sock->close();
 }
 
 EXPORT(int, sceNetSocketClose, int sid) {

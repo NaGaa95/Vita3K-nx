@@ -1240,6 +1240,18 @@ bool is_integer_format(DkImageFormat format) {
     }
 }
 
+bool is_non_filterable_float_format(DkImageFormat format) {
+    // SGX543 does not support hardware linear filtering on 32-bit float color formats.
+    switch (format) {
+    case DkImageFormat_R32_Float:
+    case DkImageFormat_RG32_Float:
+    case DkImageFormat_RGBA32_Float:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool can_render(DkImageFormat format) {
     switch (format) {
     case DkImageFormat_R8_Unorm:

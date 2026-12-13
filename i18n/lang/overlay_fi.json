@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Olet ansainnut trophyn!"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Pidä pohjassa pelataksesi heti"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Pidä pohjassa palataksesi"
   }
 }

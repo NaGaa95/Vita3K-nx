@@ -22,7 +22,10 @@ namespace renderer::deko3d {
 // LSFG 2x shows a generated frame between two frames of the game. Any thread can call these.
 namespace lsfg {
 
-void begin_session(bool requested, float flow_scale, bool performance_mode, bool output_120hz);
+// Ready when prepare (frame generation on in Settings, for every game or for this one, with
+// Lossless.dll on the card), and on from the start when start_on (turned on for this game with the
+// quick menu's button)
+void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz);
 void end_session();
 // the game was started with it
 bool is_session_prepared();

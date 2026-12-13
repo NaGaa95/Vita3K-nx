@@ -51,6 +51,11 @@ typedef std::array<uint32_t, 4> TextureGxmDataRepr;
 struct TextureCacheInfo {
     uint64_t hash = 0;
     uint64_t palette_hash = 0;
+#ifdef VITA3K_IDENTITY_MEMORY
+    // A write-protected texture's partial first and last pages, which the
+    // protection does not cover, are hashed instead (once per generation too).
+    uint64_t edge_hash = 0;
+#endif
     // key in content_lookup, 0 if it is not there
     uint64_t content_key = 0;
     // hash_generation of the texture cache when hash was computed
@@ -192,6 +197,8 @@ public:
 
     virtual void select(size_t index, const SceGxmTexture &texture) = 0;
     virtual void configure_texture(const SceGxmTexture &texture) = 0;
+    // A backend can decode a guest texture on the GPU instead of staging converted pixels.
+    virtual bool upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) { return false; }
     virtual void upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, uint32_t mip_index, const void *pixels, int face, uint32_t pixels_per_stride) = 0;
     virtual void upload_done() {}
 
@@ -200,6 +207,8 @@ public:
 
     void upload_texture(const SceGxmTexture &gxm_texture, MemState &mem);
     void cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem);
+    // 0 without a palette
+    static uint64_t get_palette_hash(const SceGxmTexture &gxm_texture, const MemState &mem);
 
     // is called by cache_and_bind_texture if use_sampler_cache is set to true
     // force_nearest is set when the bound image format can't be linearly filtered (raw bits, depth on some GPUs...)

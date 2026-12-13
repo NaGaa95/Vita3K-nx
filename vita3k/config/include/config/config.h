@@ -132,10 +132,22 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
 // Logging is synchronous on Horizon; anything below warn turns routine guest
 // IO into blocking SD-card writes. The launcher pins warn as well - this makes
 // a direct hbmenu boot without a config safe too.
+#ifdef VITA3K_SWITCH32
+// The 32-bit build is in hardware bring-up: keep a log by default.
+#define VITA3K_DEFAULT_LOG_LEVEL 2 /*SPDLOG_LEVEL_INFO*/
+#define VITA3K_DEFAULT_FILE_LOGGING true
+// Mesa's GL worker thread: off on the 32-bit build. Vita3K's renderer waits on
+// it (and on the GPU) often enough that the extra hop added latency and queued
+// frames rather than speed (Oddworld: Stranger's Wrath, 2026-10-02).
+#define VITA3K_DEFAULT_SWITCH_GL_THREAD false
+#else
+#define VITA3K_DEFAULT_FILE_LOGGING false
+#define VITA3K_DEFAULT_SWITCH_GL_THREAD true
 #ifdef __SWITCH__
 #define VITA3K_DEFAULT_LOG_LEVEL 3 /*SPDLOG_LEVEL_WARN*/
 #else
 #define VITA3K_DEFAULT_LOG_LEVEL 0 /*SPDLOG_LEVEL_TRACE*/
+#endif
 #endif
 
 #define VITA3K_DEFAULT_SPIRV_SHADER false
@@ -169,17 +181,27 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "stretch_the_display_area", false, stretch_the_display_area)                             \
     code(bool, "fullscreen_hd_res_pixel_perfect", false, fullscreen_hd_res_pixel_perfect)               \
     code(bool, "archive-log", false, archive_log)                                                       \
-    code(bool, "file-logging", false, file_logging)                                                      \
+    code(bool, "file-logging", VITA3K_DEFAULT_FILE_LOGGING, file_logging)                                 \
+    code(bool, "switch-frame-traces", false, switch_frame_traces)                                       \
     code(std::string, "backend-renderer", VITA3K_DEFAULT_RENDERER, backend_renderer)                    \
-    code(bool, "switch-gl-thread", true, switch_gl_thread)                                               \
+    code(bool, "switch-gl-thread", VITA3K_DEFAULT_SWITCH_GL_THREAD, switch_gl_thread)                    \
+    code(bool, "switch-handheld-gpu-boost", true, switch_handheld_gpu_boost)                            \
+    code(bool, "switch-fast-imports", true, switch_fast_imports)                                        \
+    code(bool, "switch-low-latency", false, switch_low_latency)                                         \
+    code(bool, "switch-buffer-protection", true, switch_buffer_protection)                              \
+    code(bool, "switch-texture-protection", true, switch_texture_protection)                            \
+    code(bool, "switch-batched-clean", true, switch_batched_clean)                                      \
+    code(bool, "switch-render-on-helper-core", false, switch_render_on_helper_core)                     \
     code(std::string, "custom-driver-name", "", custom_driver_name)                                     \
     code(bool, "turbo-mode", false, turbo_mode)                                                         \
     code(int, "gpu-idx", 0, gpu_idx)                                                                    \
     code(bool, "high-accuracy", false, high_accuracy)                                                   \
     code(bool, "force-full-precision", false, force_full_precision)                                     \
     code(float, "resolution-multiplier", 1.0f, resolution_multiplier)                                   \
+    code(float, "docked-resolution-multiplier", 1.3333334f, docked_resolution_multiplier)                                   \
     code(bool, "disable-surface-sync", true, disable_surface_sync)                                      \
     code(bool, "surface-sync-clamp-rt", true, surface_sync_clamp_rt)                                    \
+    code(int, "surface-sync-max-pixels", 0, surface_sync_max_pixels)                                    \
     code(std::string, "screen-filter", "Bilinear", screen_filter)                                       \
     code(float, "fsr-sharpness", 0.8f, fsr_sharpness)                                                    \
     code(bool, "v-sync", true, v_sync)                                                                  \
@@ -198,6 +220,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(std::string, "audio-backend", "SDL", audio_backend)                                            \
     code(int, "audio-volume", 100, audio_volume)                                                        \
     code(bool, "ngs-enable", true, ngs_enable)                                                          \
+    code(bool, "ngs-hw-mixer", true, ngs_hw_mixer)                                                      \
     code(int, "sys-button", static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS), sys_button)          \
     code(int, "sys-lang", static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US), sys_lang)                 \
     code(int, "sys-date-format", (int)SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY, sys_date_format)           \
@@ -226,12 +249,31 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(float, "controller-analog-multiplier", 1.0f, controller_analog_multiplier)                     \
     code(int, "switch-stick-deadzone", 15, switch_stick_deadzone)                                      \
     code(bool, "switch-swap-shoulders", false, switch_swap_shoulders)                                 \
+    code(bool, "switch-swap-ab", false, switch_swap_ab)                                               \
+    code(bool, "switch-ui-sounds", true, switch_ui_sounds)                                           \
+    code(std::string, "switch-home-wallpaper", "aero", switch_home_wallpaper)                        \
+    code(std::string, "switch-home-accent", "aqua", switch_home_accent)                              \
+    code(bool, "switch-home-bubbles", true, switch_home_bubbles)                                     \
+    code(std::string, "switch-library-sort", "name", switch_library_sort)                            \
+    code(std::string, "switch-offers-seen", "", switch_offers_seen)                                  \
+    code(std::string, "switch-support-asked", "", switch_support_asked)                              \
+    code(std::string, "switch-lossless-notice", "", switch_lossless_notice)                          \
+    code(std::string, "switch-update-seen", "", switch_update_seen)                                  \
+    code(std::string, "switch-xenosphere-seen", "", switch_xenosphere_seen)                          \
+    code(bool, "switch-home-music", true, switch_home_music)                                         \
+    code(std::string, "switch-home-music-file", "", switch_home_music_file)                         \
+    code(std::string, "switch-home-icons", "bubbles", switch_home_icons)                             \
+    code(std::string, "switch-home-icon-size", "medium", switch_home_icon_size)                      \
+    code(std::string, "switch-home-icon-style", "glossy", switch_home_icon_style)                    \
+    code(bool, "switch-setup-done", false, switch_setup_done)                                        \
+    code(std::string, "switch-steamgriddb-key", "", switch_steamgriddb_key)                          \
     code(bool, "accurate-thread-scheduling", false, accurate_thread_scheduling)                        \
     code(bool, "preempt-on-wake", false, preempt_on_wake)                                              \
     code(int, "preempt-on-wake-us", 1000, preempt_on_wake_us)                                          \
     code(int, "guest-cores", 3, guest_cores)                                                           \
     code(std::string, "switch-rear-touch", "zl", switch_rear_touch)                                   \
     code(std::string, "switch-touch-mode", "rear", switch_touch_mode)                               \
+    code(std::string, "switch-home-shortcuts", "", switch_home_shortcuts)                           \
     code(std::string, "switch-touch-bindings", "", switch_touch_bindings)                            \
     code(std::string, "switch-button-a", "circle", switch_button_a)                                   \
     code(std::string, "switch-button-b", "cross", switch_button_b)                                    \
@@ -248,10 +290,11 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(uint32_t, "skipped-update-build", 0, skipped_update_build)                                     \
     code(int, "file-loading-delay", 0, file_loading_delay)                                              \
     code(bool, "shader-cache", true, shader_cache)                                                      \
+    code(bool, "shader-prepare", true, shader_prepare)                                                  \
     code(bool, "spirv-shader", VITA3K_DEFAULT_SPIRV_SHADER, spirv_shader)                                \
     code(int, "vblank-rate", 60, vblank_rate)                                                           \
     code(uint64_t, "current-ime-lang", 4, current_ime_lang)                                             \
-    code(int, "psn-signed-in", false, psn_signed_in)                                                    \
+    code(int, "psn-signed-in", true, psn_signed_in)                                                    \
     code(bool, "netcheck-offline", false, netcheck_offline)                                             \
     code(bool, "http-enable", true, http_enable)                                                        \
     code(int, "http-timeout-attempts", 50, http_timeout_attempts)                                       \

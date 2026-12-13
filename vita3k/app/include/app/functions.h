@@ -30,6 +30,10 @@
 struct Config;
 struct EmuEnvState;
 struct AppLaunchRequest;
+
+namespace renderer {
+struct ShaderPrepareFeed;
+}
 class Root;
 
 namespace app {
@@ -37,6 +41,8 @@ namespace app {
 struct LaunchRuntimeMetrics {
     bool tracking_started = false;
     std::chrono::steady_clock::time_point last_fps_time{};
+    // the renderer's generated_frames at last_fps_time
+    uint64_t last_generated_frames = 0;
 };
 
 struct FirmwareState {
@@ -110,6 +116,19 @@ bool ensure_current_user(EmuEnvState &emuenv);
 bool switch_emulator_path(EmuEnvState &emuenv, const fs::path &vita_fs_path);
 bool setup_game_launch(EmuEnvState &emuenv, const std::string &app_path, bool update_last_time_used = true);
 void prepare_game_launch_overlay(EmuEnvState &emuenv);
+// Shader preparation (src/shader_prepare.cpp): a signature of the files a game's
+// shaders are read from; the programs in memory (the game's modules, decrypted once
+// loaded); and the search of the game's files, which hands each program to feed as it
+// finds it, after the loaded ones (or takes them all from found_path, the last search's
+// list, when it was made from the same files).
+std::string game_shader_signature(const fs::path &vita_fs_path, const std::string &app_path);
+// The files the signature covers, as "<path>\t<size>" lines, and the signature of such a list.
+std::string game_shader_file_list(const fs::path &vita_fs_path, const std::string &app_path);
+std::string game_shader_signature(const std::string &file_list);
+std::vector<std::vector<uint32_t>> find_programs_in_memory(const std::vector<std::pair<const uint8_t *, size_t>> &ranges);
+void search_game_shaders(const fs::path &vita_fs_path, const std::string &app_path, const std::string &signature,
+    const fs::path &found_path, const fs::path &seen_path, const std::vector<std::vector<uint32_t>> &loaded,
+    renderer::ShaderPrepareFeed &feed);
 bool update_runtime_metrics(EmuEnvState &emuenv, LaunchRuntimeMetrics &metrics);
 void abort_game_launch(EmuEnvState &emuenv);
 void request_in_process_launch(EmuEnvState &emuenv, AppLaunchRequest request);

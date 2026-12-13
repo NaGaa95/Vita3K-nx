@@ -18,7 +18,9 @@
 #include <util/log.h>
 #include <util/net_utils.h>
 
+#ifndef VITA3K_NO_CURL
 #include <curl/curl.h>
+#endif
 
 #ifdef _WIN32
 #include <iphlpapi.h>
@@ -27,6 +29,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 #ifdef __SWITCH__
 #include <switch.h>
 #ifdef BIT
@@ -346,6 +349,10 @@ bool socketSetBlocking(int sockfd, bool blocking) {
 }
 
 std::string get_web_response(const std::string &url) {
+#ifdef VITA3K_NO_CURL
+    LOG_WARN("Web request skipped, this build has no HTTP client: {}", url);
+    return {};
+#else
     auto curl = curl_easy_init();
     if (!curl)
         return {};
@@ -376,6 +383,7 @@ std::string get_web_response(const std::string &url) {
         return response_string;
 
     return {};
+#endif
 }
 
 std::string get_web_regex_result(const std::string &url, const std::regex &regex) {

@@ -1,3 +1,25 @@
+diff --git a/FilesDbParser.h b/FilesDbParser.h
+index 0dc693325922ddea05f38eeaa74368a5a4367195..fd226ea0310b4668a12082bb7ba3efd55eafb467 100644
+--- a/FilesDbParser.h
++++ b/FilesDbParser.h
+@@ -100,6 +100,8 @@ struct sce_ng_pfs_file_info_t
+    std::uint32_t padding1; //probably padding ? always 0
+ };
+ 
++#pragma pack(pop)
++
+ struct sce_ng_pfs_file_info_proxy_t
+ {
+    sce_ng_pfs_file_info_t header;
+@@ -190,8 +192,6 @@ public:
+    }
+ };
+ 
+-#pragma pack(pop)
+-
+ bool is_directory(sce_ng_pfs_file_types type);
+ 
+ bool is_valid_file_type(sce_ng_pfs_file_types type);
 diff --git a/LocalFilesystem.h b/LocalFilesystem.h
 index a23ff8619ee1cefbfadfea289b2541e4d6177ee6..05bebf705748db58efa5e974b4795a61022e7b27 100644
 --- a/LocalFilesystem.h
@@ -51,6 +73,46 @@ index 83eb6563be70cf18311acc956d857747c7e99165..400e618a715383b4c489db44f5414feb
           return -1;
        if(!(e.type & ATTR_DIR))
        {
+diff --git a/UnicvDbTypes.h b/UnicvDbTypes.h
+index 531f4c31586637034fcd02ea70f25ae56cd7ddf8..95bff4a53b83e0255ab7624be73dbb2b875e601d 100644
+--- a/UnicvDbTypes.h
++++ b/UnicvDbTypes.h
+@@ -53,6 +53,8 @@ struct sce_irodb_header_t
+    std::uint64_t dataSize; //size of data beginning from next chunk
+ };
+ 
++#pragma pack(pop)
++
+ class sce_irodb_header_proxy_t
+ {
+ private:
+@@ -99,6 +101,8 @@ public:
+ //this file table corresponds to files.db
+ //it has exactly same number of sce_iftbl_header_t records with nSectors == 0 as there are directories
+ //and same number of sce_iftbl_header_t records with nSectors != 0 as there are files
++#pragma pack(push, 1)
++
+ struct sce_iftbl_header_t
+ {
+    std::uint8_t magic[8]; //SCEIFTBL
+@@ -154,6 +158,8 @@ struct sig_tbl_header_t
+    std::uint32_t padding; //most likely padding ? always zero
+ };
+ 
++#pragma pack(pop)
++
+ class icv
+ {
+ public:
+@@ -674,8 +680,6 @@ public:
+    bool read(psvpfs::path filepath);
+ };
+ 
+-#pragma pack(pop)
+-
+ std::shared_ptr<sig_tbl_header_base_t> magic_to_sig_tbl(std::string type, std::ostream& output);
+ 
+ std::shared_ptr<sce_iftbl_header_base_t> magic_to_ftbl_header(std::string type, std::ostream& output);
 diff --git a/Utils.cpp b/Utils.cpp
 index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d268389650746517912648b59c915 100644
 --- a/Utils.cpp

@@ -64,6 +64,481 @@ const char *guest_memory_pool_name = "Guest Memory";
 extern "C" {
 extern char *fake_heap_end;
 }
+#ifdef VITA3K_IDENTITY_MEMORY
+// 32-bit build: a guest address is the host address. Atmosphère's "Vita layout"
+// (a kernel patch for 32-bit processes named vita32*) moves the heap to
+// 0x40000000-0x80000000 and the alias region to 0xC0000000, which leaves
+// 0x80000000-0xBFFFFFFF free: the Vita's own user memory addresses (the eboot
+// sits at 0x81000000). Guest memory lives there, backed by heap pages mapped
+// in place with svcMapProcessCodeMemory, so guest code can run on the CPU and
+// HLE code reaches guest memory with a plain cast (Ptr::get). The allocator
+// never hands out guest pages outside the window.
+//
+// Backing is committed in 1 MiB granules on first allocation and kept for the
+// process: a freed range keeps its pages (zeroed again when reallocated), so
+// guest memory costs at most its high-water mark.
+//
+// The backing pages come from the alias region (0xC0000000-0xFFFFFFFF, as large
+// as the window): physical memory mapped there with svcMapPhysicalMemory, at
+// guest + 0x40000000. That leaves the whole 1 GiB heap to Vita3K and Mesa.
+// The loader grants the system resource this call needs only to 64-bit
+// programs; the patched kernel lets a Vita-layout process map without one.
+// With an older patched kernel the call fails and the heap backs guest memory.
+static constexpr uint64_t IDENTITY_BASE = 0x80000000ULL;
+static constexpr uint64_t IDENTITY_END = 0xC0000000ULL;
+static constexpr uint64_t IDENTITY_GRANULE = 0x100000ULL;
+static constexpr uint32_t IDENTITY_GRANULES = static_cast<uint32_t>((IDENTITY_END - IDENTITY_BASE) / IDENTITY_GRANULE);
+
+struct IdentityRun {
+    uint64_t guest;
+    void *backing;
+    uint64_t size;
+    bool physical; // backing mapped in the alias region, not heap
+};
+
+static std::mutex g_identity_mutex;
+static std::vector<bool> g_identity_backed(IDENTITY_GRANULES, false);
+static std::vector<IdentityRun> g_identity_runs;
+static bool g_identity_ready = false;
+static uint64_t g_identity_committed = 0;
+// Alias-region address minus guest address for physical backing; 0 = heap.
+static uint64_t g_identity_alias_offset = 0;
+
+// svcMapPhysicalMemory / svcUnmapPhysicalMemory with the AArch32 argument
+// layout (r0 = address, r1 = size); libnx32 does not provide them.
+static Result identity_map_physical(uint64_t address, uint64_t size, bool map) {
+    register uint32_t r0 __asm__("r0") = static_cast<uint32_t>(address);
+    register uint32_t r1 __asm__("r1") = static_cast<uint32_t>(size);
+    if (map)
+        __asm__ volatile("svc 0x2C" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r12", "memory");
+    else
+        __asm__ volatile("svc 0x2D" : "+r"(r0), "+r"(r1) : : "r2", "r3", "r12", "memory");
+    return r0;
+}
+
+static void identity_release_backing(const IdentityRun &run) {
+    if (run.physical)
+        identity_map_physical(reinterpret_cast<uintptr_t>(run.backing), run.size, false);
+    else
+        ::free(run.backing);
+}
+static bool g_switch_commit_failed = false;
+// No page table in this mode; kept for the shared page-table code.
+static constexpr PagePtr SWITCH_UNBACKED_PAGE = nullptr;
+// deinit_mem's per-game cleanup: there is nothing to undo between games.
+static constexpr bool g_switch_pool_ready = false;
+static bool g_switch_pool_cleanup_failed = false;
+
+static bool identity_in_window(uint64_t start, uint64_t size) {
+    return start >= IDENTITY_BASE && size <= IDENTITY_END - start;
+}
+
+// Back [start, start+size) (inside the window), one svcMapProcessCodeMemory per
+// run of missing granules. Each run's heap pages belong to the mapping from
+// then on.
+static bool identity_commit(uint64_t start, uint64_t size, const char *name) {
+    const std::lock_guard<std::mutex> lock(g_identity_mutex);
+    const uint32_t first = static_cast<uint32_t>((start - IDENTITY_BASE) / IDENTITY_GRANULE);
+    const uint32_t last = static_cast<uint32_t>((start + size - 1 - IDENTITY_BASE) / IDENTITY_GRANULE);
+    const Handle self = envAcquireOwnProcessHandle();
+    for (uint32_t g = first; g <= last;) {
+        if (g_identity_backed[g]) {
+            g++;
+            continue;
+        }
+        uint32_t count = 1;
+        while (g + count <= last && !g_identity_backed[g + count])
+            count++;
+        const uint64_t guest = IDENTITY_BASE + static_cast<uint64_t>(g) * IDENTITY_GRANULE;
+        const uint64_t run_size = static_cast<uint64_t>(count) * IDENTITY_GRANULE;
+        void *backing = nullptr;
+        bool physical = false;
+        if (g_identity_alias_offset) {
+            const uint64_t alias = guest + g_identity_alias_offset;
+            const Result prc = identity_map_physical(alias, run_size, true);
+            if (R_SUCCEEDED(prc)) {
+                backing = reinterpret_cast<void *>(static_cast<uintptr_t>(alias));
+                physical = true;
+            } else {
+                LOG_WARN("Guest memory: this kernel does not map physical memory for the process (0x{:X}); "
+                         "guest memory comes from the heap (update the patched package3)",
+                    prc);
+                g_identity_alias_offset = 0;
+            }
+        }
+        if (!backing)
+            backing = memalign(0x1000, static_cast<size_t>(run_size));
+        if (!backing) {
+            LOG_CRITICAL("Guest memory: no heap left to back {} MiB at 0x{:X} for '{}'", run_size >> 20, guest, name);
+            return false;
+        }
+        // The pages keep their contents through the move (the data cache is
+        // physically tagged); the allocation zeroes what it uses.
+        Result rc = svcMapProcessCodeMemory(self, guest, reinterpret_cast<uintptr_t>(backing), run_size);
+        if (R_SUCCEEDED(rc)) {
+            rc = svcSetProcessMemoryPermission(self, guest, run_size, Perm_Rw);
+            if (R_FAILED(rc))
+                svcUnmapProcessCodeMemory(self, guest, reinterpret_cast<uintptr_t>(backing), run_size);
+        }
+        const IdentityRun run = { guest, backing, run_size, physical };
+        if (R_FAILED(rc)) {
+            identity_release_backing(run);
+            LOG_CRITICAL("Guest memory: could not map {} MiB at 0x{:X} for '{}' (rc=0x{:X}, process handle 0x{:X})",
+                run_size >> 20, guest, name, rc, self);
+            return false;
+        }
+        g_identity_runs.push_back(run);
+        for (uint32_t i = 0; i < count; i++)
+            g_identity_backed[g + i] = true;
+        g += count;
+        g_identity_committed += run_size;
+        // The heap (1 GiB) holds Vita3K and Mesa's buffers, and guest memory
+        // too when it is not physical memory of its own.
+        const struct mallinfo heap = mallinfo();
+        LOG_INFO("Guest memory: +{} MiB at 0x{:X} for '{}' ({}); guest total {} MiB, heap in use {} MiB of {} MiB",
+            run_size >> 20, guest, name, physical ? "own memory" : "from the heap", g_identity_committed >> 20,
+            static_cast<uint32_t>(heap.uordblks) >> 20, static_cast<uint32_t>(heap.arena) >> 20);
+    }
+    return true;
+}
+
+// Nothing to release per allocation: freed guest pages keep their backing.
+static bool switch_decommit_range(MemState &, uint64_t, uint64_t) {
+    return true;
+}
+
+Address switch_host_to_guest(const MemState &, const void *host) {
+    const uint64_t address = reinterpret_cast<uintptr_t>(host);
+    return identity_in_window(address, 1) ? static_cast<Address>(address) : 0;
+}
+
+// Checks that the patched kernel gave this process the Vita layout: the whole
+// window must be unmapped address space.
+bool switch_reserve_guest_region() {
+    if (g_identity_ready)
+        return true;
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    const Result rc = svcQueryMemory(&info, &page_info, IDENTITY_BASE);
+    u64 heap = 0, alias = 0;
+    svcGetInfo(&heap, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0);
+    if (R_FAILED(rc) || (info.type & 0xFF) != MemType_Unmapped || info.addr > IDENTITY_BASE
+        || info.addr + info.size < IDENTITY_END) {
+        LOG_CRITICAL("Guest memory: 0x{:X}-0x{:X} is not free (heap region at 0x{:X}, alias region at 0x{:X}). "
+                     "Games need the Atmosphère 'Vita layout' kernel patch (see the README).",
+            IDENTITY_BASE, IDENTITY_END, heap, alias);
+        return false;
+    }
+    g_identity_ready = true;
+    // Physical backing at guest + offset needs the whole alias region free and
+    // at least as large as the window.
+    u64 alias_size = 0;
+    svcGetInfo(&alias_size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+    MemoryInfo alias_info = {};
+    if (alias >= IDENTITY_END && alias_size >= IDENTITY_END - IDENTITY_BASE
+        && R_SUCCEEDED(svcQueryMemory(&alias_info, &page_info, alias)) && (alias_info.type & 0xFF) == MemType_Unmapped
+        && alias_info.addr <= alias && alias_info.addr + alias_info.size >= alias + (IDENTITY_END - IDENTITY_BASE))
+        g_identity_alias_offset = alias - IDENTITY_BASE;
+    LOG_INFO("Guest memory: identity window 0x{:X}-0x{:X} (heap region at 0x{:X}, alias region at 0x{:X}, +{} MiB); "
+             "backing {}",
+        IDENTITY_BASE, IDENTITY_END, heap, alias, alias_size >> 20,
+        g_identity_alias_offset ? "physical memory in the alias region" : "the heap");
+    return true;
+}
+
+bool switch_release_page_table_region() {
+    const std::lock_guard<std::mutex> lock(g_identity_mutex);
+    const Handle self = envAcquireOwnProcessHandle();
+    bool released = true;
+    std::vector<IdentityRun> kept;
+    for (const IdentityRun &run : g_identity_runs) {
+        const Result rc = svcUnmapProcessCodeMemory(self, run.guest, reinterpret_cast<uintptr_t>(run.backing), run.size);
+        if (R_FAILED(rc)) {
+            LOG_ERROR("Guest memory: could not unmap 0x{:X} (+0x{:X}): 0x{:X}", run.guest, run.size, rc);
+            kept.push_back(run);
+            released = false;
+            continue;
+        }
+        identity_release_backing(run);
+        const uint32_t first = static_cast<uint32_t>((run.guest - IDENTITY_BASE) / IDENTITY_GRANULE);
+        for (uint64_t i = 0; i < run.size / IDENTITY_GRANULE; i++)
+            g_identity_backed[first + i] = false;
+    }
+    g_identity_runs = std::move(kept);
+    return released;
+}
+
+void switch_release_guest_region() {
+    if (!switch_release_page_table_region())
+        LOG_ERROR("Guest memory: some of the window is still mapped");
+}
+
+// Making code executable. Mesosphère turns a code mapping that is made
+// writable into "code data" for good (SetProcessMemoryPermission), and only
+// "code" can become executable; every guest page is writable once committed.
+// So loaded code pages are unmapped (their heap backing becomes ordinary
+// writable memory again, contents intact), mapped afresh and made
+// read-execute. A later write into executable code (write_guest_code) goes
+// through a second mapping and never unmaps the code.
+//
+// For each part of [start, end) (page-aligned) inside one backing run: the
+// guest address, its backing and its size. Caller holds g_identity_mutex.
+template <typename F>
+static bool identity_for_each_backing(uint64_t start, uint64_t end, F &&fn) {
+    for (uint64_t at = start; at < end;) {
+        const IdentityRun *run = nullptr;
+        for (const IdentityRun &r : g_identity_runs) {
+            if (at >= r.guest && at < r.guest + r.size) {
+                run = &r;
+                break;
+            }
+        }
+        if (!run) {
+            LOG_ERROR("Guest memory: 0x{:X} has no backing", at);
+            return false;
+        }
+        const uint64_t part_end = std::min(end, run->guest + run->size);
+        const uintptr_t backing = reinterpret_cast<uintptr_t>(run->backing) + static_cast<uintptr_t>(at - run->guest);
+        if (!fn(at, backing, part_end - at))
+            return false;
+        at = part_end;
+    }
+    return true;
+}
+
+static bool identity_unmap(uint64_t guest, uintptr_t backing, uint64_t size) {
+    const Result rc = svcUnmapProcessCodeMemory(envAcquireOwnProcessHandle(), guest, backing, size);
+    if (R_FAILED(rc))
+        LOG_ERROR("Guest memory: could not unmap 0x{:X} (+0x{:X}) to rewrite it (0x{:X})", guest, size, rc);
+    return R_SUCCEEDED(rc);
+}
+
+static bool identity_map_executable(uint64_t guest, uintptr_t backing, uint64_t size) {
+    const Handle self = envAcquireOwnProcessHandle();
+    Result rc = svcMapProcessCodeMemory(self, guest, backing, size);
+    if (R_SUCCEEDED(rc))
+        rc = svcSetProcessMemoryPermission(self, guest, size, Perm_Rx); // also makes the caches coherent
+    if (R_FAILED(rc))
+        LOG_ERROR("Guest memory: could not map 0x{:X} (+0x{:X}) as code (0x{:X})", guest, size, rc);
+    return R_SUCCEEDED(rc);
+}
+
+// A new allocation over pages that held code (a module unloaded since): they
+// are still read-execute, so they are made writable again before the
+// allocation zeroes them. set_guest_code_executable remaps them as code if
+// code is loaded there again.
+static bool identity_make_writable(uint64_t start, uint64_t end) {
+    const std::lock_guard<std::mutex> lock(g_identity_mutex);
+    const Handle self = envAcquireOwnProcessHandle();
+    bool ok = true;
+    for (uint64_t at = start; at < end;) {
+        MemoryInfo info = {};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, at)) || !info.size)
+            return false;
+        const uint64_t block_end = std::min<uint64_t>(end, static_cast<uint64_t>(info.addr) + info.size);
+        if (info.perm & Perm_X) {
+            const Result rc = svcSetProcessMemoryPermission(self, at, block_end - at, Perm_Rw);
+            if (R_FAILED(rc)) {
+                LOG_ERROR("Guest memory: could not make former code at 0x{:X} (+0x{:X}) writable (0x{:X})", at, block_end - at, rc);
+                ok = false;
+            }
+        }
+        at = block_end;
+    }
+    return ok;
+}
+
+bool set_guest_code_executable(const MemState &, Address addr, uint32_t size) {
+    const uint64_t start = addr & ~0xFFFull;
+    const uint64_t end = (static_cast<uint64_t>(addr) + size + 0xFFF) & ~0xFFFull;
+    if (!size || !identity_in_window(start, end - start))
+        return false;
+    const std::lock_guard<std::mutex> lock(g_identity_mutex);
+    return identity_for_each_backing(start, end, [](uint64_t guest, uintptr_t backing, uint64_t part) {
+        return identity_unmap(guest, backing, part) && identity_map_executable(guest, backing, part);
+    });
+}
+
+// Writes into code that may be running on another thread at the same time:
+// an executable page stays mapped and executable throughout. Its physical
+// pages are mapped a second time at a free address, writable (svcMapProcess-
+// Memory, as the startup relocator patches the program's own code), written
+// there and unmapped; then the caches are made coherent.
+static bool identity_write_executable_page(uint64_t page, const uint8_t *data, uint64_t offset, uint64_t length) {
+    const Handle self = envAcquireOwnProcessHandle();
+    virtmemLock();
+    void *const alias = virtmemFindCodeMemory(0x1000, 0x1000);
+    Result rc = alias ? svcMapProcessMemory(alias, self, page, 0x1000) : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    virtmemUnlock();
+    if (R_FAILED(rc)) {
+        LOG_ERROR("Guest memory: could not map code page 0x{:X} to write it (0x{:X})", page, rc);
+        return false;
+    }
+    std::memcpy(static_cast<uint8_t *>(alias) + offset, data, static_cast<size_t>(length));
+    rc = svcUnmapProcessMemory(alias, self, page, 0x1000);
+    if (R_FAILED(rc))
+        LOG_ERROR("Guest memory: could not unmap the alias of code page 0x{:X} (0x{:X})", page, rc);
+    // Cleans the bytes to the point of unification and invalidates every
+    // core's instruction cache (libnx32's cache32.c).
+    armICacheInvalidate(reinterpret_cast<void *>(static_cast<uintptr_t>(page + offset)), static_cast<size_t>(length));
+    return R_SUCCEEDED(rc);
+}
+
+bool write_guest_code(const MemState &, Address addr, const void *data, uint32_t size) {
+    if (!size)
+        return true;
+    if (!identity_in_window(addr, size))
+        return false;
+    const uint64_t end = static_cast<uint64_t>(addr) + size;
+    bool ok = true;
+    for (uint64_t page = addr & ~0xFFFull; page < end; page += 0x1000) {
+        const uint64_t lo = std::max<uint64_t>(page, addr);
+        const uint64_t hi = std::min<uint64_t>(page + 0x1000, end);
+        const uint8_t *const bytes = static_cast<const uint8_t *>(data) + (lo - addr);
+        MemoryInfo info = {};
+        u32 page_info = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&info, &page_info, page)) && (info.perm & Perm_X))
+            ok &= identity_write_executable_page(page, bytes, lo - page, hi - lo);
+        else
+            std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(lo)), bytes, static_cast<size_t>(hi - lo));
+    }
+    return ok;
+}
+
+// Write tracking. The texture cache write-protects large textures once they
+// are uploaded (add_protect, MemPerm::ReadOnly) instead of hashing them every
+// scene. A CPU write to such a page faults; the exception handler
+// (native_cpu.cpp) calls identity_handle_write_fault, which marks the texture
+// dirty and makes its pages writable again (handle_access_violation), and the
+// write is retried. Committed guest data is "alias code data" (type 0x09),
+// which svcSetMemoryPermission switches between R and RW;
+// svcSetProcessMemoryPermission refuses it (no FlagCode). Code pages (RX) are
+// never changed. A write the kernel does for Vita3K (a file read or socket
+// receive into guest memory) does not fault on a read-only page but fails, so
+// those callers make the range writable first (prepare_guest_write).
+static MemState *g_identity_state = nullptr;
+static constexpr u32 IDENTITY_DATA_TYPE = MemType_ModuleCodeMutable;
+
+static void identity_set_data_permission(uint64_t start, uint64_t end, u32 perm) {
+    for (uint64_t at = start; at < end;) {
+        MemoryInfo info = {};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, at)) || !info.size)
+            return;
+        const uint64_t block_end = std::min<uint64_t>(end, info.addr + info.size);
+        if ((info.type & 0xFF) == IDENTITY_DATA_TYPE && !(info.perm & Perm_X) && info.perm != perm) {
+            const Result rc = svcSetMemoryPermission(reinterpret_cast<void *>(static_cast<uintptr_t>(at)),
+                static_cast<size_t>(block_end - at), perm);
+            if (R_FAILED(rc))
+                LOG_ERROR("Guest memory: could not make 0x{:X} (+0x{:X}) {} (0x{:X})", at, block_end - at,
+                    perm == Perm_R ? "read-only" : "writable", rc);
+        }
+        at = block_end;
+    }
+}
+
+static void identity_protect(Address addr, uint32_t size, MemPerm perm) {
+    const uint64_t start = addr & ~0xFFFull;
+    const uint64_t end = (static_cast<uint64_t>(addr) + size + 0xFFF) & ~0xFFFull;
+    if (!size || !identity_in_window(start, end - start))
+        return;
+    identity_set_data_permission(start, end, perm == MemPerm::ReadOnly ? Perm_R : Perm_Rw);
+}
+
+// The exception handlers take g_identity_mutex too. A fault on a thread that
+// already holds it would wait for itself, so they give up after 100 ms (and
+// the fault is reported as one) rather than hang.
+static std::unique_lock<std::mutex> identity_lock_from_handler() {
+    std::unique_lock<std::mutex> lock(g_identity_mutex, std::try_to_lock);
+    for (int i = 0; !lock.owns_lock() && i < 2000; i++) {
+        svcSleepThread(50'000);
+        (void)lock.try_lock();
+    }
+    return lock;
+}
+
+// Code written while the program runs: a taiHEN hook or plugin, a homebrew
+// loader's patches (kubridge), a JIT. A write into guest code makes its page
+// writable data, no longer executable; when code on it runs again
+// (identity_handle_exec_fault) it becomes code once more. Vita3K's own
+// patches go through write_guest_code, which leaves running code executable.
+static bool identity_code_page_writable(uint64_t page) {
+    const auto lock = identity_lock_from_handler();
+    if (!lock.owns_lock())
+        return false;
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&info, &page_info, page)))
+        return false;
+    if (!(info.perm & Perm_X))
+        return (info.perm & Perm_W) != 0; // another thread's fault got here first
+    return R_SUCCEEDED(svcSetProcessMemoryPermission(envAcquireOwnProcessHandle(), page, 0x1000, Perm_Rw));
+}
+
+bool identity_handle_exec_fault(uint32_t address) {
+    MemState *const state = g_identity_state;
+    if (!state || !identity_in_window(address, 1))
+        return false;
+    const uint64_t page = address & ~0xFFFull;
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&info, &page_info, page)))
+        return false;
+    if (info.perm & Perm_X)
+        return true;
+    if ((info.type & 0xFF) != IDENTITY_DATA_TYPE || !(info.perm & Perm_R))
+        return false;
+    // A page the texture cache watches: it hears of the change first.
+    if (!(info.perm & Perm_W))
+        handle_access_violation(*state, reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(page)), true);
+    const auto lock = identity_lock_from_handler();
+    if (!lock.owns_lock())
+        return false;
+    if (R_SUCCEEDED(svcQueryMemory(&info, &page_info, page)) && (info.perm & Perm_X))
+        return true;
+    return identity_for_each_backing(page, page + 0x1000, [](uint64_t guest, uintptr_t backing, uint64_t part) {
+        return identity_unmap(guest, backing, part) && identity_map_executable(guest, backing, part);
+    });
+}
+
+bool identity_handle_unmapped_fault(uint32_t address) {
+    if (!g_identity_state || !identity_in_window(address, 1))
+        return false;
+    // A page that is being made code is briefly unmapped: wait for that to end.
+    if (!identity_lock_from_handler().owns_lock())
+        return false;
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    return R_SUCCEEDED(svcQueryMemory(&info, &page_info, address)) && (info.type & 0xFF) != MemType_Unmapped
+        && info.perm != Perm_None;
+}
+
+bool identity_handle_write_fault(uint32_t address) {
+    MemState *const state = g_identity_state;
+    if (!state || !identity_in_window(address, 1))
+        return false;
+    MemoryInfo info = {};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&info, &page_info, address)))
+        return false;
+    if (info.perm & Perm_X)
+        return identity_code_page_writable(address & ~0xFFFull);
+    if ((info.type & 0xFF) != IDENTITY_DATA_TYPE)
+        return false;
+    // Another thread's fault made it writable in the meantime: just retry.
+    if (info.perm & Perm_W)
+        return true;
+    if (!handle_access_violation(*state, reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(address)), true)) {
+        // Not allocated guest memory: before write tracking such a write went
+        // through, so it still does.
+        const uint64_t page = address & ~0xFFFull;
+        identity_set_data_permission(page, page + 0x1000, Perm_Rw);
+    }
+    return true;
+}
+#else
 // The reservation backing state.memory (needed to release the address space).
 static VirtmemReservation *g_switch_mem_reservation = nullptr;
 // Guest reservation base in the Stack region (reserved early, before threads and
@@ -278,6 +753,7 @@ Address switch_host_to_guest(const MemState &state, const void *host) {
         return 0;
     return static_cast<uint32_t>(g_switch_pool_guest[pp]) * 0x1000u + in_page;
 }
+#endif // VITA3K_IDENTITY_MEMORY
 #else
 #include <csignal>
 #include <sys/mman.h>
@@ -289,7 +765,7 @@ Address switch_host_to_guest(const MemState &state, const void *host) {
 // contiguous slice we can reserve in the Stack region) and mapped in via the page
 // table, which lets high guest pages (e.g. the eboot at 0x81000000) live on low
 // host pages.
-constexpr size_t TOTAL_MEM_SIZE = GiB(4);
+constexpr uint64_t TOTAL_MEM_SIZE = GiB(4);
 constexpr bool LOG_PROTECT = false;
 #ifdef NDEBUG
 constexpr bool PAGE_NAME_TRACKING = false;
@@ -314,7 +790,7 @@ static std::string get_error_msg() {
 }
 #endif
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(VITA3K_IDENTITY_MEMORY)
 bool switch_reserve_guest_region() {
     if (g_switch_base) {
         if (g_switch_pool_cleanup_failed) {
@@ -587,6 +1063,14 @@ bool init(MemState &state, const bool use_page_table) {
             return false;
         }
     }
+#elif defined(VITA3K_IDENTITY_MEMORY)
+    (void)preferred_address;
+    if (!switch_reserve_guest_region())
+        return false;
+    // No base: a guest address is the host address (see Ptr::get).
+    state.memory = Memory(nullptr, delete_memory);
+    g_identity_state = &state;
+    g_switch_commit_failed = false;
 #elif defined(__SWITCH__)
     (void)preferred_address;
     // The pool is normally reserved during bootstrap. Retry here so a transient
@@ -615,7 +1099,14 @@ bool init(MemState &state, const bool use_page_table) {
 
     state.allocator.set_maximum(table_length);
 
-#ifdef __SWITCH__
+#ifdef VITA3K_IDENTITY_MEMORY
+    // Only the window can hold guest memory: everything outside it (but the
+    // null page, allocated below) is marked used for good.
+    state.allocator.allocate_at(1, static_cast<uint32_t>(IDENTITY_BASE / STANDARD_PAGE_SIZE) - 1);
+    state.allocator.allocate_at(static_cast<uint32_t>(IDENTITY_END / STANDARD_PAGE_SIZE),
+        static_cast<uint32_t>(table_length - IDENTITY_END / STANDARD_PAGE_SIZE));
+    state.use_page_table = false;
+#elif defined(__SWITCH__)
     // Switch guest memory is backed by a non-linear low-memory pool, so the CPU
     // always uses Dynarmic's established page-table path.
     state.use_page_table = true;
@@ -651,6 +1142,8 @@ bool init(MemState &state, const bool use_page_table) {
     DWORD old_protect = 0;
     const BOOL ret = VirtualProtect(state.memory.get(), state.host_page_size, PAGE_NOACCESS, &old_protect);
     LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+#elif defined(VITA3K_IDENTITY_MEMORY)
+    // The null page is host address 0, which is never mapped.
 #elif defined(__SWITCH2__)
     g_switch_null_host = state.page_table[0];
     svcSetMemoryPermission(g_switch_null_host, state.host_page_size, Perm_None);
@@ -683,6 +1176,12 @@ static void delete_memory(uint8_t *memory) {
 }
 
 bool is_valid_addr(const MemState &state, Address addr) {
+#ifdef VITA3K_IDENTITY_MEMORY
+    // The pages outside the window are marked used only to keep them free of
+    // guest allocations: they are not guest memory.
+    if (!identity_in_window(addr, 1))
+        return false;
+#endif
     const uint32_t page_num = addr / STANDARD_PAGE_SIZE;
     return addr && state.allocator.free_slot_count(page_num, page_num + 1) == 0;
 }
@@ -700,6 +1199,10 @@ bool is_valid_addr_range_size(const MemState &state, const Address start, const 
     if (static_cast<uint64_t>(start) >= TOTAL_MEM_SIZE
         || size > TOTAL_MEM_SIZE - static_cast<uint64_t>(start))
         return false;
+#ifdef VITA3K_IDENTITY_MEMORY
+    if (!identity_in_window(start, size))
+        return false;
+#endif
     const uint64_t end = static_cast<uint64_t>(start) + size;
 
     const uint32_t start_page = start / STANDARD_PAGE_SIZE;
@@ -715,6 +1218,10 @@ bool is_valid_addr_len(const MemState &state, Address addr, uint32_t len) {
     // The null pages are reserved, not guest memory
     if (addr < state.host_page_size)
         return false;
+#ifdef VITA3K_IDENTITY_MEMORY
+    if (!identity_in_window(addr, len))
+        return false;
+#endif
     const uint64_t end = static_cast<uint64_t>(addr) + len;
     if (end > (UINT64_C(1) << 32))
         return false;
@@ -797,12 +1304,27 @@ static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_c
     const Address commit_start = align_down(addr, state.host_page_size);
     const Address commit_end = align(addr + size, state.host_page_size);
     const uint32_t commit_size = commit_end - commit_start;
+#ifdef VITA3K_IDENTITY_MEMORY
+    uint8_t *const commit_ptr = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(commit_start));
+#else
     uint8_t *const commit_ptr = &state.memory[commit_start];
+#endif
 
     // Make memory chunk available to access
 #ifdef _WIN32
     const void *const ret = VirtualAlloc(commit_ptr, commit_size, MEM_COMMIT, PAGE_READWRITE);
     LOG_CRITICAL_IF(!ret, "VirtualAlloc failed: {}", get_error_msg());
+#elif defined(VITA3K_IDENTITY_MEMORY)
+    // The null page is the one allocation outside the window; it stays unbacked.
+    if (identity_in_window(commit_start, commit_size)) {
+        if (!identity_commit(commit_start, commit_size, name)
+            || !identity_make_writable(commit_start, static_cast<uint64_t>(commit_start) + commit_size)) {
+            state.allocator.free(page_num, page_count);
+            g_switch_commit_failed = true;
+            return 0;
+        }
+        std::memset(commit_ptr + (addr - commit_start), 0, size);
+    }
 #elif defined(__SWITCH__)
     // Back each guest page with a low host page from the pool, and point the
     // guest page at it via the page table. The guest address (which may be far
@@ -980,6 +1502,12 @@ void unprotect_inner(MemState &state, Address addr, uint32_t size) {
     if (LOG_PROTECT) {
         fmt::print("Unprotect: {} {}\n", log_hex(addr), size);
     }
+#ifdef VITA3K_IDENTITY_MEMORY
+    identity_protect(addr, size, MemPerm::ReadWrite);
+    // protect_inner() noted the pages; they are writable again.
+    note_protected_pages(state, addr, size, false);
+    return;
+#endif
     uint8_t *addr_ptr = state.use_page_table ? state.page_table[addr / KiB(4)] : state.memory.get();
     if (!addr_ptr)
         return;
@@ -1012,7 +1540,16 @@ void unprotect_inner(MemState &state, Address addr, uint32_t size) {
 }
 
 void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm perm) {
+    // The fault handler answers only for pages noted here (a fault on a page
+    // another thread has already lifted is just retried).
     note_protected_pages(state, addr, size, true);
+#ifdef VITA3K_IDENTITY_MEMORY
+    // Only write protection is real (write tracking above); other protections
+    // stay advisory, as before.
+    if (perm == MemPerm::ReadOnly)
+        identity_protect(addr, size, perm);
+    return;
+#endif
     uint8_t *addr_ptr = state.use_page_table ? state.page_table[addr / KiB(4)] : state.memory.get();
     if (!addr_ptr)
         return;
@@ -1104,17 +1641,24 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
 }
 
 bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPerm perm,
-    const ProtectCallback &callback) {
+    const ProtectCallback &callback, uint64_t *out_id) {
     const std::lock_guard<std::mutex> lock(state.protect_mutex);
     ProtectSegmentInfo protect(size, perm);
     align_to_page(state, addr, protect.size);
+    const Address req_addr = addr;
+    const uint32_t req_size = protect.size;
 
     ProtectBlockInfo block;
     block.size = size;
     block.callback = callback;
+    block.id = state.next_protect_id++;
+    if (out_id)
+        *out_id = block.id;
 
     protect.blocks.emplace(addr, std::move(block));
 
+    // the address moves down with a segment that starts before it
+    const Address end = addr + protect.size;
     auto it = state.protect_tree.lower_bound(addr);
     if (it == state.protect_tree.end() || it->first + it->second.size <= addr) {
         if (it == state.protect_tree.begin())
@@ -1123,12 +1667,23 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
             --it;
     }
 
-    while (it != state.protect_tree.end() && it->first < addr + size) {
+    bool already_covered = false;
+    bool perm_upgraded = false;
+    while (it != state.protect_tree.end() && it->first < end) {
+        const MemPerm merged_perm = most_restrictive_perm(protect.perm, it->second.perm);
+        if (merged_perm != it->second.perm)
+            perm_upgraded = true;
+        if (it->first <= req_addr && it->first + it->second.size >= end && merged_perm == it->second.perm)
+            already_covered = true;
+
         const Address start = std::min(it->first, addr);
         protect.size = std::max(it->first + it->second.size, addr + protect.size) - start;
         addr = start;
+        // Merge the smaller tree into the larger one to avoid O(N log N) rebuilds on repeated overlaps.
+        if (it->second.blocks.size() > protect.blocks.size())
+            protect.blocks.swap(it->second.blocks);
         protect.blocks.merge(it->second.blocks); // transfer blocks to the new protect
-        protect.perm = most_restrictive_perm(protect.perm, it->second.perm);
+        protect.perm = merged_perm;
 
         if (it == state.protect_tree.begin()) {
             state.protect_tree.erase(it);
@@ -1139,10 +1694,65 @@ bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPe
         state.protect_tree.erase(it--);
     }
 
-    protect_inner(state, addr, protect.size, protect.perm);
+    if (perm_upgraded)
+        protect_inner(state, addr, protect.size, protect.perm);
+    else if (!already_covered)
+        protect_inner(state, req_addr, req_size, protect.perm);
 
     state.protect_tree.emplace(addr, std::move(protect));
     return true;
+}
+
+void remove_protect(MemState &state, Address addr, uint64_t id) {
+    if (id == 0)
+        return;
+    const std::lock_guard<std::mutex> lock(state.protect_mutex);
+    addr = align_down(addr, state.host_page_size);
+    auto it = state.protect_tree.lower_bound(addr);
+    if (it == state.protect_tree.end() || addr < it->first || addr >= it->first + it->second.size)
+        return;
+
+    auto &blocks = it->second.blocks;
+    const auto [first, last] = blocks.equal_range(addr);
+    for (auto bit = first; bit != last; ++bit) {
+        if (bit->second.id == id) {
+            blocks.erase(bit);
+            break;
+        }
+    }
+    if (blocks.empty()) {
+        unprotect_inner(state, it->first, it->second.size);
+        state.protect_tree.erase(it);
+    }
+}
+
+void prepare_guest_write(MemState &state, Address addr, uint32_t size) {
+#ifdef VITA3K_IDENTITY_MEMORY
+    if (!size || !identity_in_window(addr, size))
+        return;
+    const uint64_t end = static_cast<uint64_t>(addr) + size;
+    for (uint64_t at = addr & ~0xFFFull; at < end;) {
+        MemoryInfo info = {};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, at)) || !info.size)
+            return;
+        const uint64_t block_end = std::min<uint64_t>(end, info.addr + info.size);
+        if ((info.type & 0xFF) == IDENTITY_DATA_TYPE && info.perm == Perm_R) {
+            // As a write fault on each page would: every protection in the range
+            // is told (textures and buffers marked dirty) and lifted, then the
+            // rest made writable. Telling only the first page's protection left
+            // others in the range writable but still believed clean.
+            for (uint64_t page = at; page < block_end; page += 0x1000)
+                handle_access_violation(state, reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(page)), true);
+            identity_set_data_permission(at, block_end, Perm_Rw);
+        }
+        at = block_end;
+    }
+#else
+    (void)state;
+    (void)addr;
+    (void)size;
+#endif
 }
 
 bool is_protecting(MemState &state, Address addr, MemPerm *perm) {
@@ -1377,7 +1987,7 @@ void free(MemState &state, Address address) {
     assert(page_num >= 0);
 
     // A free that arrives after deinit_mem (a game closing) has no table to
-    // look in.
+    // look in. From Vita3K-Plus (nckstwrt).
     if (!state.alloc_table) {
         LOG_ERROR("Freeing 0x{:X} after guest memory was released", address);
         return;

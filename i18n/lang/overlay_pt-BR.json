@@ -100,5 +100,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Você conquistou um troféu!"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Segure para jogar agora"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Segure para voltar"
   }
 }

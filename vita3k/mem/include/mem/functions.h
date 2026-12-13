@@ -29,8 +29,17 @@ using AccessViolationHandler = std::function<bool(uint8_t *addr, bool write)>;
 // Vita native memory bases. On Switch these high guest addresses are handled by
 // the page table (each guest page maps to an arbitrary low host page), so no
 // relocation is needed.
+#ifdef VITA3K_IDENTITY_MEMORY
+// Guest addresses are host addresses, and only 0x80000000-0xBFFFFFFF is free
+// for them (mem.cpp): main memory first, then physically contiguous memory and
+// CDRAM in the upper quarters. Games ask the kernel for these blocks, so where
+// they land is the emulator's choice.
+constexpr Address cdram_memory_start = 0xB0000000U;
+constexpr Address phycont_memory_start = 0xA0000000U;
+#else
 constexpr Address cdram_memory_start = 0x60000000U;
 constexpr Address phycont_memory_start = 0x70000000U;
+#endif
 constexpr Address user_main_memory_start = 0x80000000U;
 // The size of a guest page
 constexpr uint32_t STANDARD_PAGE_SIZE = KiB(4);
@@ -73,6 +82,15 @@ Address switch_host_to_guest(const MemState &state, const void *host);
 void switch_release_guest_region();
 #endif
 
+#ifdef VITA3K_IDENTITY_MEMORY
+// Guest code runs where it is (identity mapping, native execution): loaded code
+// pages are made executable (read-only), with the caches made coherent.
+bool set_guest_code_executable(const MemState &state, Address addr, uint32_t size);
+// Writes into guest memory that may be executable code: an executable page is
+// made writable for the write and executable again after it.
+bool write_guest_code(const MemState &state, Address addr, const void *data, uint32_t size);
+#endif
+
 bool init(MemState &state, const bool use_page_table);
 void deinit_mem(MemState &state);
 Address alloc(MemState &state, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
@@ -80,7 +98,8 @@ Address alloc_aligned(MemState &state, uint32_t size, const char *name, unsigned
 void protect_inner(MemState &state, Address addr, uint32_t size, const MemPerm perm);
 void unprotect_inner(MemState &state, Address addr, uint32_t size);
 bool add_protect(MemState &state, Address addr, const uint32_t size, const MemPerm perm,
-    const ProtectCallback &callback);
+    const ProtectCallback &callback, uint64_t *out_id = nullptr);
+void remove_protect(MemState &state, Address addr, uint64_t id);
 void open_access_parent_protect_segment(MemState &state, Address addr);
 void close_access_parent_protect_segment(MemState &state, Address addr);
 void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *addr_ptr);
@@ -103,6 +122,23 @@ bool copy_to_guest(const MemState &state, Address dst, const void *src, uint32_t
 // Gives the length of the copy, max when no terminator is in it, -1 at an unmapped page.
 int strncpy_from_guest(const MemState &state, char *dst, Address src, uint32_t max);
 bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcept;
+// Before the kernel writes guest memory for Vita3K (a file read or socket
+// receive straight into it): a write-protected page there would make that
+// call fail rather than fault, so the range is made writable first, as a
+// write fault would (the textures there are marked dirty).
+void prepare_guest_write(MemState &state, Address addr, uint32_t size);
+#ifdef VITA3K_IDENTITY_MEMORY
+// From the exception handler: a write fault at this address. True when it was
+// a write-protected guest page, now writable again, and the write can be
+// retried.
+bool identity_handle_write_fault(uint32_t address);
+// From the exception handler: guest code ran from a page that is not code
+// (code made while the program runs). True when the page is code now.
+bool identity_handle_exec_fault(uint32_t address);
+// From the exception handler: an access to an unmapped guest page. True when
+// it was only being remapped (made code) and the access can be retried.
+bool identity_handle_unmapped_fault(uint32_t address);
+#endif
 Block alloc_block(MemState &mem, uint32_t size, const char *name, Address start_addr = user_main_memory_start);
 // Allocates size bytes at address, or returns 0 when any of their pages is taken
 Address try_alloc_at(MemState &state, Address address, uint32_t size, const char *name);

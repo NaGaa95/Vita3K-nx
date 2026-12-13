@@ -32,12 +32,25 @@ namespace renderer::vulkan {
 VKContext::VKContext(VKState &state, MemState &mem)
     : state(state)
     , mem(mem)
+#ifdef VITA3K_SWITCH32
+    // GPU memory comes out of the same ~950 MiB heap as the emulator here. The
+    // info rings always exist and see well under 1 MiB a frame; the streaming
+    // ones exist only without memory mapping, where each still holds three
+    // heavy frames.
+    , vertex_stream_ring_buffer(vk::BufferUsageFlagBits::eVertexBuffer, MiB(32))
+    , index_stream_ring_buffer(vk::BufferUsageFlagBits::eIndexBuffer, MiB(16))
+    , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(48))
+    , fragment_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(32))
+    , vertex_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(8))
+    , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(8))
+#else
     , vertex_stream_ring_buffer(vk::BufferUsageFlagBits::eVertexBuffer, MiB(/*128*/ 64))
     , index_stream_ring_buffer(vk::BufferUsageFlagBits::eIndexBuffer, MiB(64))
     , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
     , fragment_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
     , vertex_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(16))
     , fragment_info_uniform_buffer(vk::BufferUsageFlagBits::eUniformBuffer, MiB(32))
+#endif
     , visibility_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst, MiB(2))
 #ifdef __SWITCH__
     , uniform_copy_ring_buffer(vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eUniformBuffer, MiB(16))
@@ -58,6 +71,20 @@ VKContext::VKContext(VKState &state, MemState &mem)
     fragment_uniform_stream_ring_buffer.alignment = storage_alignment;
     vertex_info_uniform_buffer.alignment = uniform_alignment;
     fragment_info_uniform_buffer.alignment = uniform_alignment;
+
+#ifdef __SWITCH__
+    const auto &limits = state.physical_device_properties.limits;
+    if (limits.timestampComputeAndGraphics && limits.timestampPeriod > 0.0f) {
+        try {
+            gpu_timer_pool = state.device.createQueryPool(vk::QueryPoolCreateInfo{
+                .queryType = vk::QueryType::eTimestamp,
+                .queryCount = MAX_FRAMES_RENDERING * GPU_TIMER_RECORDINGS * 2 });
+            gpu_timer_period_ns = limits.timestampPeriod;
+        } catch (const vk::SystemError &) {
+            gpu_timer_pool = nullptr;
+        }
+    }
+#endif
 
     vertex_stream_ring_buffer.name = "vertex streams";
     index_stream_ring_buffer.name = "indices";
@@ -196,6 +223,10 @@ VKContext::~VKContext() {
 
     state.device.destroy(global_descriptor_pool);
     global_descriptor_pool = nullptr;
+#ifdef __SWITCH__
+    if (gpu_timer_pool)
+        state.device.destroy(gpu_timer_pool);
+#endif
 }
 
 VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params)

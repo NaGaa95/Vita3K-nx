@@ -52,6 +52,12 @@ struct CPUState {
     // Incremented on every import; the preemption watchdog treats a thread whose
     // count is frozen across a quantum as spinning in translated code.
     std::atomic<uint64_t> import_serial{ 0 };
+
+    // Native CPU: an import its thread may run without leaving the CPU's run()
+    // (ThreadState sets it). Called with the import's NID; true when it ran the
+    // import, false to leave it to the thread's run loop.
+    bool (*fast_import)(void *thread, uint32_t nid) = nullptr;
+    void *fast_import_thread = nullptr;
 #endif
 
     virtual ~CPUState() = default;

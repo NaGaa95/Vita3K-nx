@@ -30,16 +30,12 @@ void EqualizerModule::on_state_change(const MemState &mem, ModuleData &data, con
     }
 }
 
-bool EqualizerModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
-    share_main_signal(data);
-
+uint32_t EqualizerModule::sync_params(const MemState &mem, ModuleData &data) {
     EqualizerLogicalState *logical = data.get_logical_state<EqualizerLogicalState>();
     const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
     const bool coefficient_form = desc && desc->id == SCE_NGS_PARAM_EQ_COEFF_STRUCT_ID;
-    if (data.is_bypassed || !desc || (!coefficient_form && desc->id != SCE_NGS_PARAM_EQ_STRUCT_ID)) {
-        logical->processed_last_tick = false;
-        return false;
-    }
+    if (data.is_bypassed || !desc || (!coefficient_form && desc->id != SCE_NGS_PARAM_EQ_STRUCT_ID))
+        return 0;
 
     const size_t size = coefficient_form ? sizeof(SceNgsParamEqParamsCoEff) : sizeof(SceNgsParamEqParams);
     if (!logical->have_params || std::memcmp(logical->last_params.data(), desc, size) != 0) {
@@ -64,7 +60,19 @@ bool EqualizerModule::process(KernelState &kern, const MemState &mem, const SceU
         if (silences)
             logical->active_bands = 0;
     }
-    if (!logical->active_bands) {
+    return logical->active_bands;
+}
+
+bool EqualizerModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+    EqualizerLogicalState *logical = data.get_logical_state<EqualizerLogicalState>();
+    if (data.hw_state().tick_use_hw) {
+        logical->processed_last_tick = false;
+        return false;
+    }
+
+    share_main_signal(data);
+
+    if (!sync_params(mem, data)) {
         logical->processed_last_tick = false;
         return false;
     }

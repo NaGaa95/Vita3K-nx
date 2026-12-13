@@ -139,10 +139,6 @@ GLuint OverlayRenderer::get_font_texture(const overlay::font *f) {
     if (entry.texture && entry.depth == dims.depth)
         return entry.texture;
 
-    const auto &glyph_data = f->get_glyph_data();
-    if (glyph_data.empty())
-        return 0;
-
     if (entry.texture)
         glDeleteTextures(1, &entry.texture);
 
@@ -158,13 +154,12 @@ GLuint OverlayRenderer::get_font_texture(const overlay::font *f) {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    const size_t page_size = static_cast<size_t>(dims.width) * dims.height;
     for (uint32_t layer = 0; layer < dims.depth; ++layer) {
         glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, static_cast<GLint>(layer),
             static_cast<GLsizei>(dims.width),
             static_cast<GLsizei>(dims.height),
             1, GL_RED, GL_UNSIGNED_BYTE,
-            glyph_data.data() + layer * page_size);
+            f->get_glyph_page(layer));
     }
 
     entry.depth = dims.depth;

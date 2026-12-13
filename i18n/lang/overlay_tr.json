@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Kupa kazandınız!"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Hemen oynamak için basılı tut"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Geri dönmek için basılı tut"
   }
 }

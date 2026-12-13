@@ -165,98 +165,104 @@ static int nibble_lookup[16] = { 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3,
  * Original research and algorithm by id-daemon / daemon1.
  * Implementation used from vgmstream project, code by bnnm and korenkonder.
  */
+bool PCMDecoderState::decode_he_adpcm(const uint8_t *data, uint32_t size, int16_t *out, uint32_t *out_frames) {
+    const std::uint32_t bytes_per_frame = 0x10;
+    const std::uint32_t samples_per_frame = (bytes_per_frame - 2) * 2;
+
+    if (size % bytes_per_frame != 0) {
+        LOG_ERROR("Unaligned HE ADPCM frame size");
+        return false;
+    }
+
+    if (source_channels > 1 && ((size / bytes_per_frame) % source_channels != 0)) {
+        LOG_ERROR("Wrong number of HE ADPCM frames");
+        return false;
+    }
+
+    const std::uint32_t src_ch = source_channels;
+    std::int16_t *buffer = out;
+
+    std::int32_t ch = 0;
+    for (std::uint32_t i = 0; i < size / bytes_per_frame; i++) {
+        int32_t hist1 = adpcm_history[ch].hist1;
+        int32_t hist2 = adpcm_history[ch].hist2;
+        int32_t hist3 = adpcm_history[ch].hist3;
+        int32_t hist4 = adpcm_history[ch].hist4;
+
+        const std::uint8_t *frame = data + bytes_per_frame * i;
+
+        std::uint8_t coef_index = (frame[0] >> 4) & 0xf;
+        std::uint8_t shift_factor = (frame[0] >> 0) & 0xf;
+        coef_index = ((frame[1] >> 0) & 0xf0) | coef_index;
+
+        const std::uint8_t flag = (frame[1] >> 0) & 0xf;
+
+        if ((coef_index > 127) || (shift_factor > 12)) {
+            LOG_WARN("HE ADPCM: in+correct coefs/shift at frame {}", i);
+        }
+
+        // Better to reset to 0
+        if (coef_index > 127)
+            coef_index = 0; /* ? */
+
+        // Don't care about it. We don't need that stuff in HEVAG
+        // if (shift_factor > 12)
+        //    shift_factor = 9; /* ? */
+
+        shift_factor = 20 - shift_factor;
+
+        for (std::uint32_t j = 0; j < samples_per_frame; j++) {
+            int32_t sample = 0;
+
+            if (flag < 0x07) { /* with flag 0x07 decoded sample must be 0 */
+                uint8_t nibbles = frame[0x02 + j / 2];
+
+                sample = (j & 1 ? /* low nibble first */
+                                 nibble_lookup[nibbles >> 4]
+                                : nibble_lookup[nibbles & 0xF])
+                    << shift_factor; /*scale*/
+                sample += ((hist1 * hevag_coefs[coef_index][0] + hist2 * hevag_coefs[coef_index][1] + hist3 * hevag_coefs[coef_index][2] + hist4 * hevag_coefs[coef_index][3]) >> 5);
+                sample >>= 8;
+            }
+
+            // Multichannel interleaving
+            buffer[j * src_ch + ch] = static_cast<std::int16_t>(std::clamp(sample, -32768, 32767));
+
+            hist4 = hist3;
+            hist3 = hist2;
+            hist2 = hist1;
+            hist1 = sample;
+        }
+
+        adpcm_history[ch].hist1 = hist1;
+        adpcm_history[ch].hist2 = hist2;
+        adpcm_history[ch].hist3 = hist3;
+        adpcm_history[ch].hist4 = hist4;
+
+        ch++;
+        ch %= src_ch;
+
+        if (ch == 0)
+            buffer += samples_per_frame * src_ch;
+    }
+
+    if (out_frames)
+        *out_frames = ((size / bytes_per_frame) * samples_per_frame) / src_ch;
+    return true;
+}
+
 bool PCMDecoderState::send(const uint8_t *data, uint32_t size) {
     const std::uint8_t *source_transformed = data;
     std::uint32_t produced_samples = 0;
 
-    std::vector<std::int16_t> transformed;
-
     if (he_adpcm) {
         const std::uint32_t bytes_per_frame = 0x10;
         const std::uint32_t samples_per_frame = (bytes_per_frame - 2) * 2;
-
-        if (size % bytes_per_frame != 0) {
-            LOG_ERROR("Unaligned HE ADPCM frame size");
+        adpcm_scratch.resize((size / bytes_per_frame) * samples_per_frame);
+        if (!decode_he_adpcm(data, size, adpcm_scratch.data(), &produced_samples))
             return false;
-        }
 
-        // Allocate whole buffer now so we don't need to constantly increase it with push_back
-        transformed.resize((size / bytes_per_frame) * samples_per_frame);
-        std::int16_t *buffer = transformed.data();
-
-        if (source_channels > 1 && ((size / bytes_per_frame) % source_channels != 0)) {
-            LOG_ERROR("Wrong number of HE ADPCM frames");
-            return false;
-        }
-
-        const std::uint32_t src_ch = source_channels;
-
-        std::int32_t ch = 0;
-        for (std::uint32_t i = 0; i < size / bytes_per_frame; i++) {
-            int32_t hist1 = adpcm_history[ch].hist1;
-            int32_t hist2 = adpcm_history[ch].hist2;
-            int32_t hist3 = adpcm_history[ch].hist3;
-            int32_t hist4 = adpcm_history[ch].hist4;
-
-            const std::uint8_t *frame = data + bytes_per_frame * i;
-
-            std::uint8_t coef_index = (frame[0] >> 4) & 0xf;
-            std::uint8_t shift_factor = (frame[0] >> 0) & 0xf;
-            coef_index = ((frame[1] >> 0) & 0xf0) | coef_index;
-
-            const std::uint8_t flag = (frame[1] >> 0) & 0xf;
-
-            if ((coef_index > 127) || (shift_factor > 12)) {
-                LOG_WARN("HE ADPCM: in+correct coefs/shift at frame {}", i);
-            }
-
-            // Better to reset to 0
-            if (coef_index > 127)
-                coef_index = 0; /* ? */
-
-            // Don't care about it. We don't need that stuff in HEVAG
-            // if (shift_factor > 12)
-            //    shift_factor = 9; /* ? */
-
-            shift_factor = 20 - shift_factor;
-
-            for (std::uint32_t j = 0; j < samples_per_frame; j++) {
-                int32_t sample = 0;
-
-                if (flag < 0x07) { /* with flag 0x07 decoded sample must be 0 */
-                    uint8_t nibbles = frame[0x02 + j / 2];
-
-                    sample = (j & 1 ? /* low nibble first */
-                                     nibble_lookup[nibbles >> 4]
-                                    : nibble_lookup[nibbles & 0xF])
-                        << shift_factor; /*scale*/
-                    sample += ((hist1 * hevag_coefs[coef_index][0] + hist2 * hevag_coefs[coef_index][1] + hist3 * hevag_coefs[coef_index][2] + hist4 * hevag_coefs[coef_index][3]) >> 5);
-                    sample >>= 8;
-                }
-
-                // Multichannel interleaving
-                buffer[j * src_ch + ch] = static_cast<std::int16_t>(std::clamp(sample, -32768, 32767));
-
-                hist4 = hist3;
-                hist3 = hist2;
-                hist2 = hist1;
-                hist1 = sample;
-            }
-
-            adpcm_history[ch].hist1 = hist1;
-            adpcm_history[ch].hist2 = hist2;
-            adpcm_history[ch].hist3 = hist3;
-            adpcm_history[ch].hist4 = hist4;
-
-            ch++;
-            ch %= src_ch;
-
-            if (ch == 0)
-                buffer += samples_per_frame * src_ch;
-        }
-
-        source_transformed = reinterpret_cast<std::uint8_t *>(transformed.data());
-        produced_samples = transformed.size() / source_channels;
+        source_transformed = reinterpret_cast<std::uint8_t *>(adpcm_scratch.data());
     } else {
         produced_samples = size / sizeof(std::int16_t) / source_channels;
     }

@@ -30,6 +30,9 @@
 #define SCE_AUDIO_VOLUME_0DB SCE_AUDIO_OUT_MAX_VOL //!< Maximum output port volume
 
 class AudioAdapter;
+namespace ngs {
+class HardwareMixer;
+}
 
 struct AudioOutPort {
     virtual ~AudioOutPort() = default;
@@ -46,6 +49,8 @@ struct AudioOutPort {
     int right_channel_volume = SCE_AUDIO_VOLUME_0DB;
     // Volume range from 0 to 1
     float volume = 1.0f;
+    // Effective port volume (port volume * global volume)
+    std::atomic<float> mix_volume{ 1.0f };
     // length of the buffer for each call
     int len_bytes = 0;
     // number of microseconds a buffer lasts for
@@ -89,6 +94,8 @@ public:
     virtual int get_rest_sample(AudioOutPort &out_port) { return 0; };
     virtual void wake_all_ports() {}
     virtual bool handles_output_pacing() const { return false; }
+    virtual ngs::HardwareMixer *get_ngs_hw_mixer() { return nullptr; }
+    virtual uint32_t get_port_queued_us(AudioOutPort &out_port) { return 0; }
     friend struct AudioState;
 };
 
@@ -113,4 +120,6 @@ struct AudioState {
     void switch_state(const bool pause);
     int get_rest_sample(AudioOutPort &out_port);
     void wake_all_ports();
+    ngs::HardwareMixer *get_ngs_hw_mixer();
+    uint32_t get_port_queued_us(AudioOutPort &out_port);
 };

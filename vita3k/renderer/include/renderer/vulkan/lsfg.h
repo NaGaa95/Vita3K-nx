@@ -10,6 +10,11 @@
 #ifndef VULKAN_HPP_NO_CONSTRUCTORS
 #define VULKAN_HPP_NO_CONSTRUCTORS
 #endif
+// As vkutil.h: the structs' operator<=> compares handles through an implicit
+// conversion Vulkan-Hpp only provides where pointers are 64-bit.
+#ifndef VULKAN_HPP_NO_SPACESHIP_OPERATOR
+#define VULKAN_HPP_NO_SPACESHIP_OPERATOR
+#endif
 #include <vulkan/vulkan.hpp>
 
 #include <string>
@@ -22,12 +27,13 @@ struct VKState;
 namespace lsfg {
 
 // Lossless Scaling ships these shaders separately. Vita3K never bundles the
-// proprietary DLL; users provide it beside the Switch port's data files.
-constexpr const char *DLL_PATH = "/switch/vita3k/lsfg/Lossless.dll";
-constexpr const char *DLL_DISPLAY_PATH = "sdmc:/switch/vita3k/lsfg/Lossless.dll";
+// proprietary DLL; users provide it (renderer/lsfg_file.h says where).
 
 // output_120hz: allow the docked 120 Hz mode for 50/60 FPS games.
-void begin_session(bool requested, float flow_scale, bool performance_mode, bool output_120hz);
+// Ready when prepare (frame generation on in Settings, for every game or for this one, with
+// Lossless.dll on the card), and on from the start when start_on (turned on for this game with the
+// quick menu's button)
+void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz);
 void end_session();
 
 bool is_session_prepared();

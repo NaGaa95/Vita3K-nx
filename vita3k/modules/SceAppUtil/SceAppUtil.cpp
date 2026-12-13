@@ -444,7 +444,7 @@ EXPORT(int, sceAppUtilSaveDataDataRemove, SceAppUtilSaveDataFileSlot *slot, SceA
 
     if (slot && (slot->id >= SCE_APPUTIL_SAVEDATA_SLOT_MAX))
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
-    // No list, or an entry without a path, must not be read.
+    // No list, or an entry without a path, must not be read. From Vita3K-Plus (nckstwrt).
     if (!files && fileNum)
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
 
@@ -454,19 +454,18 @@ EXPORT(int, sceAppUtilSaveDataDataRemove, SceAppUtilSaveDataFileSlot *slot, SceA
             LOG_WARN("{}: file entry {} of {} has no path, skipping it", export_name, i, fileNum);
             continue;
         }
-        const auto file = fs::path(construct_savedata0_path(data_path));
-        // This is a guest path ("savedata0:/..."), which the host cannot stat. On
-        // Horizon the leading device name resolves to a real fsdev device lookup
-        // and the throwing overload aborts the emulator; everywhere else it just
-        // reports false. Keep that answer, without the abort.
-        std::error_code file_ec;
-        if (fs::is_regular_file(file, file_ec)) {
-            remove_file(emuenv.io, file.string().c_str(), emuenv.vita_fs_path, export_name);
-        } else
-            remove_dir(emuenv.io, file.string().c_str(), emuenv.vita_fs_path, export_name, true);
+        const auto file_path = construct_savedata0_path(data_path);
+        SceIoStat stat{};
+        if (stat_file(emuenv.io, file_path.c_str(), &stat, emuenv.vita_fs_path, export_name) >= 0) {
+            if ((stat.st_mode & SCE_S_IFMT) == SCE_S_IFREG) {
+                remove_file(emuenv.io, file_path.c_str(), emuenv.vita_fs_path, export_name);
+            } else
+                remove_dir(emuenv.io, file_path.c_str(), emuenv.vita_fs_path, export_name, true);
+        }
     }
 
-    if (slot && files && files[0].mode == SCE_APPUTIL_SAVEDATA_DATA_REMOVE_MODE_DEFAULT && !sdslot_delete_slot(emuenv, slot->id, export_name))
+    const bool remove_slot = !files || fileNum == 0 || files[0].mode == SCE_APPUTIL_SAVEDATA_DATA_REMOVE_MODE_DEFAULT;
+    if (slot && remove_slot && !sdslot_delete_slot(emuenv, slot->id, export_name))
         return RET_ERROR(SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS);
 
     return 0;
@@ -495,21 +494,14 @@ EXPORT(int, sceAppUtilSaveDataDataSave, SceAppUtilSaveDataFileSlot *slot, SceApp
             create_dir(emuenv.io, file_path.c_str(), 0, emuenv.vita_fs_path, export_name, true);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE:
+            fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
+            if (fd < 0) {
+                LOG_WARN("sceAppUtilSaveDataDataSave: could not open '{}' for write ({})", file_path, log_hex(fd));
+                break;
+            }
             if (files[i].buf) {
-                fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
-                if (fd < 0) {
-                    LOG_WARN("sceAppUtilSaveDataDataSave: could not open '{}' for write ({})", file_path, log_hex(fd));
-                    break;
-                }
                 seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
-                close_file(emuenv.io, fd, export_name);
-            }
-            // The file keeps what was just written and ends after it
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY, 0, emuenv.vita_fs_path, export_name);
-            if (fd < 0) {
-                LOG_WARN("sceAppUtilSaveDataDataSave: could not reopen '{}' to truncate ({})", file_path, log_hex(fd));
-                break;
             }
             truncate_file(fd, files[i].bufSize + files[i].offset, emuenv.io, export_name);
             close_file(emuenv.io, fd, export_name);
@@ -722,20 +714,22 @@ static SceInt32 SafeMemory(EmuEnvState &emuenv, void *buf, SceSize bufSize, SceO
     const auto safe_mem_path = construct_savedata0_path("sce_sys/safemem", "dat");
     SceInt32 res = 0;
 
-    // Open file when it exist
+    // Open file when it exists
     const auto fd = open_file(emuenv.io, safe_mem_path.c_str(), SCE_O_RDONLY, 0, emuenv.vita_fs_path, export_name);
-    if (fd > 0) {
-        // Read file for set data inside safe mem when it exist
+    if (fd >= 0) {
+        // Read file for set data inside safe mem when it exists
         res = read_file(safe_mem.data(), emuenv.io, fd, SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, export_name);
         close_file(emuenv.io, fd, export_name);
     }
 
     if ((fd < 0) || save) {
-        // When safe mem no exist or in save mode, write it with set buffer inside data
-        const auto fd = create_savedata0_file(emuenv.io, safe_mem_path, emuenv.vita_fs_path, export_name);
-        memcpy(&safe_mem[offset], buf, bufSize);
-        write_file(fd, safe_mem.data(), SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, emuenv.io, export_name);
-        close_file(emuenv.io, fd, export_name);
+        // When safe mem does not exist or in save mode, write it with set buffer inside data
+        const auto write_fd = create_savedata0_file(emuenv.io, safe_mem_path, emuenv.vita_fs_path, export_name);
+        if (write_fd >= 0) {
+            memcpy(&safe_mem[offset], buf, bufSize);
+            write_file(write_fd, safe_mem.data(), SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE, emuenv.io, export_name);
+            close_file(emuenv.io, write_fd, export_name);
+        }
     } else
         memcpy(buf, &safe_mem[offset], bufSize);
 
@@ -744,7 +738,8 @@ static SceInt32 SafeMemory(EmuEnvState &emuenv, void *buf, SceSize bufSize, SceO
 
 EXPORT(SceInt32, sceAppUtilLoadSafeMemory, void *buf, SceSize bufSize, SceOff offset) {
     TRACY_FUNC(sceAppUtilLoadSafeMemory, buf, bufSize, offset);
-    if (!buf || (offset + bufSize > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE))
+    if (!buf || offset < 0 || static_cast<uint64_t>(offset) > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE
+        || bufSize > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE - static_cast<uint64_t>(offset))
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
 
     const auto res = SafeMemory(emuenv, buf, bufSize, offset, export_name, false);
@@ -755,7 +750,8 @@ EXPORT(SceInt32, sceAppUtilLoadSafeMemory, void *buf, SceSize bufSize, SceOff of
 
 EXPORT(SceInt32, sceAppUtilSaveSafeMemory, const void *buf, SceSize bufSize, SceOff offset) {
     TRACY_FUNC(sceAppUtilSaveSafeMemory, buf, bufSize, offset);
-    if (!buf || (offset + bufSize > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE))
+    if (!buf || offset < 0 || static_cast<uint64_t>(offset) > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE
+        || bufSize > SCE_APPUTIL_SAFEMEMORY_MEMORY_SIZE - static_cast<uint64_t>(offset))
         return RET_ERROR(SCE_APPUTIL_ERROR_PARAMETER);
 
     SafeMemory(emuenv, const_cast<void *>(buf), bufSize, offset, export_name, true);

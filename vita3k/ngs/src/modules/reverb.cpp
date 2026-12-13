@@ -28,7 +28,7 @@ bool ReverbModule::process(KernelState &kern, const MemState &mem, const SceUID 
         }
     }
 
-    if (!data.parent->inputs.inputs.empty())
+    if (!data.parent->inputs.inputs.empty() && data.hw_state().has_sw_input)
         data.parent->products[0].data = data.parent->inputs.inputs[0].data();
 
     return false;

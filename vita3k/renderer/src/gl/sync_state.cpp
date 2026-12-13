@@ -208,8 +208,8 @@ void sync_clipping(const GLState &state, GLContext &context) {
 }
 
 void sync_cull(const GxmRecordState &state) {
-    // Culling.
-    switch (state.cull_mode) {
+    // Culling is bypassed when the viewport transform is disabled.
+    switch (state.viewport_flat ? SCE_GXM_CULL_NONE : state.cull_mode) {
     case SCE_GXM_CULL_CCW:
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
@@ -384,7 +384,11 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         std::uint16_t width = static_cast<std::uint16_t>(gxm::get_width(texture));
         std::uint16_t height = static_cast<std::uint16_t>(gxm::get_height(texture));
 
-        if (renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+        // Surface-cache textures are GL_TEXTURE_2D and cannot be bound to cube samplers.
+        const bool texture_is_cube = texture.texture_type() == SCE_GXM_TEXTURE_CUBE
+            || texture.texture_type() == SCE_GXM_TEXTURE_CUBE_ARBITRARY;
+
+        if (!texture_is_cube && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
             std::uint32_t stride_in_pixels = width;
 
             switch (texture.texture_type()) {
@@ -415,7 +419,7 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         }
 
         // Try to retrieve S24D8 texture
-        if (!texture_as_surface) {
+        if (!texture_as_surface && !texture_is_cube) {
             SceGxmDepthStencilSurface lookup_temp;
             lookup_temp.depth_data = data_addr;
             lookup_temp.stencil_data.reset();
@@ -662,7 +666,8 @@ void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &stat
         // this is only supported for regformated attribute for now
         uint32_t array_size = 1;
         uint32_t array_element_size = 0;
-        uint8_t component_count = attribute.componentCount;
+        SceGxmAttributeFormat attribute_format = attribute.format;
+        uint32_t component_count = attribute.componentCount;
 
         if (info.regformat) {
             component_count = info.component_count;
@@ -670,15 +675,18 @@ void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &stat
             case SCE_GXM_PARAMETER_TYPE_U8:
             case SCE_GXM_PARAMETER_TYPE_S8:
             case SCE_GXM_PARAMETER_TYPE_C10:
+                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_U8;
                 type = GL_UNSIGNED_BYTE;
                 break;
             case SCE_GXM_PARAMETER_TYPE_U16:
             case SCE_GXM_PARAMETER_TYPE_S16:
             case SCE_GXM_PARAMETER_TYPE_F16:
+                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_U16;
                 type = GL_UNSIGNED_SHORT;
                 break;
             default:
                 // U32 format
+                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED;
                 type = GL_UNSIGNED_INT;
                 break;
             }
@@ -691,7 +699,7 @@ void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &stat
             if (component_count > 4) {
                 // a matrix is used as an attribute, pack everything into an array of vec4
                 array_size = (component_count + 3) / 4;
-                array_element_size = 4 * gxm::attribute_format_size(attribute.format);
+                array_element_size = 4 * gxm::attribute_format_size(attribute_format);
                 component_count = 4;
             }
         } else {

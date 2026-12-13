@@ -30,6 +30,7 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -37,12 +38,35 @@
 namespace overlay {
 
 fontmgr *fontmgr::m_instance = nullptr;
+std::mutex fontmgr::s_mutex;
 std::vector<std::string> fontmgr::s_system_font_dirs;
 std::string fontmgr::s_firmware_font_dir;
 int fontmgr::s_system_lang = 0;
 
-static bool file_exists(const std::string &path) {
-    return fs::exists(fs::path(path));
+static std::mutex s_files_mutex;
+// the last used first; null: there is no such file
+static std::vector<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>> s_files;
+
+std::shared_ptr<const std::vector<uint8_t>> fontmgr::read_file(const std::string &path) {
+    std::lock_guard lock(s_files_mutex);
+    auto it = std::ranges::find(s_files, path, [](const auto &file) { return file.first; });
+    if (it == s_files.end()) {
+        auto bytes = std::make_shared<std::vector<uint8_t>>();
+        if (!fs_utils::read_data(fs::path(path), *bytes) || bytes->empty())
+            bytes.reset();
+        s_files.emplace_back(path, std::move(bytes));
+        it = s_files.end() - 1;
+    }
+    std::rotate(s_files.begin(), it, it + 1);
+    const auto file = s_files.front().second;
+    size_t kept = 0;
+    std::erase_if(s_files, [&](const auto &entry) { return entry.second && ++kept > 2; });
+    return file;
+}
+
+void fontmgr::forget_files() {
+    std::lock_guard lock(s_files_mutex);
+    s_files.clear();
 }
 
 void codepage::initialize_glyphs(char32_t codepage_id, float font_size, const std::vector<uint8_t> &ttf_data, int font_index) {
@@ -173,6 +197,10 @@ glyph_load_setup font::get_glyph_files(language_class class_) const {
             result.font_names.push_back(font_name);
         }
         result.font_names.emplace_back(bold ? "ltn4.pvf" : "ltn0.pvf");
+#ifdef __SWITCH__
+        // The console's own fonts, written out by the Switch frontend.
+        result.font_names.emplace_back("switch_standard.ttf");
+#endif
         // System fonts
         result.font_names.emplace_back("Arial.ttf");
         result.font_names.emplace_back("arial.ttf");
@@ -209,6 +237,11 @@ glyph_load_setup font::get_glyph_files(language_class class_) const {
         } else {
             result.font_names.emplace_back("cn0.pvf");
         }
+#ifdef __SWITCH__
+        result.font_names.emplace_back("switch_standard.ttf");
+        result.font_names.emplace_back("switch_chinese_simplified.ttf");
+        result.font_names.emplace_back("switch_chinese_traditional.ttf");
+#endif
 
         // Known system fonts
         result.font_names.emplace_back("Yu Gothic.ttf");
@@ -240,6 +273,9 @@ glyph_load_setup font::get_glyph_files(language_class class_) const {
             result.font_names.emplace_back("kr2.pvf");
         }
         result.font_names.emplace_back("kr0.pvf");
+#ifdef __SWITCH__
+        result.font_names.emplace_back("switch_korean.ttf");
+#endif
 
         // Known system fonts
         result.font_names.emplace_back("Malgun Gothic.ttf");
@@ -260,31 +296,32 @@ glyph_load_setup font::get_glyph_files(language_class class_) const {
     return result;
 }
 
-codepage *font::initialize_codepage(char32_t c) {
+std::unique_ptr<codepage> font::make_codepage(char32_t c) const {
     const auto codepage_id = get_page_id(c);
     const auto class_ = classify(codepage_id);
     const auto fs_settings = get_glyph_files(class_);
 
-    std::vector<uint8_t> bytes;
-    std::vector<uint8_t> fallback_bytes;
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    std::shared_ptr<const std::vector<uint8_t>> fallback_bytes;
     std::string fallback_file;
     int found_font_index = 0;
     int fallback_font_index = 0;
     bool font_found = false;
 
     const auto try_load_font = [&](const std::string &file_path) -> bool {
-        if (!fs_utils::read_data(fs::path(file_path), bytes))
+        bytes = fontmgr::read_file(file_path);
+        if (!bytes)
             return false;
 
         // Try all font indices in the file
-        const int num_fonts = stbtt_GetNumberOfFonts(bytes.data());
+        const int num_fonts = stbtt_GetNumberOfFonts(bytes->data());
         const int max_indices = (num_fonts > 0) ? num_fonts : 1;
         for (int fi = 0; fi < max_indices; fi++) {
             stbtt_fontinfo info;
-            const int offset = stbtt_GetFontOffsetForIndex(bytes.data(), fi);
+            const int offset = stbtt_GetFontOffsetForIndex(bytes->data(), fi);
             if (offset < 0)
                 break;
-            if (stbtt_InitFont(&info, bytes.data(), offset) != 0) {
+            if (stbtt_InitFont(&info, bytes->data(), offset) != 0) {
                 if (stbtt_FindGlyphIndex(&info, c) != 0) {
                     font_found = true;
                     found_font_index = fi;
@@ -294,12 +331,12 @@ codepage *font::initialize_codepage(char32_t c) {
         }
 
         if (!font_found) {
-            if (fallback_bytes.empty()) {
+            if (!fallback_bytes) {
                 fallback_bytes = std::move(bytes);
                 fallback_file = file_path;
                 fallback_font_index = 0;
             }
-            bytes.clear();
+            bytes.reset();
         } else {
             LOG_DEBUG("Overlay font: loaded '{}' (index {}) for character 0x{:x} (codepage {})",
                 file_path, found_font_index, static_cast<uint32_t>(c), static_cast<uint32_t>(get_page_id(c)));
@@ -309,8 +346,8 @@ codepage *font::initialize_codepage(char32_t c) {
     };
 
     for (const std::string &font_file : fs_settings.font_names) {
-        if (file_exists(font_file)) {
-            // Check for absolute paths or fonts in the working directory
+        // Check for absolute paths or fonts in the working directory
+        if (fontmgr::read_file(font_file)) {
             if (try_load_font(font_file)) {
                 break;
             }
@@ -330,10 +367,8 @@ codepage *font::initialize_codepage(char32_t c) {
 
         for (const auto &font_dir : fs_settings.lookup_font_dirs) {
             const std::string file_path = font_dir + file_name;
-            if (file_exists(file_path)) {
-                if (try_load_font(file_path)) {
-                    break;
-                }
+            if (try_load_font(file_path)) {
+                break;
             }
         }
 
@@ -343,20 +378,16 @@ codepage *font::initialize_codepage(char32_t c) {
     }
 
     if (!font_found) {
-        if (fallback_bytes.empty()) {
+        if (!fallback_bytes) {
             LOG_ERROR("Failed to initialize font for character 0x{:x} on codepage {}. No suitable font file found.",
                 static_cast<uint32_t>(c), static_cast<uint32_t>(codepage_id));
 
             // Create a safe empty codepage with zeroed glyph data
-            codepage_cache.page = nullptr;
             auto page = std::make_unique<codepage>();
             page->pack_info.resize(codepage::char_count);
             page->glyph_data.resize(codepage::bitmap_width * codepage::bitmap_height, 0);
             page->glyph_base = codepage_id * 256;
-            page->sampler_z = static_cast<float>(m_glyph_map.size());
-            auto ret = page.get();
-            m_glyph_map.emplace_back(codepage_id, std::move(page));
-            return ret;
+            return page;
         }
 
         LOG_WARN("Font for character 0x{:x} on codepage {} not found in preferred fonts. Falling back to '{}'",
@@ -365,21 +396,18 @@ codepage *font::initialize_codepage(char32_t c) {
         found_font_index = fallback_font_index;
     }
 
-    codepage_cache.page = nullptr;
     auto page = std::make_unique<codepage>();
-    page->initialize_glyphs(codepage_id, size_px, bytes, found_font_index);
-    page->sampler_z = static_cast<float>(m_glyph_map.size());
+    page->initialize_glyphs(codepage_id, size_px, *bytes, found_font_index);
+    return page;
+}
 
-    auto ret = page.get();
-    m_glyph_map.emplace_back(codepage_id, std::move(page));
-
-    if (codepage_id == 0) {
-        // Latin-1:
-        float unused;
-        get_char('m', em_size, unused);
+codepage *font::find_codepage(char32_t codepage_id) {
+    if (codepage_cache.codepage_id != codepage_id || !codepage_cache.page) {
+        const auto it = std::ranges::find(m_glyph_map, codepage_id, [](const auto &entry) { return entry.first; });
+        codepage_cache.codepage_id = codepage_id;
+        codepage_cache.page = it == m_glyph_map.end() ? nullptr : it->second.get();
     }
-
-    return ret;
+    return codepage_cache.page;
 }
 
 stbtt_aligned_quad font::get_char(char32_t c, float &x_advance, float &y_advance) {
@@ -387,26 +415,31 @@ stbtt_aligned_quad font::get_char(char32_t c, float &x_advance, float &y_advance
         return {};
 
     const auto page_id = get_page_id(c);
-
-    if (codepage_cache.codepage_id == page_id && codepage_cache.page) [[likely]] {
-        return codepage_cache.page->get_char(c, x_advance, y_advance);
-    } else {
-        codepage_cache.codepage_id = page_id;
-        codepage_cache.page = nullptr;
-
-        for (const auto &e : m_glyph_map) {
-            if (e.first == page_id) {
-                codepage_cache.page = e.second.get();
-                break;
-            }
-        }
-
-        if (!codepage_cache.page) [[unlikely]] {
-            codepage_cache.page = initialize_codepage(c);
-        }
-
-        return codepage_cache.page->get_char(c, x_advance, y_advance);
+    codepage *page = nullptr;
+    {
+        std::lock_guard lock(m_mutex);
+        page = find_codepage(page_id);
     }
+
+    if (!page) [[unlikely]] {
+        // made without the lock, as it takes a while
+        auto made = make_codepage(c);
+        std::lock_guard lock(m_mutex);
+        page = find_codepage(page_id);
+        if (!page) {
+            made->sampler_z = static_cast<float>(m_glyph_map.size());
+            if (page_id == 0) {
+                // Latin-1:
+                float unused = 0.f, advance = 0.f;
+                made->get_char('m', advance, unused);
+                em_size = advance;
+            }
+            codepage_cache.page = page = made.get();
+            m_glyph_map.emplace_back(page_id, std::move(made));
+        }
+    }
+
+    return page->get_char(c, x_advance, y_advance);
 }
 
 std::vector<vertex> font::render_text_ex(float &x_advance, float &y_advance, const char32_t *text, size_t char_limit, uint16_t max_width, bool wrap) {
@@ -504,22 +537,6 @@ std::pair<float, float> font::get_char_offset(const char32_t *text, size_t max_l
     float loc_x, loc_y;
     render_text_ex(loc_x, loc_y, text, max_length, max_width, wrap);
     return { loc_x, loc_y };
-}
-
-const std::vector<uint8_t> &font::get_glyph_data() const {
-    constexpr uint32_t page_size = codepage::bitmap_width * codepage::bitmap_height;
-    const auto size = page_size * m_glyph_map.size();
-
-    static thread_local std::vector<uint8_t> bytes;
-    bytes.resize(size);
-
-    uint8_t *data = bytes.data();
-
-    for (const auto &e : m_glyph_map) {
-        std::memcpy(data, e.second->glyph_data.data(), page_size);
-        data += page_size;
-    }
-    return bytes;
 }
 
 } // namespace overlay

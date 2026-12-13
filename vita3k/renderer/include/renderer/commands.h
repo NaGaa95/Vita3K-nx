@@ -19,7 +19,9 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <type_traits>
 #include <vector>
 
 namespace renderer {
@@ -135,7 +137,9 @@ struct CommandHelper {
             return false;
         }
 
-        *(T *)(cmd->data + point) = val;
+        // The data is packed (a bool can precede a float), and a misaligned
+        // floating-point store faults on 32-bit ARM: copy bytes.
+        std::memcpy(cmd->data + point, &val, sizeof(T));
         point += sizeof(T);
 
         return true;
@@ -148,10 +152,11 @@ struct CommandHelper {
             assert(false);
         }
 
-        T *data = (T *)(cmd->data + point);
+        std::remove_cv_t<T> data;
+        std::memcpy(&data, cmd->data + point, sizeof(T));
         point += sizeof(T);
 
-        return *data;
+        return data;
     }
 
     void complete(const int code) {

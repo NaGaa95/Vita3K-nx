@@ -26,6 +26,8 @@
 
 #include <switch.h>
 
+#include <arm_neon.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -59,35 +61,123 @@ static void record_draw_rect(DKContext &context) {
     context.draw_rect_y0 = std::min(context.draw_rect_y0, y0);
     context.draw_rect_x1 = std::max(context.draw_rect_x1, x1);
     context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
+
+    const uint32_t max_pixels = context.state.surface_sync_max_pixels.load(std::memory_order_relaxed);
+    const float scale = context.state.res_multiplier * context.state.res_multiplier;
+    if (max_pixels && static_cast<float>(x1 - x0) * static_cast<float>(y1 - y0) <= static_cast<float>(max_pixels) * scale) {
+        context.small_draw_x0 = std::min(context.small_draw_x0, x0);
+        context.small_draw_y0 = std::min(context.small_draw_y0, y0);
+        context.small_draw_x1 = std::max(context.small_draw_x1, x1);
+        context.small_draw_y1 = std::max(context.small_draw_y1, y1);
+    }
+}
+
+// The copy of a read-only buffer that an earlier draw of the scene made, if it is still there.
+static bool reuse_storage_copy(DKContext &context, const Address address, const uint32_t size, DkBufExtents &extents) {
+    DKState &state = context.state;
+    const Ring &ring = state.rings[RING_VERTEX];
+    const DKContext::StorageCopy &last = context.storage_copies[(address >> 4) % context.storage_copies.size()];
+    if (last.address != address || last.size < size
+        || last.scene_timestamp != context.scene_timestamp
+        || last.submission_head != state.submission_head
+        || last.generation != context.storage_copy_generation
+        || ring.get_head() - last.ring_position > ring.size() / 2)
+        return false;
+
+    // It is data of this draw too: a submission made to free room, while the draw is prepared, must not release it.
+    state.hold_draw_data();
+    state.held_ring_heads[RING_VERTEX] = std::min(state.held_ring_heads[RING_VERTEX], last.ring_position);
+    extents = { last.copy, last.size };
+    return true;
 }
 
 // read and written in place when its memory is imported
 static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, uint32_t size, Ptr<uint8_t> data) {
     DKState &state = context.state;
-    size = std::min<uint32_t>(size, program.uniform_buffer_sizes.at(block_num) * 4);
-    DkBufExtents extents = state.get_mapping_from(data.address());
-    if (extents.size)
+    const uint32_t declared = program.uniform_buffer_sizes.at(block_num) * 4;
+    uint32_t read_size = program.uniform_read_sizes.at(block_num);
+    if (read_size == 0 && program.uniform_buffer_sizes.at(block_num) >= SCE_GXM_MAX_UB_IN_FLOAT_UNIT) {
+        // Unknown-size / unbounded memory buffers (such as gSkinningMatrices, g_mSkinTransforms,
+        // or stripped shaders) are skipped by get_uniform_read_sizes so Vulkan binds their whole
+        // mapping; expose at least 16 KiB (256 4x4 bone matrices) here, clamped below to the
+        // mapped region or contiguous valid guest pages.
+        read_size = std::max<uint32_t>(declared, KiB(16));
+    }
+    size = std::max<uint32_t>(std::min<uint32_t>(size, declared), read_size);
+    if (!program.buffer_store) {
+        if (const DkBufExtents surface_extents = state.surface_cache.retrieve_color_surface_as_buffer(data.address(), size); surface_extents.size) {
+            (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = surface_extents;
+            context.has_storage = true;
+            return;
+        }
+        if (DkBufExtents copied{}; reuse_storage_copy(context, data.address(), size, copied)) {
+            (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = copied;
+            context.has_storage = true;
+            return;
+        }
+    }
+    DkBufExtents extents = state.get_mapping_from(data.address(), size);
+    if (extents.size) {
         size = std::min(size, extents.size);
+    } else if (!is_valid_addr_range_size(mem, data.address(), size)) {
+        // An indexed memory buffer may sit near the end of an unmapped allocation:
+        // clamp to the contiguous valid guest pages starting at data.address().
+        const uint64_t addr = data.address();
+        uint32_t valid = 0;
+        if (is_valid_addr(mem, static_cast<Address>(addr))) {
+            const uint64_t first_page_end = (addr & ~uint64_t{ 0xFFF }) + KiB(4);
+            valid = static_cast<uint32_t>(std::min<uint64_t>(size, first_page_end - addr));
+            while (valid < size && addr + valid < 0x100000000ULL && is_valid_addr(mem, static_cast<Address>(addr + valid))) {
+                valid = static_cast<uint32_t>(std::min<uint64_t>(size, static_cast<uint64_t>(valid) + KiB(4)));
+            }
+        }
+        size = valid;
+    }
     if (size == 0 || !is_valid_addr_range_size(mem, data.address(), size))
         return;
 
     if (extents.size) {
+#ifdef VITA3K_IDENTITY_MEMORY
+        if (!program.buffer_store && size <= state.rings[RING_VERTEX].size() / 4
+            && !state.guest_mirror.is_current(data.address(), size)
+            && state.guest_mirror.is_hot(data.address(), size)) {
+            extents = {};
+        } else {
+            state.clean_guest_range(data.get(mem), size);
+            if (program.buffer_store)
+                state.guest_mirror.keep_gpu_writes(data.address(), size);
+        }
+#else
         // a later write-back of the cache must not undo what the program stores
         if (program.buffer_store)
             armDCacheFlush(data.get(mem), size);
         else
             state.clean_guest_range(data.get(mem), size);
-    } else {
+#endif
+    }
+    if (program.buffer_store)
+        context.storage_copy_generation++;
+    if (!extents.size) {
         if (program.buffer_store)
             LOG_ERROR_ONCE("A program stores to memory that is not mapped for the GPU, which is lost");
-        state.hold_draw_data();
-        uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
-        if (!copy)
-            return;
-        memcpy(copy, data.get(mem), size);
-        extents.size = size;
+        // the size can be lower than the one asked for above
+        if (program.buffer_store || !reuse_storage_copy(context, data.address(), size, extents)) {
+            state.hold_draw_data();
+            const uint64_t ring_position = state.rings[RING_VERTEX].get_head();
+            uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
+            if (!copy)
+                return;
+            memcpy(copy, data.get(mem), size);
+            extents.size = size;
+            // the allocation can have submitted what was recorded
+            if (!program.buffer_store) {
+                DKContext::StorageCopy &last = context.storage_copies[(data.address() >> 4) % context.storage_copies.size()];
+                last = { data.address(), size, context.scene_timestamp, state.submission_head, context.storage_copy_generation, ring_position, extents.addr };
+            }
+        }
     }
     (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = extents;
+    context.has_storage = true;
 }
 
 void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data) {
@@ -97,7 +187,8 @@ void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *
     size_t wanted = program->max_total_uniform_buffer_storage * 4;
     uint32_t buffer_size = program->uniform_buffer_sizes.at(block_num) * 4;
     if (const auto &layout = program->deko3d_buffers; layout.storage) {
-        set_storage_buffer(context, mem, *program, vertex_shader, block_num, size, data);
+        if (layout.storage_mask & (1u << block_num))
+            set_storage_buffer(context, mem, *program, vertex_shader, block_num, size, data);
         // the block only holds what the program loads into registers
         if (layout.block_sizes[block_num] == 0)
             return;
@@ -134,25 +225,55 @@ static void finish_draw(DKContext &context) {
     }
     context.vertex_uniform_data = nullptr;
     context.fragment_uniform_data = nullptr;
-    context.vertex_storage.fill({});
-    context.fragment_storage.fill({});
+    if (context.has_storage) {
+        context.vertex_storage.fill({});
+        context.fragment_storage.fill({});
+        context.has_storage = false;
+    }
     context.state.release_draw_data();
 }
 
-static uint32_t max_index_of(const void *indices, size_t count, SceGxmIndexFormat format) {
-    uint32_t max_index = 0;
+// the lowest and the highest index of a draw
+struct IndexRange {
+    uint32_t lowest = 0;
+    uint32_t highest = 0;
+};
+
+static IndexRange index_range_of(const void *indices, size_t count, SceGxmIndexFormat format) {
+    if (count == 0)
+        return {};
     if (format == SCE_GXM_INDEX_FORMAT_U16) {
         const uint16_t *data = static_cast<const uint16_t *>(indices);
-        uint16_t max16 = 0;
-        for (size_t i = 0; i < count; i++)
+        uint16x8_t lowest = vdupq_n_u16(UINT16_MAX);
+        uint16x8_t highest = vdupq_n_u16(0);
+        size_t i = 0;
+        for (; i + 8 <= count; i += 8) {
+            const uint16x8_t values = vld1q_u16(data + i);
+            lowest = vminq_u16(lowest, values);
+            highest = vmaxq_u16(highest, values);
+        }
+        uint16x4_t low_half = vmin_u16(vget_low_u16(lowest), vget_high_u16(lowest));
+        low_half = vpmin_u16(low_half, low_half);
+        low_half = vpmin_u16(low_half, low_half);
+        uint16x4_t high_half = vmax_u16(vget_low_u16(highest), vget_high_u16(highest));
+        high_half = vpmax_u16(high_half, high_half);
+        high_half = vpmax_u16(high_half, high_half);
+        uint16_t min16 = vget_lane_u16(low_half, 0);
+        uint16_t max16 = vget_lane_u16(high_half, 0);
+        for (; i < count; i++) {
+            min16 = std::min(min16, data[i]);
             max16 = std::max(max16, data[i]);
-        max_index = max16;
-    } else {
-        const uint32_t *data = static_cast<const uint32_t *>(indices);
-        for (size_t i = 0; i < count; i++)
-            max_index = std::max(max_index, data[i]);
+        }
+        return { min16, max16 };
     }
-    return max_index;
+
+    const uint32_t *data = static_cast<const uint32_t *>(indices);
+    IndexRange range{ UINT32_MAX, 0 };
+    for (size_t i = 0; i < count; i++) {
+        range.lowest = std::min(range.lowest, data[i]);
+        range.highest = std::max(range.highest, data[i]);
+    }
+    return range;
 }
 
 #ifndef __SWITCH2__
@@ -254,6 +375,7 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     vert_ublock.z_offset = record.z_offset;
     vert_ublock.z_scale = record.z_scale;
     vert_ublock.point_scale = pixel_scale;
+    vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(record) ? 1.0f : 0.0f;
     vert_ublock.screen_width = context.render_target->width / state.res_multiplier;
     vert_ublock.screen_height = context.render_target->height / state.res_multiplier;
 
@@ -273,7 +395,11 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     frag_ublock.iterator_written_mask = static_cast<float>(vert_render_data->varying_location_mask);
     frag_ublock.use_raw_image = 0.0f;
     frag_ublock.res_multiplier = pixel_scale;
-    frag_ublock.surface_lod = std::log2(state.res_multiplier);
+    if (context.lod_res_multiplier != state.res_multiplier) {
+        context.lod_res_multiplier = state.res_multiplier;
+        context.surface_lod = std::log2(context.lod_res_multiplier);
+    }
+    frag_ublock.surface_lod = context.surface_lod;
 
     frag_ublock.cast_sampler_mask = static_cast<float>(context.curr_frag_ublock.cast_sampler_bits);
     frag_ublock.cast_phase_mask = static_cast<float>(context.curr_frag_ublock.cast_phase_bits);
@@ -325,9 +451,20 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     void *const indices_ptr = indices.get(mem);
 
     index_address = state.get_matching_mapping(indices.address(), index_bytes);
-    if (index_address) {
+#ifdef VITA3K_IDENTITY_MEMORY
+    if (index_address && !state.guest_mirror.is_current(indices.address(), index_bytes)) {
+        // Frequently rewritten pages are copied into the GPU-fenced ring so a later
+        // frame cannot overwrite indices that an in-flight GPU frame is still reading.
+        if (index_bytes <= state.rings[RING_INDEX].size() / 4 && state.guest_mirror.is_hot(indices.address(), index_bytes))
+            index_address = 0;
+        else
+            state.clean_guest_range(indices_ptr, index_bytes);
+    }
+#else
+    if (index_address)
         state.clean_guest_range(indices_ptr, index_bytes);
-    } else {
+#endif
+    if (!index_address) {
         uint8_t *const copy = state.rings[RING_INDEX].allocate(index_bytes, index_address);
         if (!copy)
             return false;
@@ -335,8 +472,9 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     }
 
     const VertexInput &input = pipeline.input;
+    uint32_t min_vertex = 0;
     uint32_t max_vertex = 0;
-    bool has_max_vertex = false;
+    bool has_vertex_range = false;
 
     std::array<DkBufExtents, DK_MAX_VERTEX_BUFFERS> extents{};
     for (uint32_t buffer = 0; buffer < input.buffer_count; buffer++) {
@@ -347,10 +485,13 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
 
         const SceGxmVertexStream &gxm_stream = gxm_vertex_program.streams[stream_index];
         const bool instanced = gxm::is_stream_instancing(SceGxmIndexSource(gxm_stream.indexSource));
-        if (!instanced && gxm_stream.stride != 0 && !has_max_vertex) {
+        const bool indexed = !instanced && gxm_stream.stride != 0;
+        if (indexed && !has_vertex_range) {
             // the vertices are fetched at index + base_vertex
-            max_vertex = max_index_of(indices_ptr, count, format) + static_cast<uint32_t>(std::max(base_vertex, 0));
-            has_max_vertex = true;
+            const IndexRange range = index_range_of(indices_ptr, count, format);
+            min_vertex = static_cast<uint32_t>(std::max<int64_t>(int64_t{ range.lowest } + base_vertex, 0));
+            max_vertex = range.highest + static_cast<uint32_t>(std::max(base_vertex, 0));
+            has_vertex_range = true;
         }
         const uint64_t records = gxm_stream.stride == 0 ? 1 : instanced ? instance_count
                                                                         : uint64_t(max_vertex) + 1;
@@ -363,14 +504,37 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         }
 
         const uint32_t size = static_cast<uint32_t>(needed);
+        // Many draws share one buffer, each with its own vertices. Only those of the draw are brought up to date or
+        // copied: a draw would otherwise copy the buffer from its start when a page of it is written to often.
+        const uint32_t first = (indexed && record_size != 0) ? min_vertex * gxm_stream.stride : 0;
+        const Address read_base = base + first;
+        const uint32_t read_size = size - first;
+        Ring &ring = state.rings[RING_VERTEX];
         DkGpuAddr address = state.get_matching_mapping(base, size);
-        if (address) {
-            state.clean_guest_range(Ptr<uint8_t>(base).get(mem), size);
-        } else {
-            uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, address);
+#ifdef VITA3K_IDENTITY_MEMORY
+        if (address && !state.guest_mirror.is_current(read_base, read_size)) {
+            if (size <= ring.size() / 4 && state.guest_mirror.is_hot(read_base, read_size))
+                address = 0;
+            else
+                state.clean_guest_range(Ptr<uint8_t>(read_base).get(mem), read_size);
+        }
+#else
+        if (address)
+            state.clean_guest_range(Ptr<uint8_t>(read_base).get(mem), read_size);
+#endif
+        if (!address) {
+            // The buffer is bound where vertex 0 would be, and that address has to be in the ring too. The game can
+            // write other indices at any time: a vertex below the first one must not be outside the memory of the GPU.
+            const uint32_t skipped = (uint64_t{ size } + ring.alignment <= ring.size()) ? first : 0;
+            const Address copy_base = base + skipped;
+            const uint32_t copy_size = size - skipped;
+            // at the same place in a line of the ring as in guest memory
+            const uint32_t lead = copy_base % ring.alignment;
+            uint8_t *const copy = ring.allocate(lead + copy_size, address, skipped - std::min(skipped, lead));
             if (!copy)
                 return false;
-            memcpy(copy, Ptr<const uint8_t>(base).get(mem), size);
+            memcpy(copy + lead, Ptr<const uint8_t>(copy_base).get(mem), copy_size);
+            address = address + lead - skipped;
         }
         extents[buffer] = { address, size };
     }
@@ -472,6 +636,7 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     if (instance_count) {
         record_draw_rect(context);
         context.scene_has_unsynced_color_draw = true;
+        context.draw_sequence++;
         if (record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED)
             context.scene_wrote_depth = true;
     }

@@ -19,6 +19,10 @@
 
 #include <net/types.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
@@ -35,6 +39,7 @@ using socklen_t = int;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -71,19 +76,30 @@ struct Socket {
 
 // udp, tcp
 struct PosixSocket : public Socket {
+#ifdef _WIN32
+    static constexpr abs_socket invalid_socket = INVALID_SOCKET;
+#else
+    static constexpr abs_socket invalid_socket = -1;
+#endif
     abs_socket sock;
 
     int sockopt_so_reuseport = 0;
     int sockopt_so_usecrypto = 0;
     int sockopt_so_usesignature = 0;
     int sockopt_so_tppolicy = 0;
-    int sockopt_so_nbio = 0;
+    std::atomic<int> sockopt_so_nbio{ 0 };
+    std::atomic<int> sockopt_so_rcvtimeo_us{ 0 };
+    std::atomic<int> sockopt_so_sndtimeo_us{ 0 };
     int sockopt_ip_ttlchk = 0;
     int sockopt_ip_maxttl = 0;
     int sockopt_tcp_mss_to_advertise = 0;
 
-    int abort_flags = 0;
-    bool is_aborted = false;
+    std::atomic<int> abort_flags{ 0 };
+    std::atomic<bool> is_aborted{ false };
+    std::atomic<bool> is_closed{ false };
+    std::atomic<int> in_flight{ 0 };
+    std::mutex close_mutex;
+    std::condition_variable close_cv;
 
     explicit PosixSocket(int domain, int type, int protocol)
         : Socket(domain, type, protocol)
@@ -94,6 +110,7 @@ struct PosixSocket : public Socket {
         , sock(sock) {}
 
     static int translate_return_value(int retval);
+    int wait_ready(bool for_read, int timeout_us, int abort_mask);
 
     int abort(int flags) override;
     int close() override;

@@ -20,6 +20,8 @@
 #include <audio/state.h>
 #include <kernel/state.h>
 #include <kernel/thread/thread_state.h>
+#include <ngs/hw_mixer.h>
+#include <ngs/state.h>
 #include <util/lock_and_find.h>
 #include <util/tracy.h>
 
@@ -234,6 +236,12 @@ EXPORT(int, sceAudioOutOutput, int port, const void *buf) {
     if (!thread)
         return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_PORT);
     const ThreadState::HostWait waiting(*thread);
+    if (emuenv.ngs.hw_mixer) {
+        ngs::note_audio_out_output(emuenv.ngs,
+            { prt.get(), prt->mode == SCE_AUDIO_OUT_MODE_MONO ? 1 : 2, prt->freq, prt->len,
+                prt->mix_volume.load(std::memory_order_relaxed), emuenv.audio.get_port_queued_us(*prt) },
+            buf, static_cast<uint32_t>(prt->len_bytes));
+    }
     emuenv.audio.audio_output(*prt, buf);
     return prt->len;
 }
@@ -264,10 +272,18 @@ EXPORT(int, sceAudioOutOpenExtPort) {
 
 EXPORT(int, sceAudioOutReleasePort, int port) {
     TRACY_FUNC(sceAudioOutReleasePort, port);
-    const std::lock_guard<std::mutex> guard(emuenv.audio.mutex);
-    if (!emuenv.audio.out_ports.erase(port)) {
-        return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_PORT);
+    AudioOutPortPtr released;
+    {
+        const std::lock_guard<std::mutex> guard(emuenv.audio.mutex);
+        const auto it = emuenv.audio.out_ports.find(port);
+        if (it == emuenv.audio.out_ports.end()) {
+            return RET_ERROR(SCE_AUDIO_OUT_ERROR_INVALID_PORT);
+        }
+        released = it->second;
+        emuenv.audio.out_ports.erase(it);
     }
+    if (released && emuenv.ngs.hw_mixer)
+        ngs::note_audio_out_release(emuenv.ngs, released.get());
 
     return 0;
 }
@@ -371,6 +387,8 @@ EXPORT(int, sceAudioOutSetVolume, int port, SceAudioOutChannelFlag ch, int *vol)
     prt->left_channel_volume = left;
     prt->right_channel_volume = right;
     emuenv.audio.set_volume(*prt, volume_level);
+    if (emuenv.ngs.hw_mixer)
+        ngs::note_audio_out_volume(emuenv.ngs, prt.get(), prt->mix_volume.load(std::memory_order_relaxed));
 
     return 0;
 }

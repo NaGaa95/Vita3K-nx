@@ -65,8 +65,9 @@ void perf_overlay::set_position(screen_quadrant quadrant) {
 void perf_overlay::set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps,
     uint32_t max_fps, uint32_t ms_per_frame,
     const float *fps_values, uint32_t fps_values_count,
-    uint32_t fps_offset) {
+    uint32_t fps_offset, uint32_t shown_fps) {
     m_fps = fps;
+    m_shown_fps = shown_fps;
     m_avg_fps = avg_fps;
     m_min_fps = min_fps;
     m_max_fps = max_fps;
@@ -93,20 +94,23 @@ void perf_overlay::set_fps_data(uint32_t fps, uint32_t avg_fps, uint32_t min_fps
 
 void perf_overlay::update_text() {
     std::string text;
+    // "30 → 60" while frame generation adds frames: the game's frame rate, then the frames shown (as
+    // in Spectra)
+    const std::string fps = m_shown_fps > m_fps ? fmt::format("{} \u2192 {}", m_fps, m_shown_fps) : fmt::format("{}", m_fps);
 
     switch (m_detail) {
     case perf_detail_level::minimum:
-        text = fmt::format("FPS: {}", m_fps);
+        text = fmt::format("FPS: {}", fps);
         break;
     case perf_detail_level::low:
-        text = fmt::format("FPS: {} ({} ms)", m_fps, m_ms_per_frame);
+        text = fmt::format("FPS: {} ({} ms)", fps, m_ms_per_frame);
         break;
     case perf_detail_level::medium:
     case perf_detail_level::maximum:
         text = fmt::format("FPS: {} ({} ms)\n"
                            "Avg: {}  Min: {}  Max: {}\n"
                            "RAM: {} MiB",
-            m_fps, m_ms_per_frame,
+            fps, m_ms_per_frame,
             m_avg_fps, m_min_fps, m_max_fps,
             m_ram_used / MiB(1));
         break;

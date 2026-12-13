@@ -123,7 +123,7 @@ void State::update_overlays() {
         perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
             perf_overlay.max_fps, perf_overlay.ms_per_frame,
             perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset);
+            perf_overlay.current_fps_offset, perf_overlay.shown_fps);
     } else {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (perf)
@@ -189,7 +189,7 @@ void State::update_overlays() {
             perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
                 perf_overlay.max_fps, perf_overlay.ms_per_frame,
                 perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-                perf_overlay.current_fps_offset);
+                perf_overlay.current_fps_offset, perf_overlay.shown_fps);
         } else {
             auto perf = overlay_manager->get<overlay::perf_overlay>();
             if (perf)

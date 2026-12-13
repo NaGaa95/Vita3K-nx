@@ -19,6 +19,8 @@ struct RenderVertUniformBlock {
     float z_scale;
     // host pixels for each guest pixel
     float point_scale;
+    // 1 when fragments beyond the far plane must be clipped (see scene.cpp).
+    float far_clip = 0.0f;
 };
 
 // used internally to identify the field by the shader recompiler
@@ -30,7 +32,8 @@ enum VertUniformFieldId : uint32_t {
     VERT_UNIFORM_screen_height,
     VERT_UNIFORM_z_offset,
     VERT_UNIFORM_z_scale,
-    VERT_UNIFORM_point_scale
+    VERT_UNIFORM_point_scale,
+    VERT_UNIFORM_far_clip
 };
 
 struct alignas(16) RenderFragUniformBlock {
@@ -76,7 +79,7 @@ template <typename T>
 struct UniformBlockExtended {
     T base_block;
 
-    uintptr_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
+    uint64_t buffer_addresses[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
     std::pair<int32_t, int32_t> buffer_bounds[SCE_GXM_REAL_MAX_UNIFORM_BUFFER] = {};
     std::pair<float, float> viewport_ratio[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     std::pair<float, float> viewport_offset[SCE_GXM_MAX_TEXTURE_UNITS] = {};
@@ -100,7 +103,7 @@ struct UniformBlockExtended {
         texture_count = new_texture_count;
     }
 
-    void set_buffer_address(int idx, uintptr_t buffer_address) {
+    void set_buffer_address(int idx, uint64_t buffer_address) {
         if (buffer_addresses[idx] != buffer_address) {
             changed = true;
             buffer_addresses[idx] = buffer_address;

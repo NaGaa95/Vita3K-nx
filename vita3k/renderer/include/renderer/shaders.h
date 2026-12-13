@@ -17,11 +17,14 @@
 
 #pragma once
 
+#include <set>
+
 #include <util/fs.h>
 #include <util/hash.h>
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace shader {
@@ -36,14 +39,39 @@ namespace renderer {
 struct ShadersHash;
 struct State;
 
+// The lists beside a game's shaders (hashs-vk.dat, prepared-vk.dat, the pipeline cache)
+// are rewritten while it runs. replace_file writes one whole under "<name>.new", then
+// puts it in the old one's place; list_to_read is the file to read (the ".new" one when
+// the console stopped between the two).
+bool replace_file(const fs::path &path, const std::vector<std::pair<const void *, size_t>> &parts);
+fs::path list_to_read(const fs::path &path);
+
 // Shaders.
 bool get_shaders_cache_hashs(State &renderer);
+bool load_prepared_shaders(State &renderer, const std::string &signature);
+void save_prepared_shaders(State &renderer, const std::string &signature);
+// What preparation has made so far, on file as cut short: a start closed during the
+// step goes on from there next time.
+void save_prepared_checkpoint(State &renderer, const std::string &signature, const std::vector<Sha256Hash> &hashes);
+// Removes what preparation made for this game (prepared-vk.dat and the translations it
+// lists), for a game whose preparation is turned off; returns the removed shaders.
+std::set<Sha256Hash> drop_prepared_shaders(State &renderer);
+// Keeps programs the game translated as it ran for later preparations (programs-seen.dat).
+void remember_programs(const fs::path &dir, const std::vector<const SceGxmProgram *> &programs);
 void save_shaders_cache_hashs(State &renderer, std::vector<ShadersHash> &shaders_cache_hashs);
 std::string load_glsl_shader(const SceGxmProgram &program, const Sha256Hash &hash, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shader_log_path, const std::string &shader_version, bool shader_cache, bool shader_debug_dump);
 // Writes a translation that load_spirv_shader was told not to write itself
-void save_shader_spirv(const fs::path &shader_path, const std::vector<uint32_t> &spirv);
+void save_shader_spirv(const fs::path &shader_path, const std::vector<uint32_t> &spirv, const SceGxmProgram &program);
 std::vector<uint32_t> load_spirv_shader(const SceGxmProgram &program, const Sha256Hash &hash, const FeatureState &features, bool is_vulkan, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shader_log_path, const std::string &shader_version, bool shader_cache, bool shader_debug_dump, bool lookup_cache = true);
 std::string pre_load_shader_glsl(const fs::path &shader_path);
 std::vector<uint32_t> pre_load_shader_spirv(const fs::path &shader_path);
+// Whether the shader cache holds this shader (in the folder's pack, or as an old file).
+bool shader_cache_has(const fs::path &shader_path);
+// At a game's start, before its shader cache is read: a folder of the old one-file-per-
+// shader layout that grew past what FAT32 handles is set aside (<folder>.old).
+void tidy_shader_cache(State &renderer);
+// On the home screen: removes the folders tidy_shader_cache set aside under
+// shaders_root (<game>/<module>.old), a file at a time on a background thread.
+void remove_old_shader_folders(const fs::path &shaders_root);
 
 } // namespace renderer

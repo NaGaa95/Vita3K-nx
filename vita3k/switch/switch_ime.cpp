@@ -25,6 +25,9 @@ namespace ime {
 namespace {
 
 std::atomic<bool> s_show_requested{ false };
+// The Switch keyboard takes at most 500 characters (its result holds 0x7D4 bytes of
+// UTF-16); a game may ask for up to 2048.
+constexpr uint32_t SWITCH_KEYBOARD_MAX_LENGTH = 500;
 
 struct KeyboardSnapshot {
     bool dialog = false;
@@ -61,7 +64,7 @@ bool take_snapshot(EmuEnvState &emuenv, KeyboardSnapshot &snapshot) {
     }
 
     snapshot.max_length = std::clamp<uint32_t>(snapshot.max_length ? snapshot.max_length : 1,
-        1, SCE_IME_MAX_TEXT_LENGTH);
+        1, std::min<uint32_t>(SCE_IME_MAX_TEXT_LENGTH, SWITCH_KEYBOARD_MAX_LENGTH));
     if (snapshot.text.size() > snapshot.max_length)
         snapshot.text.resize(snapshot.max_length);
     return true;
@@ -104,6 +107,18 @@ void cancel_dialog(EmuEnvState &emuenv) {
     emuenv.common_dialog.result = SCE_COMMON_DIALOG_RESULT_USER_CANCELED;
 }
 
+// The keyboard closed without text: the game's dialog ends as cancelled, or its
+// sceIme session gets the close button.
+void close_without_text(EmuEnvState &emuenv, const KeyboardSnapshot &snapshot) {
+    if (snapshot.dialog) {
+        cancel_dialog(emuenv);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(emuenv.ime.mutex);
+    if (emuenv.ime.state)
+        emuenv.ime.events.push_back(SCE_IME_EVENT_PRESS_CLOSE);
+}
+
 } // namespace
 
 void set_keyboard_active(bool active) {
@@ -131,6 +146,8 @@ bool process_pending_request(EmuEnvState &emuenv) {
     Result rc = swkbdCreate(&keyboard, 0);
     if (R_FAILED(rc)) {
         LOG_ERROR("swkbdCreate failed: 0x{:08x}", rc);
+        // Left running, the game's dialog would wait for it forever.
+        close_without_text(emuenv, snapshot);
         return true;
     }
 
@@ -163,16 +180,14 @@ bool process_pending_request(EmuEnvState &emuenv) {
                 emuenv.ime.events.push_back(SCE_IME_EVENT_PRESS_ENTER);
             }
         }
-    } else if (snapshot.dialog) {
-        if (snapshot.cancelable)
-            cancel_dialog(emuenv);
-        else
-            s_show_requested.store(true, std::memory_order_release);
+    } else if (snapshot.dialog && !snapshot.cancelable && rc == MAKERESULT(Module_Libnx, LibnxError_LibAppletBadExit)) {
+        // Closed with B on a dialog the game does not let the player cancel: shown again.
+        // (Any other failure would fail again at once, so the dialog ends instead.)
+        s_show_requested.store(true, std::memory_order_release);
     } else {
-        std::lock_guard<std::mutex> lock(emuenv.ime.mutex);
-        if (emuenv.ime.state) {
-            emuenv.ime.events.push_back(SCE_IME_EVENT_PRESS_CLOSE);
-        }
+        if (rc != MAKERESULT(Module_Libnx, LibnxError_LibAppletBadExit))
+            LOG_ERROR("swkbdShow failed: 0x{:08x}", rc);
+        close_without_text(emuenv, snapshot);
     }
 
     LOG_INFO("Switch software keyboard closed ({})", R_SUCCEEDED(rc) ? "accepted" : "cancelled");

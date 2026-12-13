@@ -86,7 +86,7 @@ struct LsfgNxRuntime {
             .queue = info.queue,
             .getInstanceProcAddr = info.get_instance_proc_addr,
             .pipelineCachePath = std::filesystem::path(
-                "/switch/vita3k/cache/lsfg-vk-pipeline-cache.bin")
+                VITA3K_SWITCH_SD_DIR "cache/lsfg-vk-pipeline-cache.bin")
         };
 
         backend = std::make_unique<lsfgvk::backend::Instance>(

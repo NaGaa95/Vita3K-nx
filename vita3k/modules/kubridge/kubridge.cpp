@@ -33,6 +33,8 @@
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <cstring>
+
 TRACY_MODULE_NAME(kubridge);
 
 // kubridge protection flags
@@ -54,6 +56,67 @@ struct KuKernelMemCommitOpt {
 struct KuKernelExceptionHandlerOpt {
     uint32_t size;
 };
+
+// ---------------------------------------------------------------------------
+// The first kubridge (TheOfficialFloW's), which the homebrew loaders that run
+// Android games' .so files (GTA: SA, Max Payne, Bully and many more) are built
+// with: the loader allocates a read-execute block, copies and patches the code
+// into it with kuKernelCpuUnrestrictedMemcpy and flushes the caches before it
+// runs it.
+
+// The kernel's own sceKernelAllocMemBlock: any block type, and at a chosen
+// address when the options ask for one.
+EXPORT(SceUID, kuKernelAllocMemBlock, const char *name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOptKernel *opt) {
+    TRACY_FUNC(kuKernelAllocMemBlock, name, type, size, opt);
+    return CALL_EXPORT(ksceKernelAllocMemBlock, name, type, size, opt);
+}
+
+// The code in [ptr, ptr + len) is in place and may run.
+EXPORT(void, kuKernelFlushCaches, Ptr<void> ptr, SceSize len) {
+    TRACY_FUNC(kuKernelFlushCaches, ptr, len);
+    if (!ptr || !len)
+        return;
+#ifdef VITA3K_NATIVE_CPU
+    // It becomes code now, in one go (its first run would otherwise make it
+    // code a page at a time).
+    if (!set_guest_code_executable(emuenv.mem, ptr.address(), len))
+        LOG_ERROR("kuKernelFlushCaches: could not make {} (+0x{:X}) executable", log_hex(ptr.address()), len);
+#endif
+    emuenv.kernel.invalidate_jit_cache(ptr.address(), len);
+}
+
+// A copy that may write into code (read-execute memory).
+EXPORT(int, kuKernelCpuUnrestrictedMemcpy, Ptr<void> dst, Ptr<const void> src, SceSize len) {
+    TRACY_FUNC(kuKernelCpuUnrestrictedMemcpy, dst, src, len);
+    if (!len)
+        return 0;
+    if (!dst || !src)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+#ifdef VITA3K_NATIVE_CPU
+    // write_guest_code keeps code that may be running executable throughout.
+    if (!write_guest_code(emuenv.mem, dst.address(), src.get(emuenv.mem), len))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+#else
+    std::memmove(dst.get(emuenv.mem), src.get(emuenv.mem), len);
+#endif
+    emuenv.kernel.invalidate_jit_cache(dst.address(), len);
+    return 0;
+}
+
+// The Vita's bus clock in MHz, as PSVshell and the loaders read it.
+EXPORT(int, kuPowerGetSysClockFrequency) {
+    TRACY_FUNC(kuPowerGetSysClockFrequency);
+    return 222;
+}
+
+// Clocks are the Switch's: nothing to set.
+EXPORT(int, kuPowerSetSysClockFrequency, int freq) {
+    TRACY_FUNC(kuPowerSetSysClockFrequency, freq);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The later kubridge (memory reservation, protection, exception handlers).
 
 // Page fault callback, called from a signal handler. It notes the abort on this host thread's CPU and
 // halts it, so the thread runs the registered abort handler, if any.

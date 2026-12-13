@@ -29,14 +29,25 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <malloc.h>
 
 namespace {
-// Renderer voice budget. Vita titles rarely open more than a handful of output
-// ports simultaneously; 24 is generous while keeping the renderer light.
-constexpr int SWITCH_NUM_VOICES = 24;
+thread_local const SwitchAudioAdapter *tls_batch_adapter = nullptr;
+
+// Renderer voice budget shared between sceAudioOut ports and offloaded NGS voices.
+// Each stereo voice consumes 2 renderer channel slots; 128 channels covers heavy NGS
+// titles (60+ active voices) alongside sceAudioOut ports.
+constexpr int SWITCH_NUM_VOICES = 128;
+// Channels reserved exclusively for sceAudioOut ports (up to 8 stereo ports) so
+// offloaded NGS voices can never starve sceAudioOutOpenPort.
+constexpr int SWITCH_PORT_RESERVED_CHANNELS = 16;
+// Shared NGS PCM16 mempool layout: one static zero block for startup lead-in silence
+// followed by fixed 4 KiB wavebuf slots per NGS voice handle.
+constexpr size_t NGS_ZERO_BLOCK_BYTES = 16384;
+constexpr size_t NGS_WAVEBUF_BYTES = 4096;
 // Wavebuf slots per port. Eight wavebufs give enough queue depth to avoid underruns
 // without adding much latency.
 constexpr int SWITCH_NUM_SLOTS = 8;
@@ -161,6 +172,17 @@ SwitchAudioAdapter::~SwitchAudioAdapter() {
         update_thread.join();
 
     if (initialized) {
+        release_all_voices();
+        {
+            std::lock_guard<std::mutex> lock(driver_mutex);
+            if (ngs_mempool_id >= 0) {
+                audrvMemPoolDetach(&driver, ngs_mempool_id);
+                pending_pool_releases.push_back({ ngs_mempool_id, ngs_pool });
+                ngs_pool = nullptr;
+                ngs_pool_size = 0;
+                ngs_mempool_id = -1;
+            }
+        }
         // Give still-detaching pools a few renderer frames to complete.
         for (int attempt = 0; attempt < 8; attempt++) {
             {
@@ -219,7 +241,19 @@ bool SwitchAudioAdapter::init() {
         return false;
     }
 
-    voice_used.assign(SWITCH_NUM_VOICES, false);
+    voice_used.assign(SWITCH_NUM_VOICES, 0);
+    voice_channels.assign(SWITCH_NUM_VOICES, 0);
+    voice_started.assign(SWITCH_NUM_VOICES, 0);
+    voice_individually_paused.assign(SWITCH_NUM_VOICES, 0);
+    used_channels = 0;
+    active_channels = 0;
+    active_channels_atomic.store(0, std::memory_order_relaxed);
+    system_paused = false;
+    ngs_slots = std::make_unique<NgsVoiceSlot[]>(NGS_MAX_SLOTS);
+    active_slots = 0;
+    active_slots_atomic.store(0, std::memory_order_relaxed);
+    draining_count.store(0, std::memory_order_relaxed);
+    ngs_pool_failed.store(false, std::memory_order_relaxed);
     initialized = true;
     running = true;
     update_thread = std::thread(&SwitchAudioAdapter::update_thread_func, this);
@@ -237,11 +271,16 @@ void SwitchAudioAdapter::update_thread_func() {
         audrenWaitFrame(); // blocks ~5 ms until the next renderer frame
         if (!running.load())
             break;
+        bool reap_draining = false;
         {
             std::lock_guard<std::mutex> lock(driver_mutex);
             audrvUpdate(&driver);
             reap_detached_pools();
+            if (draining_count.load(std::memory_order_relaxed) > 0)
+                reap_draining = has_ready_draining_ngs_locked();
         }
+        if (reap_draining)
+            reap_draining_ngs_voices();
         // A wavebuf may have completed; wake any port waiting for a free slot.
         wait_cond.notify_all();
 #ifdef __SWITCH2__
@@ -250,37 +289,504 @@ void SwitchAudioAdapter::update_thread_func() {
     }
 }
 
-int SwitchAudioAdapter::alloc_voice() {
-    std::lock_guard<std::mutex> lock(voice_mutex);
+int SwitchAudioAdapter::alloc_voice_locked(int channels, bool for_ngs) {
+    const int channel_limit = for_ngs ? (SWITCH_NUM_VOICES - SWITCH_PORT_RESERVED_CHANNELS) : SWITCH_NUM_VOICES;
+    if (channels < 1 || used_channels + channels > channel_limit)
+        return -1;
     for (int i = 0; i < static_cast<int>(voice_used.size()); i++) {
         if (!voice_used[i]) {
-            voice_used[i] = true;
+            voice_used[i] = 1;
+            voice_channels[i] = channels;
+            used_channels += channels;
+            active_channels += channels;
+            active_channels_atomic.store(active_channels, std::memory_order_relaxed);
             return i;
         }
     }
     return -1;
 }
 
+void SwitchAudioAdapter::free_voice_locked(int voice_id, bool was_draining) {
+    if (voice_id < 0 || voice_id >= static_cast<int>(voice_used.size()) || !voice_used[voice_id])
+        return;
+    const int ch = voice_channels[voice_id];
+    used_channels = std::max(0, used_channels - ch);
+    if (!was_draining) {
+        active_channels = std::max(0, active_channels - ch);
+        active_channels_atomic.store(active_channels, std::memory_order_relaxed);
+    }
+    voice_used[voice_id] = 0;
+    voice_channels[voice_id] = 0;
+}
+
+int SwitchAudioAdapter::alloc_voice(int channels) {
+    std::lock_guard<std::mutex> lock(voice_mutex);
+    return alloc_voice_locked(channels, false);
+}
+
 void SwitchAudioAdapter::free_voice(int voice_id) {
     if (voice_id < 0)
         return;
     std::lock_guard<std::mutex> lock(voice_mutex);
-    if (voice_id < static_cast<int>(voice_used.size()))
-        voice_used[voice_id] = false;
+    free_voice_locked(voice_id);
+}
+
+bool SwitchAudioAdapter::available() const {
+    if (!initialized)
+        return false;
+#ifdef __SWITCH2__
+    if (nx2GameShareSeparateActive())
+        return false;
+#endif
+    return true;
+}
+
+bool SwitchAudioAdapter::has_capacity(int channels) const {
+    if (!available() || !ngs_slots || ngs_pool_failed.load(std::memory_order_relaxed) || channels < 1 || channels > 2)
+        return false;
+    // Allow acquiring when active (non-draining) slots and channels leave room for this request.
+    if (active_slots_atomic.load(std::memory_order_relaxed) >= NGS_MAX_SLOTS)
+        return false;
+    return active_channels_atomic.load(std::memory_order_relaxed) + channels
+        <= SWITCH_NUM_VOICES - SWITCH_PORT_RESERVED_CHANNELS;
+}
+
+bool SwitchAudioAdapter::ensure_ngs_pool_locked() {
+    if (ngs_mempool_id >= 0 && ngs_pool)
+        return true;
+    if (ngs_pool_failed.load(std::memory_order_relaxed))
+        return false;
+
+    const size_t total = align_up(
+        NGS_ZERO_BLOCK_BYTES + static_cast<size_t>(NGS_MAX_SLOTS) * NGS_WAVEBUFS_PER_VOICE * NGS_WAVEBUF_BYTES,
+        AUDREN_MEMPOOL_ALIGNMENT);
+    void *mem = memalign(AUDREN_MEMPOOL_ALIGNMENT, total);
+    if (!mem) {
+        LOG_ERROR("Failed to allocate {} byte shared audren mempool for NGS", total);
+        ngs_pool_failed.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    memset(mem, 0, total);
+    armDCacheFlush(mem, NGS_ZERO_BLOCK_BYTES);
+
+    const int pool_id = audrvMemPoolAdd(&driver, mem, total);
+    if (pool_id < 0 || !audrvMemPoolAttach(&driver, pool_id)) {
+        LOG_ERROR("audrvMemPoolAdd/Attach failed for shared NGS mempool");
+        if (pool_id >= 0)
+            audrvMemPoolRemove(&driver, pool_id);
+        free(mem);
+        ngs_pool_failed.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    audrvUpdate(&driver);
+
+    ngs_pool = mem;
+    ngs_pool_size = total;
+    ngs_mempool_id = pool_id;
+    LOG_INFO("Shared NGS audren mempool attached ({} KiB, {} voice slots)", total / 1024, NGS_MAX_SLOTS);
+    return true;
+}
+
+void SwitchAudioAdapter::apply_ngs_voice_params_locked(NgsVoiceSlot &slot, const ngs::HwVoiceParams &params) {
+    const int vid = slot.voice_id;
+    const bool first = !slot.have_params;
+    const ngs::HwVoiceParams &prev = slot.last_params;
+
+    if (first || params.pitch != prev.pitch)
+        audrvVoiceSetPitch(&driver, vid, params.pitch);
+    if (first || params.volume != prev.volume)
+        audrvVoiceSetVolume(&driver, vid, params.volume);
+
+    if (slot.channels == 1) {
+        if (first || params.mix[0][0] != prev.mix[0][0])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[0][0], 0, 0);
+        if (first || params.mix[0][1] != prev.mix[0][1])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[0][1], 0, 1);
+    } else {
+        if (first || params.mix[0][0] != prev.mix[0][0])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[0][0], 0, 0);
+        if (first || params.mix[0][1] != prev.mix[0][1])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[0][1], 0, 1);
+        if (first || params.mix[1][0] != prev.mix[1][0])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[1][0], 1, 0);
+        if (first || params.mix[1][1] != prev.mix[1][1])
+            audrvVoiceSetMixFactor(&driver, vid, params.mix[1][1], 1, 1);
+    }
+
+    for (int b = 0; b < 2; b++) {
+        const ngs::HwBiquad &cur = params.biquads[b];
+        const ngs::HwBiquad &old = prev.biquads[b];
+        if (cur.enable) {
+            if (first || !old.enable || cur.num[0] != old.num[0] || cur.num[1] != old.num[1] || cur.num[2] != old.num[2]
+                || cur.den[0] != old.den[0] || cur.den[1] != old.den[1]) {
+                // Write pre-rounded Q2.14 coefficients directly to avoid libnx's float truncation.
+                AudioRendererBiquadFilter &dst = driver.in_voices[vid].biquads[b];
+                dst.enable = true;
+                dst.numerator[0] = cur.num[0];
+                dst.numerator[1] = cur.num[1];
+                dst.numerator[2] = cur.num[2];
+                dst.denominator[0] = cur.den[0];
+                dst.denominator[1] = cur.den[1];
+            }
+        } else if (first || old.enable) {
+            audrvVoiceClearBiquadFilter(&driver, vid, b);
+        }
+    }
+
+    slot.last_params = params;
+    slot.have_params = true;
+}
+
+void SwitchAudioAdapter::drop_ngs_slot_locked(NgsVoiceSlot &slot) {
+    if (!slot.allocated)
+        return;
+    const bool was_draining = slot.draining;
+    if (slot.voice_id >= 0) {
+        audrvVoiceStop(&driver, slot.voice_id);
+        audrvVoiceDrop(&driver, slot.voice_id);
+        voice_started[slot.voice_id] = 0;
+        voice_individually_paused[slot.voice_id] = 0;
+        free_voice_locked(slot.voice_id, was_draining);
+    }
+    slot.allocated = false;
+    slot.draining = false;
+    slot.started = false;
+    slot.individually_paused = false;
+    slot.voice_id = -1;
+    slot.have_params = false;
+    slot.next_wb = 0;
+    for (AudioDriverWaveBuf &wb : slot.wavebufs)
+        wb.state = AudioDriverWaveBufState_Free;
+    if (was_draining) {
+        draining_count.fetch_sub(1, std::memory_order_relaxed);
+    } else {
+        active_slots = std::max(0, active_slots - 1);
+        active_slots_atomic.store(active_slots, std::memory_order_relaxed);
+    }
+}
+
+bool SwitchAudioAdapter::reclaim_oldest_draining_locked() {
+    int best = -1;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (int i = 0; i < NGS_MAX_SLOTS; i++) {
+        if (ngs_slots[i].allocated && ngs_slots[i].draining && ngs_slots[i].drain_seq < oldest_seq) {
+            oldest_seq = ngs_slots[i].drain_seq;
+            best = i;
+        }
+    }
+    if (best < 0)
+        return false;
+    drop_ngs_slot_locked(ngs_slots[best]);
+    return true;
+}
+
+bool SwitchAudioAdapter::has_ready_draining_ngs_locked() const {
+    if (system_paused || !ngs_slots)
+        return false;
+    for (int i = 0; i < NGS_MAX_SLOTS; i++) {
+        const NgsVoiceSlot &slot = ngs_slots[i];
+        if (!slot.allocated || !slot.draining)
+            continue;
+        bool still_playing = false;
+        for (const AudioDriverWaveBuf &wb : slot.wavebufs) {
+            if (wb.state != AudioDriverWaveBufState_Free && wb.state != AudioDriverWaveBufState_Done) {
+                still_playing = true;
+                break;
+            }
+        }
+        if (!still_playing)
+            return true;
+    }
+    return false;
+}
+
+void SwitchAudioAdapter::reap_draining_ngs_voices() {
+    std::lock_guard<std::mutex> vlock(voice_mutex);
+    std::lock_guard<std::mutex> dlock(driver_mutex);
+    if (system_paused || !ngs_slots)
+        return;
+    for (int i = 0; i < NGS_MAX_SLOTS; i++) {
+        NgsVoiceSlot &slot = ngs_slots[i];
+        if (!slot.allocated || !slot.draining)
+            continue;
+        bool still_playing = false;
+        for (const AudioDriverWaveBuf &wb : slot.wavebufs) {
+            if (wb.state != AudioDriverWaveBufState_Free && wb.state != AudioDriverWaveBufState_Done) {
+                still_playing = true;
+                break;
+            }
+        }
+        if (!still_playing)
+            drop_ngs_slot_locked(slot);
+    }
+}
+
+void SwitchAudioAdapter::begin_batch() {
+    driver_mutex.lock();
+    tls_batch_adapter = this;
+}
+
+void SwitchAudioAdapter::end_batch() {
+    tls_batch_adapter = nullptr;
+    driver_mutex.unlock();
+}
+
+ngs::HwVoiceHandle SwitchAudioAdapter::acquire_voice(int channels, int sample_rate, const ngs::HwVoiceParams &params) {
+    if (!available() || !ngs_slots || (channels != 1 && channels != 2) || sample_rate <= 0)
+        return ngs::INVALID_HW_VOICE;
+
+    std::lock_guard<std::mutex> vlock(voice_mutex);
+    std::lock_guard<std::mutex> dlock(driver_mutex);
+
+    if (!ensure_ngs_pool_locked())
+        return ngs::INVALID_HW_VOICE;
+
+    // Do not reclaim draining voices if even reclaiming all of them cannot fit this request.
+    if (active_slots >= NGS_MAX_SLOTS
+        || active_channels + channels > SWITCH_NUM_VOICES - SWITCH_PORT_RESERVED_CHANNELS)
+        return ngs::INVALID_HW_VOICE;
+
+    auto find_free_slot = [&]() -> int {
+        for (int i = 0; i < NGS_MAX_SLOTS; i++) {
+            if (!ngs_slots[i].allocated)
+                return i;
+        }
+        return -1;
+    };
+
+    int slot_idx = find_free_slot();
+    int voice_id = alloc_voice_locked(channels, true);
+    while ((slot_idx < 0 || voice_id < 0) && reclaim_oldest_draining_locked()) {
+        if (slot_idx < 0)
+            slot_idx = find_free_slot();
+        if (voice_id < 0)
+            voice_id = alloc_voice_locked(channels, true);
+    }
+    if (slot_idx < 0 || voice_id < 0) {
+        if (voice_id >= 0)
+            free_voice_locked(voice_id);
+        return ngs::INVALID_HW_VOICE;
+    }
+
+    if (!audrvVoiceInit(&driver, voice_id, channels, PcmFormat_Int16, sample_rate)) {
+        free_voice_locked(voice_id);
+        return ngs::INVALID_HW_VOICE;
+    }
+
+    audrvVoiceSetDestinationMix(&driver, voice_id, AUDREN_FINAL_MIX_ID);
+    audrvVoiceSetPriority(&driver, voice_id, 16);
+    voice_started[voice_id] = 0;
+    voice_individually_paused[voice_id] = 0;
+
+    NgsVoiceSlot &slot = ngs_slots[slot_idx];
+    slot.allocated = true;
+    active_slots++;
+    active_slots_atomic.store(active_slots, std::memory_order_relaxed);
+    slot.draining = false;
+    slot.started = false;
+    slot.individually_paused = false;
+    slot.voice_id = voice_id;
+    slot.channels = channels;
+    slot.sample_rate = sample_rate;
+    slot.drain_seq = 0;
+    slot.next_wb = 0;
+    slot.have_params = false;
+    for (AudioDriverWaveBuf &wb : slot.wavebufs) {
+        wb = AudioDriverWaveBuf{};
+        wb.state = AudioDriverWaveBufState_Free;
+    }
+    apply_ngs_voice_params_locked(slot, params);
+    return slot_idx;
+}
+
+bool SwitchAudioAdapter::submit_voice(ngs::HwVoiceHandle handle, const int16_t *pcm16, uint32_t frames,
+    const ngs::HwVoiceParams &params, uint32_t lead_in_us) {
+    if (!available() || !ngs_slots || handle < 0 || handle >= NGS_MAX_SLOTS || !pcm16 || frames == 0)
+        return false;
+
+    std::unique_lock<std::mutex> dlock(driver_mutex, std::defer_lock);
+    if (tls_batch_adapter != this)
+        dlock.lock();
+    NgsVoiceSlot &slot = ngs_slots[handle];
+    if (!slot.allocated || slot.draining || slot.voice_id < 0 || !ngs_pool)
+        return false;
+
+    apply_ngs_voice_params_locked(slot, params);
+
+    bool has_pending_wb = false;
+    int free_count = 0;
+    for (const AudioDriverWaveBuf &wb : slot.wavebufs) {
+        if (wb.state == AudioDriverWaveBufState_Free || wb.state == AudioDriverWaveBufState_Done)
+            free_count++;
+        else
+            has_pending_wb = true;
+    }
+
+    const uint32_t frame_bytes = static_cast<uint32_t>(slot.channels * sizeof(int16_t));
+    const uint32_t max_frames_per_wb = static_cast<uint32_t>(NGS_WAVEBUF_BYTES / frame_bytes);
+    const int data_chunks = static_cast<int>((frames + max_frames_per_wb - 1) / max_frames_per_wb);
+    bool add_lead_in = (!slot.started || !has_pending_wb) && lead_in_us > 0;
+    if (free_count < data_chunks)
+        return false;
+    if (add_lead_in && free_count < data_chunks + 1)
+        add_lead_in = false;
+
+    auto claim_wb = [&]() -> int {
+        for (int attempt = 0; attempt < NGS_WAVEBUFS_PER_VOICE; attempt++) {
+            const int idx = (slot.next_wb + attempt) % NGS_WAVEBUFS_PER_VOICE;
+            const AudioDriverWaveBufState st = slot.wavebufs[idx].state;
+            if (st == AudioDriverWaveBufState_Free || st == AudioDriverWaveBufState_Done) {
+                slot.next_wb = (idx + 1) % NGS_WAVEBUFS_PER_VOICE;
+                return idx;
+            }
+        }
+        return -1;
+    };
+
+    if (add_lead_in) {
+        const double lead_frames_d = (static_cast<double>(lead_in_us) * 1e-6)
+            * static_cast<double>(slot.sample_rate) * static_cast<double>(params.pitch);
+        const uint32_t max_zero_frames = static_cast<uint32_t>(NGS_ZERO_BLOCK_BYTES / frame_bytes);
+        const uint32_t lead_frames = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::lround(lead_frames_d)), 1u, max_zero_frames);
+        const int wb_idx = claim_wb();
+        if (wb_idx >= 0) {
+            AudioDriverWaveBuf &wb = slot.wavebufs[wb_idx];
+            wb = AudioDriverWaveBuf{};
+            wb.data_pcm16 = static_cast<s16 *>(ngs_pool);
+            wb.size = align_up(static_cast<size_t>(lead_frames) * frame_bytes, AUDREN_BUFFER_ALIGNMENT);
+            wb.start_sample_offset = 0;
+            wb.end_sample_offset = static_cast<s32>(lead_frames);
+            wb.state = AudioDriverWaveBufState_Free;
+            audrvVoiceAddWaveBuf(&driver, slot.voice_id, &wb);
+        }
+    }
+
+    uint32_t offset_frames = 0;
+    while (offset_frames < frames) {
+        const uint32_t chunk_frames = std::min(frames - offset_frames, max_frames_per_wb);
+        const size_t chunk_bytes = static_cast<size_t>(chunk_frames) * frame_bytes;
+        const int wb_idx = claim_wb();
+        if (wb_idx < 0)
+            return false;
+
+        u8 *dst = static_cast<u8 *>(ngs_pool) + NGS_ZERO_BLOCK_BYTES
+            + (static_cast<size_t>(handle) * NGS_WAVEBUFS_PER_VOICE + static_cast<size_t>(wb_idx)) * NGS_WAVEBUF_BYTES;
+        memcpy(dst, pcm16 + static_cast<size_t>(offset_frames) * slot.channels, chunk_bytes);
+        armDCacheFlush(dst, chunk_bytes);
+
+        AudioDriverWaveBuf &wb = slot.wavebufs[wb_idx];
+        wb = AudioDriverWaveBuf{};
+        wb.data_pcm16 = reinterpret_cast<s16 *>(dst);
+        wb.size = align_up(chunk_bytes, AUDREN_BUFFER_ALIGNMENT);
+        wb.start_sample_offset = 0;
+        wb.end_sample_offset = static_cast<s32>(chunk_frames);
+        wb.state = AudioDriverWaveBufState_Free;
+        if (!audrvVoiceAddWaveBuf(&driver, slot.voice_id, &wb))
+            return false;
+
+        offset_frames += chunk_frames;
+    }
+
+    if (!slot.started) {
+        slot.started = true;
+        voice_started[slot.voice_id] = 1;
+        audrvVoiceSetPaused(&driver, slot.voice_id, system_paused || slot.individually_paused);
+    } else if (!audrvVoiceIsPlaying(&driver, slot.voice_id) && !system_paused && !slot.individually_paused) {
+        audrvVoiceStart(&driver, slot.voice_id);
+    }
+    return true;
+}
+
+void SwitchAudioAdapter::update_voice(ngs::HwVoiceHandle handle, const ngs::HwVoiceParams &params) {
+    if (!available() || !ngs_slots || handle < 0 || handle >= NGS_MAX_SLOTS)
+        return;
+    std::unique_lock<std::mutex> dlock(driver_mutex, std::defer_lock);
+    if (tls_batch_adapter != this)
+        dlock.lock();
+    NgsVoiceSlot &slot = ngs_slots[handle];
+    if (!slot.allocated || slot.draining || slot.voice_id < 0)
+        return;
+    apply_ngs_voice_params_locked(slot, params);
+}
+
+void SwitchAudioAdapter::set_voice_paused(ngs::HwVoiceHandle handle, bool paused) {
+    if (!initialized || !ngs_slots || handle < 0 || handle >= NGS_MAX_SLOTS)
+        return;
+    std::lock_guard<std::mutex> vlock(voice_mutex);
+    std::lock_guard<std::mutex> dlock(driver_mutex);
+    NgsVoiceSlot &slot = ngs_slots[handle];
+    if (!slot.allocated || slot.draining || slot.voice_id < 0)
+        return;
+    slot.individually_paused = paused;
+    voice_individually_paused[slot.voice_id] = paused ? 1 : 0;
+    if (slot.started)
+        audrvVoiceSetPaused(&driver, slot.voice_id, system_paused || paused);
+}
+
+void SwitchAudioAdapter::release_voice(ngs::HwVoiceHandle handle, bool drain) {
+    if (!initialized || !ngs_slots || handle < 0 || handle >= NGS_MAX_SLOTS)
+        return;
+    std::lock_guard<std::mutex> vlock(voice_mutex);
+    std::lock_guard<std::mutex> dlock(driver_mutex);
+    NgsVoiceSlot &slot = ngs_slots[handle];
+    if (!slot.allocated || slot.draining)
+        return;
+
+    if (drain && slot.started && !slot.individually_paused) {
+        bool has_pending = false;
+        for (const AudioDriverWaveBuf &wb : slot.wavebufs) {
+            if (wb.state != AudioDriverWaveBufState_Free && wb.state != AudioDriverWaveBufState_Done) {
+                has_pending = true;
+                break;
+            }
+        }
+        if (has_pending) {
+            slot.draining = true;
+            slot.drain_seq = ++next_drain_seq;
+            active_slots = std::max(0, active_slots - 1);
+            active_slots_atomic.store(active_slots, std::memory_order_relaxed);
+            active_channels = std::max(0, active_channels - slot.channels);
+            active_channels_atomic.store(active_channels, std::memory_order_relaxed);
+            draining_count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    drop_ngs_slot_locked(slot);
+}
+
+void SwitchAudioAdapter::release_all_voices() {
+    if (!initialized || !ngs_slots)
+        return;
+    std::lock_guard<std::mutex> vlock(voice_mutex);
+    std::lock_guard<std::mutex> dlock(driver_mutex);
+    bool dropped = false;
+    for (int i = 0; i < NGS_MAX_SLOTS; i++) {
+        if (ngs_slots[i].allocated) {
+            drop_ngs_slot_locked(ngs_slots[i]);
+            dropped = true;
+        }
+    }
+    if (dropped)
+        audrvUpdate(&driver);
+}
+
+uint32_t SwitchAudioAdapter::get_port_queued_us(AudioOutPort &out_port) {
+    return static_cast<SwitchAudioOutPort &>(out_port).queued_us.load(std::memory_order_relaxed);
 }
 
 AudioOutPortPtr SwitchAudioAdapter::open_port(int nb_channels, int freq, int nb_sample) {
     if (!initialized)
         return nullptr;
 
-    const int voice = alloc_voice();
+    const int voice = alloc_voice(nb_channels);
     if (voice < 0) {
         LOG_ERROR("No free audren voice available for a new audio port");
         return nullptr;
     }
 
     auto port = std::make_shared<SwitchAudioOutPort>(*this);
-    port->voice_id = voice;
     port->channels = nb_channels;
     port->freq = freq;
     port->len_bytes = nb_sample * nb_channels * static_cast<int>(sizeof(int16_t));
@@ -310,43 +816,52 @@ AudioOutPortPtr SwitchAudioAdapter::open_port(int nb_channels, int freq, int nb_
         port->wavebufs[i].state = AudioDriverWaveBufState_Free;
     }
 
+    bool init_ok = true;
     {
         std::lock_guard<std::mutex> lock(driver_mutex);
-        port->mempool_id = audrvMemPoolAdd(&driver, port->pool, port->pool_size);
-        if (port->mempool_id < 0 || !audrvMemPoolAttach(&driver, port->mempool_id)) {
+        const int mempool_id = audrvMemPoolAdd(&driver, port->pool, port->pool_size);
+        if (mempool_id < 0 || !audrvMemPoolAttach(&driver, mempool_id)) {
             LOG_ERROR("audrvMemPoolAdd/Attach failed for audio port");
+            if (mempool_id >= 0) {
+                audrvMemPoolRemove(&driver, mempool_id);
+                audrvUpdate(&driver);
+            }
             free(port->pool);
             port->pool = nullptr;
-            free_voice(voice);
-            return nullptr;
-        }
-
-        if (!audrvVoiceInit(&driver, voice, nb_channels, PcmFormat_Int16, freq)) {
+            init_ok = false;
+        } else if (!audrvVoiceInit(&driver, voice, nb_channels, PcmFormat_Int16, freq)) {
             LOG_ERROR("audrvVoiceInit failed (ch={} freq={})", nb_channels, freq);
-            audrvMemPoolDetach(&driver, port->mempool_id);
-            audrvMemPoolRemove(&driver, port->mempool_id);
-            audrvUpdate(&driver);
-            free(port->pool);
+            audrvMemPoolDetach(&driver, mempool_id);
+            pending_pool_releases.push_back({ mempool_id, port->pool });
             port->pool = nullptr;
-            free_voice(voice);
-            return nullptr;
-        }
-
-        audrvVoiceSetDestinationMix(&driver, voice, AUDREN_FINAL_MIX_ID);
-        if (nb_channels == 1) {
-            // Mono voice fanned out to both output channels.
-            audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 0);
-            audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 1);
+            audrvUpdate(&driver);
+            init_ok = false;
         } else {
-            // Stereo identity mapping.
-            audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 0);
-            audrvVoiceSetMixFactor(&driver, voice, 0.0f, 0, 1);
-            audrvVoiceSetMixFactor(&driver, voice, 0.0f, 1, 0);
-            audrvVoiceSetMixFactor(&driver, voice, 1.0f, 1, 1);
+            port->mempool_id = mempool_id;
+            port->voice_id = voice;
+            audrvVoiceSetDestinationMix(&driver, voice, AUDREN_FINAL_MIX_ID);
+            audrvVoiceSetPriority(&driver, voice, 0);
+            if (nb_channels == 1) {
+                // Mono voice fanned out to both output channels.
+                audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 0);
+                audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 1);
+            } else {
+                // Stereo identity mapping.
+                audrvVoiceSetMixFactor(&driver, voice, 1.0f, 0, 0);
+                audrvVoiceSetMixFactor(&driver, voice, 0.0f, 0, 1);
+                audrvVoiceSetMixFactor(&driver, voice, 0.0f, 1, 0);
+                audrvVoiceSetMixFactor(&driver, voice, 1.0f, 1, 1);
+            }
+            audrvVoiceSetVolume(&driver, voice, port->volume);
+            voice_started[voice] = 1;
+            voice_individually_paused[voice] = 0;
+            audrvVoiceSetPaused(&driver, voice, system_paused);
+            audrvUpdate(&driver);
         }
-        audrvVoiceSetVolume(&driver, voice, port->volume);
-        audrvVoiceStart(&driver, voice);
-        audrvUpdate(&driver);
+    }
+    if (!init_ok) {
+        free_voice(voice);
+        return nullptr;
     }
 
     LOG_INFO("Audio port opened on voice {}: {} ch @ {} Hz, {} samples, {} per wavebuf ({:.1f}ms), volume {}",
@@ -378,6 +893,7 @@ void SwitchAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer
     // the guest is paced by the renderer's consumption rate. Slot states live
     // under driver_mutex, so the wait must use that same lock with the search as
     // its predicate or a wakeup landing in between is lost.
+    int last_in_flight = 0;
     const auto find_slot = [&]() -> int {
         // A partly filled wavebuf is still this port's, so keep writing into it.
         if (port.fill_slot >= 0)
@@ -393,6 +909,7 @@ void SwitchAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer
                 in_flight++;
             }
         }
+        last_in_flight = in_flight;
         return in_flight < max_in_flight ? free_slot : -1;
     };
 
@@ -445,8 +962,10 @@ void SwitchAudioAdapter::audio_output(AudioOutPort &out_port, const void *buffer
         return;
     }
 
+    port.queued_us.store(static_cast<uint32_t>((last_in_flight + 1) * port.wavebuf_microseconds), std::memory_order_relaxed);
+
     // Restart the voice if it stopped after draining its queue.
-    if (!audrvVoiceIsPlaying(&driver, port.voice_id))
+    if (!audrvVoiceIsPlaying(&driver, port.voice_id) && !system_paused)
         audrvVoiceStart(&driver, port.voice_id);
 
 }
@@ -479,9 +998,10 @@ int SwitchAudioAdapter::get_rest_sample(AudioOutPort &out_port) {
 void SwitchAudioAdapter::switch_state(const bool pause) {
     std::lock_guard<std::mutex> vlock(voice_mutex);
     std::lock_guard<std::mutex> dlock(driver_mutex);
+    system_paused = pause;
     for (int i = 0; i < static_cast<int>(voice_used.size()); i++) {
-        if (voice_used[i])
-            audrvVoiceSetPaused(&driver, i, pause);
+        if (voice_used[i] && voice_started[i])
+            audrvVoiceSetPaused(&driver, i, pause || (voice_individually_paused[i] != 0));
     }
     audrvUpdate(&driver);
 }
@@ -503,11 +1023,13 @@ void SwitchAudioAdapter::reap_detached_pools() {
 }
 
 SwitchAudioOutPort::~SwitchAudioOutPort() {
-    {
+    if (voice_id >= 0 || mempool_id >= 0) {
         std::lock_guard<std::mutex> dlock(adapter.driver_mutex);
         if (voice_id >= 0) {
             audrvVoiceStop(&adapter.driver, voice_id);
             audrvVoiceDrop(&adapter.driver, voice_id);
+            adapter.voice_started[voice_id] = 0;
+            adapter.voice_individually_paused[voice_id] = 0;
         }
         if (mempool_id >= 0) {
             audrvMemPoolDetach(&adapter.driver, mempool_id);

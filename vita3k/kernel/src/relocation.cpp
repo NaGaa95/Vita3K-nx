@@ -300,6 +300,25 @@ static bool relocate_entry(void *data, uint32_t code, uint32_t symval, uint32_t 
     return true; // ignore unhandled relocations
 }
 
+// Applies one relocation at guest address `p`. A variable import can patch
+// another module's code after that module was made executable (native
+// execution): the word is relocated in a copy and written back through
+// write_guest_code.
+static bool relocate_at(const MemState &mem, Address p, uint32_t code, uint32_t symval, uint32_t addend, bool is_var_import) {
+#ifdef VITA3K_NATIVE_CPU
+    if (is_var_import) {
+        uint32_t word;
+        memcpy(&word, Ptr<uint32_t>(p).get(mem), sizeof(word));
+        const uint32_t before = word;
+        if (!relocate_entry(&word, code, symval, addend, p))
+            return false;
+        return word == before || write_guest_code(mem, p, &word, sizeof(word));
+    }
+#endif
+    (void)is_var_import;
+    return relocate_entry(Ptr<uint32_t>(p).get(mem), code, symval, addend, p);
+}
+
 bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &segments, const MemState &mem, bool is_var_import, uint32_t explicit_symval, std::vector<Address> *patched) {
     const void *const end = static_cast<const uint8_t *>(entries) + size;
     const Entry *entry = static_cast<const Entry *>(entries);
@@ -346,7 +365,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
             LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT0]: offset: {}, code: {}, sym_seg: {}, sym_start: {}, patch_seg: {}, patch_start: {}, s: {}, p: {}, a: {}. {}",
                 format0_entry->offset, format0_entry->code, symbol_seg, log_hex(symbol_seg_start), patch_seg, log_hex(patch_seg_start), log_hex(s), log_hex(p), log_hex(a), log_hex(reinterpret_cast<uint64_t>(Ptr<uint32_t>(p).get(mem))));
 
-            if (!relocate_entry(Ptr<uint32_t>(p).get(mem), format0_entry->code, s, a, p)) {
+            if (!relocate_at(mem, p, format0_entry->code, s, a, is_var_import)) {
                 return false;
             }
 
@@ -356,7 +375,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT0/2]: code: {}, sym_seg: {}, sym_start: {}, s: {}, patch_seg: {}, p: {}, a: {}. {}",
                     format0_entry->code2, format0_entry->symbol_segment, symbol_seg_start, format0_entry->patch_segment, log_hex(patch_seg_start), log_hex(s), log_hex(addr2), log_hex(a), log_hex(reinterpret_cast<uint64_t>(Ptr<uint32_t>(addr2).get(mem))));
 
-                if (!relocate_entry(Ptr<uint32_t>(addr2).get(mem), format0_entry->code2, s, a, addr2)) {
+                if (!relocate_at(mem, addr2, format0_entry->code2, s, a, is_var_import)) {
                     return false;
                 }
             }
@@ -388,7 +407,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT1]: code: {}, sym_seg: {}, sym_start: {}, patch_seg: {}, data_start: {}, s: {}, offset: {}, p: {}, a: {}",
                     format1_entry->code, symbol_seg, log_hex(symbol_seg_start), patch_seg, log_hex(patch_seg_start), log_hex(s), format1_entry->patch_segment, patch_seg_start, log_hex(offset), log_hex(p), log_hex(a));
 
-                if (!relocate_entry(Ptr<uint32_t>(p).get(mem), format1_entry->code, s, a, p)) {
+                if (!relocate_at(mem, p, format1_entry->code, s, a, is_var_import)) {
                     return false;
                 }
 
@@ -422,7 +441,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT1_VAR_IMPORT]: code: {}, patch_seg: {}, data_start: {}, s: {}, offset: {}, p: {}, a: {}",
                     format1_entry->code, patch_seg, log_hex(patch_seg_start), log_hex(s), format1_entry->patch_segment, patch_seg_start, log_hex(offset), log_hex(p), log_hex(a));
 
-                if (!relocate_entry(Ptr<uint32_t>(p).get(mem), format1_entry->code, s, a, p)) {
+                if (!relocate_at(mem, p, format1_entry->code, s, a, is_var_import)) {
                     return false;
                 }
                 if (patched)
@@ -458,7 +477,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT2]: code: {}, sym_seg: {}, sym_start: {}, offset: {}, s: {}, p: {}, a: {}",
                     format2_entry->code, symbol_seg, log_hex(symbol_seg_start), log_hex(format2_entry->offset), log_hex(s), log_hex(p), log_hex(a));
 
-                if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+                if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                     return false;
                 }
 
@@ -485,7 +504,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 LOG_DEBUG_IF(LOG_RELOCATIONS, "[FORMAT2_VAR_IMPORT]: code: {}, patch_seg: {}, data_start: {}, s: {}, offset: {}, p: {}, a: {}",
                     format1_entry->code, patch_seg, log_hex(patch_seg_start), log_hex(s), format1_entry->patch_segment, patch_seg_start, log_hex(offset), log_hex(p), log_hex(a));
 
-                if (!relocate_entry(Ptr<uint32_t>(p).get(mem), format1_entry->code, s, a, p)) {
+                if (!relocate_at(mem, p, format1_entry->code, s, a, is_var_import)) {
                     return false;
                 }
                 if (patched)
@@ -531,11 +550,11 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
             const auto a = g_addend;
             const auto p = g_addr + g_offset;
 
-            if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+            if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                 return false;
             }
 
-            if (!relocate_entry(Ptr<uint32_t>(p + dist2).get(mem), g_type2, s, a, p + dist2)) {
+            if (!relocate_at(mem, p + dist2, g_type2, s, a, is_var_import)) {
                 return false;
             }
 
@@ -554,11 +573,11 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
             const auto a = g_addend;
             const auto p = g_addr + g_offset;
 
-            if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+            if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                 return false;
             }
 
-            if (!relocate_entry(Ptr<uint32_t>(p + dist2).get(mem), g_type2, s, a, p + dist2)) {
+            if (!relocate_at(mem, p + dist2, g_type2, s, a, is_var_import)) {
                 return false;
             }
 
@@ -573,22 +592,22 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
             const auto a = g_addend;
             const auto p = g_addr + g_offset;
 
-            if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+            if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                 return false;
             }
 
-            if (!relocate_entry(Ptr<uint32_t>(p + format5_entry->dist2).get(mem), g_type2, s, a, p + format5_entry->dist2)) {
+            if (!relocate_at(mem, p + format5_entry->dist2, g_type2, s, a, is_var_import)) {
                 return false;
             }
 
             g_offset += format5_entry->dist3;
             const auto p2 = g_addr + g_offset;
 
-            if (!relocate_entry(Ptr<uint32_t>(p2).get(mem), g_type, s, a, p2)) {
+            if (!relocate_at(mem, p2, g_type, s, a, is_var_import)) {
                 return false;
             }
 
-            if (!relocate_entry(Ptr<uint32_t>(p2 + format5_entry->dist4).get(mem), g_type2, s, a, p2 + format5_entry->dist4)) {
+            if (!relocate_at(mem, p2 + format5_entry->dist4, g_type2, s, a, is_var_import)) {
                 return false;
             }
 
@@ -622,7 +641,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
             const auto a = addend;
             const auto p = g_addr + g_offset;
 
-            if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+            if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                 return false;
             }
 
@@ -674,7 +693,7 @@ bool relocate(const void *entries, uint32_t size, const SegmentInfosForReloc &se
                 const auto a = addend;
                 const auto p = g_addr + g_offset;
 
-                if (!relocate_entry(Ptr<uint32_t>(p).get(mem), g_type, s, a, p)) {
+                if (!relocate_at(mem, p, g_type, s, a, is_var_import)) {
                     return false;
                 }
             } while (offsets >>= bitsize);

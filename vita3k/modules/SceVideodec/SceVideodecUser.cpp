@@ -23,9 +23,9 @@
 #include <mem/functions.h>
 #include <util/lock_and_find.h>
 
-#include <chrono>
-
 #include <util/tracy.h>
+
+#include <chrono>
 TRACY_MODULE_NAME(SceVideodecUser);
 
 typedef std::shared_ptr<H264DecoderState> H264DecoderPtr;
@@ -290,8 +290,11 @@ EXPORT(int, sceAvcdecDecode, SceAvcdecCtrl *decoder, const SceAvcdecAu *au, Ptr<
     if (!au)
         return RET_ERROR(SCE_AVCDEC_ERROR_INVALID_POINTER);
     const int result = decode_picture(emuenv, decoder, au, picture);
-    // A faster vblank rests meanwhile (display.cpp)
-    emuenv.display.last_video_decode_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // A video the game plays with its own player: a faster vblank rests while it does (display.cpp).
+    emuenv.display.last_video_decode_us.store(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                  std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count(),
+        std::memory_order_relaxed);
     return result;
 }
 

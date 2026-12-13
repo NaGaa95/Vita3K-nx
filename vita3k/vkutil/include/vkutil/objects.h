@@ -21,9 +21,34 @@
 
 #include <vkutil/vkutil.h>
 
+#include <algorithm>
 #include <bit>
 
 namespace vkutil {
+
+#ifdef __SWITCH__
+// GPU memory by what it holds, for the performance log. Each allocation is
+// tagged (VMA user data) when created and untagged when destroyed.
+enum class MemoryKind : uint32_t {
+    Other,
+    Texture,
+    RenderTarget,
+    DepthStencil,
+    GuestCopy,
+    Ring,
+    Count
+};
+// vk::Format values below this get their own texture total; the rest share the last slot.
+constexpr uint32_t MEMORY_FORMAT_SLOTS = 256;
+struct MemoryUsage {
+    int64_t bytes[static_cast<uint32_t>(MemoryKind::Count)] = {};
+    int32_t count[static_cast<uint32_t>(MemoryKind::Count)] = {};
+    int64_t texture_format_bytes[MEMORY_FORMAT_SLOTS] = {};
+};
+void track_allocation(vma::Allocation allocation, MemoryKind kind, vk::Format format = vk::Format::eUndefined);
+void untrack_allocation(vma::Allocation allocation);
+void get_memory_usage(MemoryUsage &out);
+#endif
 
 void init(vma::Allocator vma_allocator);
 void deinit();
@@ -184,6 +209,14 @@ public:
 };
 
 // RingBuffer using host visible memory
+#ifdef __SWITCH__
+// Where a host ring copy's CPU cache clean goes instead of an immediate flush:
+// the Switch renderer cleans them all before its next queue submission, in one
+// kernel call per merged range. Null: flush at once.
+extern void (*deferred_clean)(void *context, const void *address, uint32_t size);
+extern void *deferred_clean_context;
+#endif
+
 // Should be used for content that is only read a few times and not worth
 // transferring to the GPU memory
 class HostRingBuffer : public RingBuffer {
@@ -198,10 +231,28 @@ public:
     bool grow(const uint32_t needed) override;
 
     void *mapped_data() { return static_cast<uint8_t *>(buffer.mapped_data) + data_offset; }
-    void flush(uint32_t size);
+    void flush(uint32_t size, uint32_t offset = 0);
 
     void copy(vk::CommandBuffer cmd_buffer, const uint32_t size, const void *data, const uint32_t offset = 0) override;
 };
+
+// A Vulkan handle or VMA allocation as one 64-bit word. Dispatchable handles
+// and allocations are pointers: 4 bytes on a 32-bit host.
+template <typename T>
+uint64_t handle_to_u64(const T &value) {
+    if constexpr (sizeof(T) == sizeof(uint64_t))
+        return std::bit_cast<uint64_t>(value);
+    else
+        return std::bit_cast<uint32_t>(value);
+}
+
+template <typename T>
+T handle_from_u64(uint64_t value) {
+    if constexpr (sizeof(T) == sizeof(uint64_t))
+        return std::bit_cast<T>(value);
+    else
+        return std::bit_cast<T>(static_cast<uint32_t>(value));
+}
 
 // Queue that contains GPU objects that are planned to be destroyed (deferred destruction)
 class DestroyQueue {
@@ -218,7 +269,7 @@ public:
             return;
 
         destroy_list.push_back(static_cast<uint64_t>(T::objectType));
-        destroy_list.push_back(std::bit_cast<uint64_t>(vk_object));
+        destroy_list.push_back(handle_to_u64(vk_object));
         vk_object = nullptr;
     }
 

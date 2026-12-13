@@ -65,8 +65,8 @@ namespace logging {
 ExitCode init(const Root &root_paths, bool use_stdout);
 void set_level(spdlog::level::level_enum log_level);
 ExitCode add_sink(const fs::path &log_path);
-// Enable or remove file sinks after config loading. This is intended to run
-// during bootstrap, before worker threads begin logging.
+// Enable or remove file sinks (updates the root sink in place once initialized,
+// so it is safe to toggle while worker threads are logging).
 ExitCode set_file_logging_enabled(bool enabled);
 void set_log_callback(std::function<void(std::string, int)> cb);
 

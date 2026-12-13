@@ -120,6 +120,21 @@ bool AppSessionController::load_and_run() {
     if (load_app(main_module_id, emuenv, active_launch_request) != Success)
         return false;
 
+#ifdef VITA3K_NATIVE_CPU
+    // The game is loaded at its real addresses and runs there: report where
+    // every module landed.
+    for (const auto &[id, module] : emuenv.kernel.loaded_modules) {
+        const auto &info = module->info;
+        LOG_INFO("Loaded module {} '{}'{} entry {}", id, info.module_name,
+            id == main_module_id ? " (main)" : "", log_hex(info.start_entry.address()));
+        for (const auto &segment : info.segments) {
+            if (segment.size && segment.memsz)
+                LOG_INFO("  segment at {} size {} perms {}", log_hex(segment.vaddr.address()),
+                    log_hex(segment.memsz), log_hex(segment.perms));
+        }
+    }
+#endif
+
     emuenv.renderer->set_app(emuenv.io.title_id.c_str(), emuenv.self_name.c_str());
     prepare_game_launch_overlay(emuenv);
 

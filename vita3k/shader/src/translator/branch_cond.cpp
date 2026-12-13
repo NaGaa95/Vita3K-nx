@@ -261,7 +261,7 @@ spv::Id USSETranslatorVisitor::vtst_impl(Instruction inst, ExtPredicate pred, in
         index_tb_comp = 1;
     } else if (is_unsigned_integer_data_type(load_data_type)) {
         // The sign test of a 32-bit result reads bit 31 (Super Hero Nation's
-        // clouds).
+        // clouds). From Vita3K-Plus (nckstwrt).
         index_tb_comp = (load_data_type == DataType::UINT32 && !is_sub_opcode(inst.opcode)) ? 1 : 2;
     }
 
@@ -506,6 +506,7 @@ bool USSETranslatorVisitor::vtstmsk(
     case DataType::F16:
     case DataType::F32:
         // Mask type 0 writes a bit mask (all ones), not the float 1.0.
+        // From Vita3K-Plus (nckstwrt).
         if (tst_mask_type == 0) {
             const bool half = load_data_type == DataType::F16;
             output_type = m_b.makeUintType(32);

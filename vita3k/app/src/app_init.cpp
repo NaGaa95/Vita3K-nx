@@ -167,7 +167,11 @@ static overlay::button_states poll_overlay_input(EmuEnvState &emuenv) {
 }
 
 static void set_backend_renderer(EmuEnvState &emuenv, const std::string &backend_renderer) {
-#ifndef __APPLE__
+#if defined(VITA3K_SWITCH32) && !defined(VITA3K_SWITCH32_VULKAN)
+    // Built without NVK (cmake/switch32.cmake): OpenGL (nvc0) always.
+    (void)backend_renderer;
+    emuenv.backend_renderer = renderer::Backend::OpenGL;
+#elif !defined(__APPLE__)
     const std::string normalized_backend = string_utils::toupper(backend_renderer);
 #ifdef __SWITCH__
     if (normalized_backend == "DEKO3D") {
@@ -517,31 +521,50 @@ bool init(EmuEnvState &state, Config &cfg, const Root &root_paths, bool paths_on
     return true;
 }
 
+#ifdef VITA3K_SWITCH32
+// A game's teardown step by step in boot.log (appended and closed at once): a session that
+// does not stop says where it stood, and every step restarts the watchdog's count
+// (switch32_support.c), which takes Vista back to its menu after 15 s without one.
+extern "C" void switch32_boot_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define TEARDOWN_STEP(what) switch32_boot_note("teardown: %s", what)
+#else
+#define TEARDOWN_STEP(what) ((void)0)
+#endif
+
 void shutdown_app_runtime(EmuEnvState &state) {
+    TEARDOWN_STEP("audio ports");
     state.audio.stop_all_ports();
 
     if (state.renderer)
         state.renderer->command_buffer_queue.abort();
 
+    TEARDOWN_STEP("GXM");
     gxm::shutdown(state);
 
     state.net.abort_all();
     state.http.shutdown_connections();
 
+    TEARDOWN_STEP("the game's threads");
     state.kernel.process_exit();
 
     state.motion.reset_runtime();
 
+    TEARDOWN_STEP("audio");
     state.audio.deinit();
 
+    TEARDOWN_STEP("render thread");
     state.renderer->preclose_action();
     renderer::stop_render_thread(*state.renderer);
+    TEARDOWN_STEP("GPU idle");
     state.renderer->wait_gpu_idle();
+    TEARDOWN_STEP("GXM contexts and targets");
     gxm::destroy_all_contexts(state, true);
     gxm::destroy_all_render_targets(state, true);
     state.gxm.deinit();
+    TEARDOWN_STEP("overlays");
     state.overlay_manager.reset();
 
+    TEARDOWN_STEP("display");
     state.display.deinit(state.kernel);
 
     state.netctl.deinit();
@@ -578,12 +601,16 @@ void shutdown_app_runtime(EmuEnvState &state) {
     state.regmgr.reg_category_template.clear();
     state.regmgr.reg_template.clear();
 
+    TEARDOWN_STEP("kernel");
     state.kernel.deinit(state.mem);
 
+    TEARDOWN_STEP("renderer");
     state.renderer->cleanup();
     state.renderer.reset();
 
+    TEARDOWN_STEP("guest memory");
     deinit_mem(state.mem);
+    TEARDOWN_STEP("runtime released");
 }
 
 void reset_app_state(EmuEnvState &state) {
@@ -631,6 +658,7 @@ bool late_init(EmuEnvState &state) {
         LOG_WARN("Failed to initialize audio! Audio will not work.");
     }
 
+    state.ngs.hw_mixer = state.cfg.current_config.ngs_hw_mixer ? state.audio.get_ngs_hw_mixer() : nullptr;
     if (!ngs::init(state.ngs, state.mem)) {
         LOG_ERROR("Failed to initialize ngs.");
         return false;
@@ -639,13 +667,27 @@ bool late_init(EmuEnvState &state) {
     return true;
 }
 
+#ifdef __SWITCH__
+// libnx (its header clashes with the kernel's Mutex and Event): 1 = AppletOperationMode_Console.
+extern "C" uint8_t appletGetOperationMode(void);
+#endif
+
 void apply_renderer_config(EmuEnvState &emuenv) {
     auto &r = *emuenv.renderer;
     const auto &cc = emuenv.cfg.current_config;
 
+#ifdef __SWITCH__
+    // Docked, the docked resolution (720p by default); handheld, the handheld one. Taken
+    // when the game starts: docking or undocking during play keeps the one it started with.
+    const bool docked = appletGetOperationMode() == 1; // AppletOperationMode_Console
+    r.res_multiplier = docked ? cc.docked_resolution_multiplier : cc.resolution_multiplier;
+    LOG_INFO("Resolution: {}x ({})", r.res_multiplier, docked ? "docked" : "handheld");
+#else
     r.res_multiplier = cc.resolution_multiplier;
+#endif
     r.set_vsync_state(cc.v_sync);
     r.set_surface_sync_state(cc.disable_surface_sync);
+    r.set_surface_sync_max_pixels(cc.surface_sync_max_pixels);
     r.set_screen_filter(cc.screen_filter);
     r.set_fsr_sharpness(cc.fsr_sharpness);
     r.set_anisotropic_filtering(cc.anisotropic_filtering);
@@ -740,6 +782,7 @@ void apply_runtime_settings(EmuEnvState &emuenv) {
     auto &r = *emuenv.renderer;
     r.set_vsync_state(cc.v_sync);
     r.set_surface_sync_state(cc.disable_surface_sync);
+    r.set_surface_sync_max_pixels(cc.surface_sync_max_pixels);
     r.set_screen_filter(cc.screen_filter);
     r.set_fsr_sharpness(cc.fsr_sharpness);
     r.set_anisotropic_filtering(cc.anisotropic_filtering);

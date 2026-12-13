@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <audio/state.h>
+#include <ngs/hw_mixer.h>
 
 #include <audio/impl/null_audio.h>
 #ifdef __SWITCH__
@@ -53,6 +54,11 @@ void AudioState::stop_all_ports() {
 
 void AudioState::deinit() {
     stop_all_ports();
+
+    if (adapter) {
+        if (ngs::HardwareMixer *hw = adapter->get_ngs_hw_mixer())
+            hw->release_all_voices();
+    }
 
     const std::lock_guard<std::mutex> lock(mutex);
 
@@ -173,9 +179,11 @@ void AudioState::audio_output(AudioOutPort &out_port, const void *buffer) {
 
 void AudioState::set_volume(AudioOutPort &out_port, float volume) {
     out_port.volume = volume;
+    const float effective = volume * global_volume;
+    out_port.mix_volume.store(effective, std::memory_order_relaxed);
     AudioAdapter *const port_backend = out_port.backend ? out_port.backend : adapter.get();
     if (port_backend)
-        port_backend->set_volume(out_port, volume * global_volume);
+        port_backend->set_volume(out_port, effective);
 }
 
 void AudioState::set_global_volume(float volume) {
@@ -183,9 +191,11 @@ void AudioState::set_global_volume(float volume) {
     //  Update adapter volume for each port.
     const std::lock_guard lock(mutex);
     for (const auto &[_, port] : out_ports) {
+        const float effective = port->volume * volume;
+        port->mix_volume.store(effective, std::memory_order_relaxed);
         AudioAdapter *const port_backend = port->backend ? port->backend : adapter.get();
         if (port_backend)
-            port_backend->set_volume(*port, port->volume * volume);
+            port_backend->set_volume(*port, effective);
     }
 }
 
@@ -212,4 +222,13 @@ void AudioState::wake_all_ports() {
         adapter->wake_all_ports();
     if (silent_adapter)
         silent_adapter->wake_all_ports();
+}
+
+ngs::HardwareMixer *AudioState::get_ngs_hw_mixer() {
+    return adapter ? adapter->get_ngs_hw_mixer() : nullptr;
+}
+
+uint32_t AudioState::get_port_queued_us(AudioOutPort &out_port) {
+    AudioAdapter *const port_backend = out_port.backend ? out_port.backend : adapter.get();
+    return port_backend ? port_backend->get_port_queued_us(out_port) : 0;
 }

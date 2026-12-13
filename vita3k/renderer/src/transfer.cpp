@@ -38,10 +38,6 @@
 // keywords.h must be after tracy.h for msvc compiler
 #include <util/keywords.h>
 
-extern "C" {
-#include <libswscale/swscale.h>
-}
-
 namespace renderer {
 
 template <typename T, SceGxmTransferColorKeyMode mode, SceGxmTransferType src_type, SceGxmTransferType dst_type>
@@ -347,57 +343,63 @@ COMMAND(handle_transfer_downscale) {
             return;
         }
 
-        AVPixelFormat pixel_fmt = AV_PIX_FMT_NONE;
-        switch (src->format) {
-        case SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR:
-            pixel_fmt = AV_PIX_FMT_RGB565LE;
-            break;
-        case SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR:
-            pixel_fmt = AV_PIX_FMT_RGB24;
-            break;
-        case SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR:
-            pixel_fmt = AV_PIX_FMT_RGBA;
-            break;
-        default:
-            break;
-        }
-
         uint8_t *src_ptr = src->address.cast<uint8_t>().get(mem);
         uint8_t *dst_ptr = dst->address.cast<uint8_t>().get(mem);
 
-        if (pixel_fmt != AV_PIX_FMT_NONE && src->stride > 0 && dst->stride > 0) {
-            // ffmpeg reads a little past the last row, which can be the end of the mapped memory
-            constexpr uint32_t overread = 64;
-            std::vector<uint8_t> padded_src;
-            const Ptr<uint8_t> last_read(static_cast<Address>(src->address.address() + src_size + overread - 1));
-            if (!last_read.valid(mem) || last_read.get(mem) != src_ptr + src_size + overread - 1) {
-                padded_src.resize(src_size + overread);
-                memcpy(padded_src.data(), src_ptr, src_size);
-                src_ptr = padded_src.data();
+        const bool exact_2x = src->stride > 0 && dst->stride > 0
+            && src->width >= dst->width * 2 && src->height >= dst->height * 2;
+        if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    const uint8_t *p0 = r0 + x * 8;
+                    const uint8_t *p1 = r1 + x * 8;
+                    d[x * 4 + 0] = static_cast<uint8_t>((p0[0] + p0[4] + p1[0] + p1[4] + 2) >> 2);
+                    d[x * 4 + 1] = static_cast<uint8_t>((p0[1] + p0[5] + p1[1] + p1[5] + 2) >> 2);
+                    d[x * 4 + 2] = static_cast<uint8_t>((p0[2] + p0[6] + p1[2] + p1[6] + 2) >> 2);
+                    d[x * 4 + 3] = static_cast<uint8_t>((p0[3] + p0[7] + p1[3] + p1[7] + 2) >> 2);
+                }
             }
-
-            // use ffmpeg with the avg filter
-            SwsContext *ctx = sws_getContext(src->width, src->height, pixel_fmt, dst->width, dst->height, pixel_fmt, SWS_AREA, nullptr, nullptr, nullptr);
-            if (ctx == nullptr) {
-                LOG_ERROR("Failed to get ffmpeg context for format 0x{:0X}", fmt::underlying(src->format));
-            } else {
-                const uint8_t *const src_planes[4] = { src_ptr };
-                uint8_t *const dst_planes[4] = { dst_ptr };
-                const int src_strides[4] = { src->stride };
-                const int dst_strides[4] = { dst->stride };
-                sws_scale(ctx, src_planes, src_strides, 0, src->height, dst_planes, dst_strides);
-                sws_freeContext(ctx);
+        } else if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    const uint8_t *p0 = r0 + x * 6;
+                    const uint8_t *p1 = r1 + x * 6;
+                    d[x * 3 + 0] = static_cast<uint8_t>((p0[0] + p0[3] + p1[0] + p1[3] + 2) >> 2);
+                    d[x * 3 + 1] = static_cast<uint8_t>((p0[1] + p0[4] + p1[1] + p1[4] + 2) >> 2);
+                    d[x * 3 + 2] = static_cast<uint8_t>((p0[2] + p0[5] + p1[2] + p1[5] + 2) >> 2);
+                }
             }
-
+        } else if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    uint16_t p00, p01, p10, p11;
+                    memcpy(&p00, r0 + x * 4, sizeof(uint16_t));
+                    memcpy(&p01, r0 + x * 4 + 2, sizeof(uint16_t));
+                    memcpy(&p10, r1 + x * 4, sizeof(uint16_t));
+                    memcpy(&p11, r1 + x * 4 + 2, sizeof(uint16_t));
+                    const uint32_t c0 = ((p00 & 0x001Fu) + (p01 & 0x001Fu) + (p10 & 0x001Fu) + (p11 & 0x001Fu) + 2) >> 2;
+                    const uint32_t c1 = (((p00 >> 5) & 0x003Fu) + ((p01 >> 5) & 0x003Fu) + ((p10 >> 5) & 0x003Fu) + ((p11 >> 5) & 0x003Fu) + 2) >> 2;
+                    const uint32_t c2 = (((p00 >> 11) & 0x001Fu) + ((p01 >> 11) & 0x001Fu) + ((p10 >> 11) & 0x001Fu) + ((p11 >> 11) & 0x001Fu) + 2) >> 2;
+                    const uint16_t out = static_cast<uint16_t>(c0 | (c1 << 5) | (c2 << 11));
+                    memcpy(d + x * 2, &out, sizeof(uint16_t));
+                }
+            }
         } else {
-            // fallback, not (entirely) supported by ffmpeg
-            // slow and not entirely accurate (nearest instead of average) fallback
-
+            // nearest fallback for other formats or negative strides
             auto perform_downscale = [&]<typename T>(T type) {
                 for (size_t y = 0; y < dst->height; y++) {
                     // stride is in bytes
-                    T *src_line = reinterpret_cast<T *>(src_ptr + static_cast<size_t>(src->stride) * y * 2);
-                    T *dst_line = reinterpret_cast<T *>(dst_ptr + static_cast<size_t>(dst->stride) * y);
+                    T *src_line = reinterpret_cast<T *>(src_ptr + static_cast<ptrdiff_t>(src->stride) * y * 2);
+                    T *dst_line = reinterpret_cast<T *>(dst_ptr + static_cast<ptrdiff_t>(dst->stride) * y);
                     for (size_t x = 0; x < dst->width; x++) {
                         dst_line[x] = src_line[2 * x];
                     }

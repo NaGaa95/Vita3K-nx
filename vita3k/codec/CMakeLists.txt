@@ -4,6 +4,8 @@ add_library(
     include/codec/state.h
     include/codec/types.h
     src/atrac9.cpp
+    src/atrac9_fast.cpp
+    src/atrac9_fast.h
     src/decoder.cpp
     src/aac.cpp
     src/h264.cpp

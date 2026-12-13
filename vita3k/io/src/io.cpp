@@ -29,8 +29,30 @@
 
 #include <rtc/rtc.h>
 #include <util/log.h>
+#include <map>
 #include <util/preprocessor.h>
+#include <util/save_activity.h>
 #include <util/string_utils.h>
+
+#ifdef VITA3K_SWITCH32
+// Saves step by step in boot.log (switch32_support.c appends and closes each
+// line at once, so it is on the card even when the console freezes): Project
+// Diva f froze the whole console on a save (2026-12) and vista.log, written in
+// batches, stopped before it. Opens for writing, writes (before and after),
+// closes, removes and renames under ux0/user; at most 600 lines a session.
+#include <atomic>
+extern "C" void switch32_boot_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static std::atomic<int> g_save_notes{ 0 };
+// Every call is a write, open for writing, close, remove or rename: under ux0/user
+// it also holds cheats for a moment (util/save_activity.h), past the 600 lines too.
+static bool save_noted(const std::string &path) {
+    if (path.find("/ux0/user/") == std::string::npos && !path.starts_with("savedata"))
+        return false;
+    save_activity_mark();
+    return g_save_notes < 600;
+}
+#define SAVE_NOTE(...) (g_save_notes++, switch32_boot_note(__VA_ARGS__))
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -875,6 +897,52 @@ static SceMode entry_permissions(const IOState &io, const char *path, const bool
     return IO_MODE_WRITABLE;
 }
 
+// rePatch and reAddcont, as the Vita plugins of those names do for mods: a
+// file in ux0:rePatch/<title id>/ is read in place of the game's own (app0:),
+// one in ux0:reAddcont/<title id>/ in place of its add-on content's
+// (addcont0:). Only titles that have such a folder pay for the extra lookup.
+static fs::path modded_path(const IOState &io, VitaIoDevice original_device, const std::string &translated_path, const fs::path &vita_fs_path) {
+    const char *folder = nullptr;
+    const std::string *prefix = nullptr;
+    if (original_device == VitaIoDevice::app0) {
+        folder = "rePatch";
+        prefix = &io.device_paths.app0;
+    } else if (original_device == VitaIoDevice::addcont0) {
+        folder = "reAddcont";
+        prefix = &io.device_paths.addcont0;
+    } else {
+        return {};
+    }
+    if (io.title_id.empty() || translated_path.size() <= prefix->size() + 1 || translated_path.compare(0, prefix->size(), *prefix) != 0)
+        return {};
+    const fs::path root = vita_fs_path / "ux0" / folder / io.title_id;
+    {
+        static std::mutex mutex;
+        static std::map<std::string, bool> roots;
+        const std::lock_guard<std::mutex> lock(mutex);
+        auto it = roots.find(root.string());
+        if (it == roots.end()) {
+            std::error_code ec;
+            const bool present = fs::is_directory(root, ec);
+            if (present)
+                LOG_INFO("Mods: files in {} replace the game's", root);
+            it = roots.emplace(root.string(), present).first;
+        }
+        if (!it->second)
+            return {};
+    }
+    const size_t start = translated_path.find_first_not_of('/', prefix->size());
+    if (start == std::string::npos)
+        return {};
+    const fs::path candidate = root / translated_path.substr(start);
+    std::error_code ec;
+    return fs::is_regular_file(candidate, ec) ? candidate : fs::path{};
+}
+
+fs::path find_mod_file(const IOState &io, VitaIoDevice original_device, const std::string &translated_path, const fs::path &vita_fs_path) {
+    return modded_path(io, original_device, translated_path, vita_fs_path);
+}
+
 SceUID open_file(IOState &io, const char *path, const int flags, const SceMode mode, const fs::path &vita_fs_path, const char *export_name) {
     // A null path is refused by the lookup
     if (!path)
@@ -918,6 +986,14 @@ SceUID open_file(IOState &io, const char *path, const int flags, const SceMode m
     }
 
     auto system_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio);
+    if (!(flags & (SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC | SCE_O_APPEND))) {
+        if (auto modded = modded_path(io, device_for_icase, translated_path, vita_fs_path); !modded.empty())
+            system_path = std::move(modded);
+    }
+#ifdef VITA3K_SWITCH32
+    if ((flags & (SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC | SCE_O_APPEND)) && save_noted(system_path.string()))
+        SAVE_NOTE("save: opening %s (flags 0x%X)", system_path.string().c_str(), static_cast<unsigned>(flags));
+#endif
 #ifdef __SWITCH__
     // The table stays locked until the descriptor is in it, so a path gets one host file
     const std::unique_lock<std::mutex> open_lock(io.fd_mutex);
@@ -1108,9 +1184,20 @@ int read_file(void *data, IOState &io, const SceUID fd, const SceSize size, cons
 
 // Writes at the stream position and flushes, so the other descriptors of the file see the data at once
 static SceSSize write_and_flush(const FileStats &file, const void *data, SceSize size, const char *export_name) {
+#ifdef VITA3K_SWITCH32
+    const bool noted = save_noted(file.get_system_location().string());
+    if (noted)
+        SAVE_NOTE("save: writing %u bytes at %lld to %s", static_cast<unsigned>(size), static_cast<long long>(file.tell()), file.get_system_location().string().c_str());
+#endif
     const SceOff written = file.write(data, 1, size);
-    if (std::fflush(file.get_file_pointer()) != 0)
-        return IO_ERROR(host_open_error(errno));
+    const int flushed = std::fflush(file.get_file_pointer());
+    const int error = errno;
+#ifdef VITA3K_SWITCH32
+    if (noted)
+        SAVE_NOTE("save: wrote %d%s", static_cast<int>(written), flushed != 0 ? ", but not to the card" : "");
+#endif
+    if (flushed != 0)
+        return IO_ERROR(host_open_error(error));
     return static_cast<SceSSize>(written);
 }
 
@@ -1282,6 +1369,17 @@ SceSSize pread_file(IOState &io, SceUID fd, void *data, SceSize size, SceOff off
         return IO_ERROR(SCE_ERROR_ERRNO_EINVAL);
     const SceOff read = file->read(data, 1, size);
     file->seek(pos, SCE_SEEK_SET);
+#ifdef __SWITCH__
+    // Reads that come up short are where FIOS archives go wrong; keep the first few.
+    static std::atomic<int> short_reads_logged{ 0 };
+    if (read < static_cast<SceOff>(size) && short_reads_logged.fetch_add(1) < 64) {
+        struct stat info{};
+        FILE *const stream = file->get_file_pointer();
+        const long long host_size = stream && fstat(fileno(stream), &info) == 0 ? static_cast<long long>(info.st_size) : -1;
+        LOG_WARN("{}: short read on fd {} ({}): {} of {} bytes at offset {}, file size {}", export_name, log_hex(fd),
+            file->get_vita_loc(), static_cast<long long>(read), size, static_cast<long long>(offset), host_size);
+    }
+#endif
     LOG_TRACE_IF(log_file_op && log_file_read, "{}: Reading {} bytes of fd {} at {}", export_name, read, log_hex(fd), log_hex(offset));
     return static_cast<SceSSize>(read);
 }
@@ -1324,9 +1422,12 @@ static uint8_t *host_buffer(const MemState &mem, Address buf, SceSize size, std:
     return copy.data();
 }
 
-int read_guest_buffer(IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, const char *export_name) {
+int read_guest_buffer(IOState &io, MemState &mem, SceUID fd, Address buf, SceSize size, const char *export_name) {
     std::vector<uint8_t> copy;
     uint8_t *const data = host_buffer(mem, buf, size, copy);
+    // The read lands straight in guest memory
+    if (data && copy.empty())
+        prepare_guest_write(mem, buf, size);
     const int result = read_file(data, io, fd, size, export_name);
     if (!copy.empty() && result > 0)
         copy_to_guest(mem, buf, copy.data(), result);
@@ -1341,9 +1442,12 @@ int write_guest_buffer(const IOState &io, const MemState &mem, SceUID fd, Addres
     return write_file(fd, data, size, io, export_name);
 }
 
-SceSSize pread_guest_buffer(IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, SceOff offset, const char *export_name) {
+SceSSize pread_guest_buffer(IOState &io, MemState &mem, SceUID fd, Address buf, SceSize size, SceOff offset, const char *export_name) {
     std::vector<uint8_t> copy;
     uint8_t *const data = host_buffer(mem, buf, size, copy);
+    // The read lands straight in guest memory
+    if (data && copy.empty())
+        prepare_guest_write(mem, buf, size);
     const SceSSize result = pread_file(io, fd, data, size, offset, export_name);
     if (!copy.empty() && result > 0)
         copy_to_guest(mem, buf, copy.data(), static_cast<uint32_t>(result));
@@ -1512,16 +1616,18 @@ static bool stat_host_entry(const IOState &io, const fs::path &file_path, const 
             std::lock_guard lock(io.fd_mutex);
             host_file = find_held_file(io, file_path);
         }
-        std::unique_lock<std::mutex> host_lock;
-        FILE *host_stream = nullptr;
+        SharedFilePtr shared;
         if (host_file) {
-            host_lock = std::unique_lock<std::mutex>(host_file->mutex);
+            std::lock_guard<std::mutex> host_lock(host_file->mutex);
             if (!host_file->closed)
-                host_stream = host_file->get_file_pointer();
+                shared = host_file->get_shared_file();
         }
-        result = host_stream
-            ? fstat(fileno(host_stream), &sb)
-            : stat(file_path.generic_string().c_str(), &sb);
+        if (shared && shared->stream) {
+            std::lock_guard<std::mutex> shared_lock(shared->mutex);
+            result = fstat(fileno(shared->stream.get()), &sb);
+        } else {
+            result = stat(file_path.generic_string().c_str(), &sb);
+        }
     }
     if (result < 0)
         return false;
@@ -1603,6 +1709,8 @@ int stat_file(IOState &io, const char *file, SceIoStat *statp, const fs::path &v
 
         const auto translated_path = translate_path(file, device, io.device_paths);
         file_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio);
+        if (auto modded = modded_path(io, device_for_icase, translated_path, vita_fs_path); !modded.empty())
+            file_path = std::move(modded);
 
         // A name the host can't hold isn't found
         std::error_code exists_error;
@@ -1851,7 +1959,17 @@ int close_file(IOState &io, const SceUID fd, const char *export_name) {
         const auto &opened_file = file.mapped();
         std::lock_guard lock(opened_file->mutex);
         opened_file->closed = true;
+#ifdef VITA3K_SWITCH32
+        const bool noted = opened_file->can_write_file() && save_noted(opened_file->get_system_location().string());
+        if (noted)
+            SAVE_NOTE("save: closing %s", opened_file->get_system_location().string().c_str());
+        const int closed = opened_file->close();
+        if (noted)
+            SAVE_NOTE("save: closed (%d)", closed);
+        if (closed != 0) {
+#else
         if (opened_file->close() != 0) {
+#endif
             LOG_ERROR("Failed to close file fd {}: host errno {}", log_hex(fd), errno);
             return IO_ERROR(SCE_ERROR_ERRNO_EIO);
         }
@@ -1869,6 +1987,10 @@ int remove_file(IOState &io, const char *file, const fs::path &vita_fs_path, con
     if (const int error = check_path_names(file, clean_file); error != 0)
         return IO_ERROR(error);
     file = clean_file.c_str();
+#ifdef VITA3K_SWITCH32
+    if (save_noted(file))
+        SAVE_NOTE("save: removing %s", file);
+#endif
     auto device = device::get_device(file);
     if (device == VitaIoDevice::_INVALID) {
         LOG_ERROR("Cannot find device for path: {}", file);
@@ -1921,6 +2043,10 @@ int rename(IOState &io, const char *old_name, const char *new_name, const fs::pa
     if (const int error = check_path_names(new_name, clean_new_name); error != 0)
         return IO_ERROR(error);
     new_name = clean_new_name.c_str();
+#ifdef VITA3K_SWITCH32
+    if (save_noted(old_name) || save_noted(new_name))
+        SAVE_NOTE("save: renaming %s to %s", old_name, new_name);
+#endif
     auto old_device = device::get_device(old_name);
     if (old_device == VitaIoDevice::_INVALID) {
         LOG_ERROR("Cannot find device for path: {}", old_name);
@@ -2280,7 +2406,7 @@ SceUID create_overlay(IOState &io, SceFiosProcessOverlay *fios_overlay) {
 
 // The first overlay (lowest order) that maps the path wins. An opaque one always
 // does; any other only when the file is there, else the next one is tried, then
-// the path itself (Sword Art Online's latest patch).
+// the path itself (Sword Art Online's latest patch). From Vita3K-Plus (nckstwrt).
 std::string resolve_path(IOState &io, const char *input, const fs::path &vita_fs_path, const SceUInt32 min_order, const SceUInt32 max_order) {
     std::lock_guard<std::mutex> lock(io.overlay_mutex);
 

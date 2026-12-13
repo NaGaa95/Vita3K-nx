@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <cstring>
 #include <shader/usse_translator.h>
 
 #include <SPIRV/GLSL.std.450.h>
@@ -877,7 +878,8 @@ bool USSETranslatorVisitor::vldst(
 
         int offset = m_spirv_params.literal_buffer_base + inst.opr.src1.num + inst.opr.src2.num;
         const uint8_t *literal_buffer = m_program.literal_buffer_data();
-        const float literal = *reinterpret_cast<const float *>(literal_buffer + offset);
+        float literal; // the offset need not be aligned (32-bit ARM faults on that)
+        std::memcpy(&literal, literal_buffer + offset, sizeof(literal));
 
         store(to_store, m_b.makeFloatConstant(literal), 0b1);
         continue;
@@ -893,7 +895,8 @@ bool USSETranslatorVisitor::vldst(
     // Maybe that's just how the memory map operates. I'm not sure. However the literals on all shader so far is that
     // Another thing is that, when moe expand is not enable, there seems to be 4 bytes added before fetching... No absolute prove.
     // Maybe moe expand means it's not fetching after all? Dunno
-    // A thread buffer register offset holds the per-thread stride in its upper half and the byte offset in its lower half.
+    // A thread buffer register offset holds the per-thread stride in its upper half
+    // and the byte offset in its lower half. From Vita3K-Plus (nckstwrt).
     constexpr uint32_t REG_INDEX_BASE = 0x10000;
     spv::Id reg_index_base_cst = m_b.makeIntConstant(REG_INDEX_BASE);
     spv::Id i32_type = m_b.makeIntType(32);
@@ -927,6 +930,7 @@ bool USSETranslatorVisitor::vldst(
             return true;
         }
 
+        // The base is a number, not a SPIR-V id. From Vita3K-Plus (nckstwrt).
         if (m_spirv_params.thread_buffer_base != 0)
             source_1 = m_b.createBinOp(spv::OpIAdd, i32_type, source_1, m_b.makeIntConstant(m_spirv_params.thread_buffer_base));
 

@@ -47,8 +47,11 @@ public:
     void present(bool new_frame, const Show &show) {
         const DkImage *const generated = generate(new_frame);
         const uint64_t start = now_ns();
-        if (!generated || show(*generated))
+        if (!generated || show(*generated)) {
+            if (generated)
+                count_generated();
             show(display.handle);
+        }
         pacer.PresentTime(now_ns() - start);
     }
     // for frames shown without it
@@ -81,6 +84,8 @@ private:
     void update_shaders();
     void update_display_rate(bool enabled);
     const DkImage *generate(bool new_frame);
+    // for the performance overlay
+    void count_generated();
 };
 
 } // namespace renderer::deko3d

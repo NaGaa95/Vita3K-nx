@@ -18,6 +18,7 @@
 #include <renderer/deko3d/lsfg.h>
 
 #include <renderer/deko3d/state.h>
+#include <renderer/lsfg_file.h>
 
 #include <util/align.h>
 #include <util/log.h>
@@ -35,12 +36,10 @@ namespace renderer::deko3d {
 
 namespace lsfg {
 
-// shared with the Vulkan renderer
-constexpr const char *DLL_PATH = "/switch/vita3k/lsfg/Lossless.dll";
 #ifdef __SWITCH2__
-constexpr const char *CACHE_PATH = "/switch/vita3k/cache/lsfg-drako3d";
+constexpr const char *CACHE_PATH = VITA3K_SWITCH_SD_DIR "cache/lsfg-drako3d";
 #else
-constexpr const char *CACHE_PATH = "/switch/vita3k/cache/lsfg-deko3d";
+constexpr const char *CACHE_PATH = VITA3K_SWITCH_SD_DIR "cache/lsfg-deko3d";
 #endif
 
 static std::atomic<bool> session_prepared{ false };
@@ -50,22 +49,22 @@ static std::atomic<bool> session_failed{ false };
 static Deko3DLSFG::Config session_config;
 [[maybe_unused]] static bool session_output_120hz = false;
 
-void begin_session(bool requested, float flow_scale, bool performance_mode, bool output_120hz) {
+void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz) {
     end_session();
     session_config.performance = performance_mode;
     session_config.flowDenominator = flow_scale >= 1.0f ? 1 : flow_scale == 0.5f ? 2
                                                                                  : 4;
     session_output_120hz = output_120hz;
-    if (!requested)
+    if (!prepare)
         return;
 
-    std::FILE *const file = std::fopen(DLL_PATH, "rb");
-    if (!file) {
-        LOG_WARN("LSFG: {} is missing", DLL_PATH);
+    if (!lsfg_file::is_installed()) {
+        LOG_WARN("LSFG: {} is missing", lsfg_file::SHARED_PATH);
         return;
     }
-    std::fclose(file);
     session_prepared = true;
+    // Off unless the quick menu's button turned it on for this game
+    session_enabled = start_on;
 }
 
 void end_session() {
@@ -108,7 +107,7 @@ void *FrameGeneration::prepare(void *self) {
     switch_pin_to_app_cores("LSFG shader thread");
     svcSetThreadPriority(CUR_THREAD_HANDLE, 63);
     const private_heap::ThreadHeap heap;
-    generation.prepared = Deko3DLSFG::PrepareShaders(lsfg::session_config.performance, generation.cancel_preparation, lsfg::DLL_PATH, lsfg::CACHE_PATH);
+    generation.prepared = Deko3DLSFG::PrepareShaders(lsfg::session_config.performance, generation.cancel_preparation, lsfg_file::path(), lsfg::CACHE_PATH);
     generation.preparation_done.store(true, std::memory_order_release);
     return nullptr;
 }
@@ -182,7 +181,12 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
         services.scratchPerWarp = PER_WARP_SCRATCH_SIZE;
         services.allocate = [device = state.device](uint32_t bytes, uint32_t flags, const char *) {
             const uint32_t size = align(bytes, static_cast<uint32_t>(DK_MEMBLOCK_ALIGNMENT));
-            return has_memory(size) ? dk::UniqueMemBlock{ dk::MemBlockMaker{ device, size }.setFlags(flags).create() } : dk::UniqueMemBlock{};
+            if (!has_memory(size))
+                return dk::UniqueMemBlock{};
+            dk::UniqueMemBlock block{ dk::MemBlockMaker{ device, size }.setFlags(gpu_only_flags(flags)).create() };
+            if (is_gpu_only(flags))
+                flush_gpu_only(block);
+            return block;
         };
         // the generator is only destroyed when the GPU is idle
         services.retire = [](dk::UniqueMemBlock) {};
@@ -233,6 +237,10 @@ const DkImage *FrameGeneration::generate(bool new_frame) {
         generating = false;
     }
     return generated ? generator->GeneratedImage() : nullptr;
+}
+
+void FrameGeneration::count_generated() {
+    state.generated_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
 void FrameGeneration::destroy() {

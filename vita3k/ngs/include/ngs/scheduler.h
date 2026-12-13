@@ -22,6 +22,7 @@
 #include <mem/ptr.h>
 
 #include <condition_variable>
+#include <memory>
 #include <queue>
 #include <vector>
 
@@ -36,6 +37,7 @@ struct Patch;
 struct Rack;
 struct System;
 struct State;
+struct SchedulerScratch;
 
 enum class PendingType {
     ReleaseRack,
@@ -68,6 +70,12 @@ struct VoiceScheduler {
     std::recursive_mutex mutex;
     std::condition_variable_any condvar;
     bool is_updating = false;
+    SceUID updating_thread = 0;
+    bool hw_was_active = false;
+    std::unique_ptr<SchedulerScratch> scratch;
+
+    VoiceScheduler();
+    ~VoiceScheduler();
 
 protected:
     void deque_insert(const MemState &mem, Voice *voice);
@@ -86,6 +94,8 @@ public:
     bool off(const MemState &mem, Voice *voice);
 
     void update(KernelState &kern, MemState &mem, const SceUID thread_id);
+    // Diagnostic: playing and finishing voices, logged every 30 s (scheduler.cpp).
+    void census();
 
     Ptr<Patch> patch(const MemState &mem, SceNgsPatchSetupInfo *info);
 };

@@ -95,7 +95,19 @@ void PlayerState::switch_video(const std::string &path) {
     free_video();
     video_playing = path;
 
-    int error = avformat_open_input(&format, path.c_str(), nullptr, nullptr);
+    // A Switch path starts with "sdmc:", which FFmpeg reads as a protocol's name
+    // (and finds none): "file:" first opens it as a file.
+#ifdef __SWITCH__
+    const std::string url = path.starts_with("sdmc:") ? "file:" + path : path;
+#else
+    const std::string &url = path;
+#endif
+    int error = avformat_open_input(&format, url.c_str(), nullptr, nullptr);
+    if (error != 0) {
+        char text[AV_ERROR_MAX_STRING_SIZE] = {};
+        av_strerror(error, text, sizeof(text));
+        LOG_ERROR("Video player: FFmpeg could not open {}: {}", path, text);
+    }
     assert(error == 0);
 
     // Load stream info.

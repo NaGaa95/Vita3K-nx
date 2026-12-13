@@ -68,6 +68,7 @@ uint32_t get_block_height(DkImageFormat format);
 uint32_t get_component_count(DkImageFormat format);
 uint32_t get_first_component_bits(DkImageFormat format); // red, or depth for depth formats
 bool is_integer_format(DkImageFormat format);
+bool is_non_filterable_float_format(DkImageFormat format);
 DkImageFormat linear_to_srgb(DkImageFormat format);
 DkImageFormat srgb_to_linear(DkImageFormat format);
 bool can_render(DkImageFormat format);

@@ -20,10 +20,39 @@
 #include <shader/usse_program_analyzer.h>
 #include <shader/usse_types.h>
 
+#include <atomic>
 #include <cassert>
 #include <queue>
+#include <set>
+#include <stdexcept>
 
 namespace shader::usse {
+namespace {
+thread_local std::chrono::steady_clock::time_point translation_deadline = std::chrono::steady_clock::time_point::max();
+std::atomic<bool> translations_stopped{ false };
+} // namespace
+
+void set_translation_deadline(std::chrono::steady_clock::time_point deadline) {
+    translation_deadline = deadline;
+}
+
+std::chrono::steady_clock::time_point get_translation_deadline() {
+    return translation_deadline;
+}
+
+void stop_translations(bool stop) {
+    translations_stopped.store(stop, std::memory_order_relaxed);
+}
+
+void check_translation_deadline() {
+    if (translation_deadline == std::chrono::steady_clock::time_point::max())
+        return;
+    if (translations_stopped.load(std::memory_order_relaxed))
+        throw std::runtime_error("the translation was stopped");
+    if (std::chrono::steady_clock::now() > translation_deadline)
+        throw std::runtime_error("the translation went past its time limit");
+}
+
 bool is_kill(const std::uint64_t inst) {
     return (inst >> 59) == 0b11111 && (((inst >> 32) & ~0xF8FFFFFF) >> 24) == 1 && ((inst >> 32) & ~0xFFCFFFFF) >> 20 == 3;
 }
@@ -78,7 +107,7 @@ std::uint8_t get_predicate(const std::uint64_t inst) {
 
     // VMAD normal version and VMAD2: predicates only occupy two bits (short
     // vector predicates). VMAD2 used to return the raw bits (Gundam Breaker 3's
-    // mechs).
+    // mechs). From Vita3K-Plus (nckstwrt).
     case 0b00000:
     case 0b00100:
     case 0b00101: {
@@ -203,6 +232,9 @@ int get_uniform_buffer_sizes(const SceGxmProgram &program, UniformBufferSizes &s
 
 UniformBufferSizes get_uniform_read_sizes(const SceGxmProgram &program) {
     constexpr uint32_t register_count = 128;
+    // Dynamically indexed memory buffers (such as 256-bone skinning palettes with 4x3 or 4x4 matrices)
+    // can legitimately read past both their declared GXP size and the 8 KiB UBO guess.
+    constexpr uint32_t indexed_buffer_floats = 4096;
 
     UniformBufferSizes sizes{};
     for (const auto &buffer : shader::get_program_input(program).uniform_buffers) {
@@ -211,7 +243,7 @@ UniformBufferSizes get_uniform_read_sizes(const SceGxmProgram &program) {
 
         // registers are loaded whole, even past the declared size, and indexed buffers can be read past it too
         const uint32_t in_registers = buffer.reg_start_offset < register_count ? std::min<uint32_t>(buffer.reg_block_size, register_count - buffer.reg_start_offset) : 0;
-        const uint32_t size = buffer.size <= in_registers ? in_registers : static_cast<uint32_t>(SCE_GXM_MAX_UB_IN_FLOAT_UNIT);
+        const uint32_t size = buffer.size <= in_registers ? in_registers : std::max(buffer.size, indexed_buffer_floats);
         const size_t index = buffer.index < SCE_GXM_MAX_UNIFORM_BUFFERS ? buffer.index + SCE_GXM_UNIFORM_BUFFER_OFFSET : SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
         sizes[index] = (size * 4 + 15) / 16 * 16;
     }
@@ -251,8 +283,9 @@ void get_attribute_informations(const SceGxmProgram &program, AttributeInformati
             }
 
             bool regformat = (vertex_varyings_ptr->untyped_pa_regs & ((uint64_t)1 << parameter.resource_index)) != 0;
-            locmap.emplace(parameter.resource_index, AttributeInformation(fcount_allocated / 4, parameter.type, parameter.component_count, is_integer, is_signed, regformat));
-            fcount_allocated += ((parameter.array_size * parameter.component_count + 3) / 4) * 4;
+            const uint32_t component_count = parameter.array_size * parameter.component_count;
+            locmap.emplace(parameter.resource_index, AttributeInformation(fcount_allocated / 4, parameter.type, static_cast<uint16_t>(component_count), is_integer, is_signed, regformat));
+            fcount_allocated += ((component_count + 3) / 4) * 4;
         }
     }
 }
@@ -377,6 +410,17 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
             return_offset = baddr;
     }
 
+    // Past the program's last instruction there is nothing to read (a loop with no end
+    // found used to run on through whatever memory followed the program).
+    const auto read = [&](USSEOffset off) -> std::uint64_t {
+        return off <= end_offset ? read_func(off) : 0;
+    };
+
+    // Every instruction is looked at about once for each copy of the code it is in (a
+    // subroutine's for each call), so hundreds of times that is a program going round.
+    const std::uint64_t max_steps = (static_cast<std::uint64_t>(end_offset) + 1) * (calls_stack.size() + 1) * 256 + (1u << 20);
+    std::uint64_t steps = 0;
+
     std::uint32_t start_offset = return_offset;
     std::queue<BlockInvestigateRequest> investigate_queue;
     for (const auto call : calls_stack) {
@@ -397,8 +441,21 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
         current_code->offset = request.begin_offset;
         current_code->size = 0;
 
+        // The scan moves forward, except where a jump is followed back: a jump followed
+        // back twice from the same place would follow it for ever, with a new node each time.
+        std::set<USSEOffset> followed_back;
+        const auto check_jump = [&](USSEOffset from, USSEOffset to) {
+            if (to <= from && !followed_back.insert(from).second)
+                throw std::runtime_error(fmt::format("control flow the shader analyzer cannot follow (jump at {} to {})", from, to));
+        };
+
         for (auto baddr = request.begin_offset; baddr <= request.end_offset; baddr += 1) {
-            auto inst = read_func(baddr);
+            if (++steps > max_steps)
+                throw std::runtime_error("control flow the shader analyzer cannot follow (too many steps)");
+            if ((steps & 0xFF) == 0)
+                check_translation_deadline();
+
+            auto inst = read(baddr);
 
             if (inst == 0) {
                 break;
@@ -468,6 +525,7 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                             break;
                         }
 
+                        check_jump(baddr, follow_dest);
                         baddr = follow_dest - 1;
 
                         current_code_inst = std::make_unique<USSECodeNode>(request.block_node);
@@ -542,6 +600,7 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                         current_code = reinterpret_cast<USSECodeNode *>(current_code_inst.get());
 
                         current_code->offset = merge_point;
+                        check_jump(baddr, merge_point);
                         baddr = current_code->offset - 1;
                     }
                 }
@@ -554,7 +613,10 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                     }
                 }
 
-                assert((found_offset != 0xFFFFFFFF) && "Offset to end loop not found!");
+                // Every jump back here is conditional (a do-while): not followed yet. The
+                // loop used to end at offset 0xFFFFFFFF and the scan to start again from 0.
+                if (found_offset == 0xFFFFFFFF)
+                    throw std::runtime_error(fmt::format("a loop at {} with no unconditional jump back", baddr));
 
                 // Smell like a loop ! Create a loop node
                 // The outer farest with no conditional jump should be the one we are looking for
@@ -575,6 +637,7 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                 current_code = reinterpret_cast<USSECodeNode *>(current_code_inst.get());
 
                 current_code->offset = found_offset + 1;
+                check_jump(baddr, found_offset + 1);
                 baddr = current_code->offset - 1;
             } else {
                 bool is_predicate_invalidated = false;
@@ -582,6 +645,7 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                 std::uint8_t predicate_writed_to = 0;
                 if (does_write_to_predicate(inst, predicate_writed_to)) {
                     // The negated forms are not at +5 for P2 and P3 (NEGP2 is after PN).
+                    // From Vita3K-Plus (nckstwrt).
                     static constexpr ExtPredicate negated[] = { ExtPredicate::NEGP0, ExtPredicate::NEGP1, ExtPredicate::NEGP2, ExtPredicate::PN };
                     is_predicate_invalidated = ((predicate_writed_to + 1) == current_code->condition)
                         || (predicate_writed_to < 4 && static_cast<std::uint8_t>(negated[predicate_writed_to]) == current_code->condition);

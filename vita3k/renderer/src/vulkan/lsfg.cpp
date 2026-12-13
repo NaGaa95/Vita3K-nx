@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vita3K team
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <renderer/lsfg_file.h>
 #include <renderer/vulkan/lsfg.h>
 #include <renderer/vulkan/state.h>
 
@@ -50,6 +51,8 @@ struct SessionState
   VkExtent2D extent{};
   std::vector<VkImage> images;
   LsfgNxRuntime* runtime = nullptr;
+  // the runtime's presents: it shows a generated frame before each one but the first
+  std::uint64_t runtime_presents = 0;
 
   std::uint64_t last_source_present_ns = 0;
   double source_interval_ns = 0.0;
@@ -164,14 +167,10 @@ bool RequestHighRefreshLocked(bool request)
 
 bool is_dll_installed()
 {
-  std::FILE* file = std::fopen(DLL_PATH, "rb");
-  if (!file)
-    return false;
-  std::fclose(file);
-  return true;
+  return lsfg_file::is_installed();
 }
 
-void begin_session(bool requested, float flow_scale, bool performance_mode, bool output_120hz)
+void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz)
 {
   std::lock_guard lock{s_state.mutex};
 
@@ -190,7 +189,7 @@ void begin_session(bool requested, float flow_scale, bool performance_mode, bool
   ResetRateTrackingLocked();
 
   const bool dll_installed = is_dll_installed();
-  if (!requested)
+  if (!prepare)
   {
     s_state.status = "Disabled in the launcher";
     return;
@@ -203,7 +202,11 @@ void begin_session(bool requested, float flow_scale, bool performance_mode, bool
 
 
   s_state.prepared.store(true, std::memory_order_release);
-  s_state.status = "Prepared; enable it from the in-game quick menu";
+  // Off unless the quick menu's button turned it on for this game (from when its
+  // swapchain is registered)
+  s_state.enabled.store(start_on, std::memory_order_release);
+  s_state.status = start_on ? "Prepared; on once the game's screen is up" :
+                              "Prepared; enable it from the in-game quick menu";
 }
 
 void end_session()
@@ -400,11 +403,12 @@ vk::Result present(VKState& state, const vk::PresentInfoKHR& present_info)
         .extent = s_state.extent,
         .swapchain_images = s_state.images.data(),
         .swapchain_image_count = static_cast<std::uint32_t>(s_state.images.size()),
-        .shader_dll_path = DLL_PATH,
+        .shader_dll_path = lsfg_file::path(),
         .flow_scale = flow_scale,
         .performance_mode = s_state.performance_mode,
     };
     s_state.runtime = lsfg_nx_create(&create_info);
+    s_state.runtime_presents = 0;
     if (!s_state.runtime)
     {
       LOG_ERROR("LSFG: initialization failed");
@@ -428,6 +432,10 @@ vk::Result present(VKState& state, const vk::PresentInfoKHR& present_info)
     // The bridge did not consume this presentation.
     return PresentNormally(state, present_info);
   }
+
+  // for the performance overlay
+  if (s_state.runtime_presents++ > 0 && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+    state.generated_frames.fetch_add(1, std::memory_order_relaxed);
 
   if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
   {

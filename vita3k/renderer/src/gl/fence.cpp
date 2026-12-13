@@ -59,6 +59,15 @@ bool Fence::wait_for_signal() {
     }
 
     GLenum error = GL_WAIT_FAILED;
+#ifdef __SWITCH__
+    // One blocking wait. Polling with glGetSynciv spins, and with Mesa's
+    // glthread every poll also drains its whole command queue first.
+    do {
+        error = glClientWaitSync(sync_, GL_SYNC_FLUSH_COMMANDS_BIT, 100'000'000); // 100 ms a round
+    } while (error == GL_TIMEOUT_EXPIRED);
+    if (error != GL_ALREADY_SIGNALED && error != GL_CONDITION_SATISFIED)
+        LOG_ERROR("Unknown error while retrieving wait sync result {}", error);
+#else
     bool is_done = false;
     bool check_status = false;
 
@@ -93,6 +102,7 @@ bool Fence::wait_for_signal() {
             }
         }
     }
+#endif
 
     signaled_ = ((error == GL_ALREADY_SIGNALED) || (error == GL_CONDITION_SATISFIED));
 

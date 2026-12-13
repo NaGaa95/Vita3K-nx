@@ -26,11 +26,14 @@
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <algorithm>
+
 TRACY_MODULE_NAME(SceNgs);
 
 
 // Rack teardown frees the voice's mutex with no notice; confirm it's still racked before locking a stale voice.
 static bool voice_is_racked(EmuEnvState &emuenv, const ngs::Voice *voice) {
+    const std::lock_guard<std::mutex> systems_lock(emuenv.ngs.systems_mutex);
     for (ngs::System *system : emuenv.ngs.systems) {
         if (!system)
             continue;
@@ -78,36 +81,33 @@ static_assert(sizeof(SceNgsPatchDeliveryInfo) == 20);
 
 static ngs::Voice *find_patch_source_voice(ngs::State &ngs, const MemState &mem, const Ptr<ngs::Patch> patch,
     std::unique_lock<std::recursive_mutex> &scheduler_lock) {
-    for (ngs::System *system : ngs.systems) {
-        if (!system) {
-            continue;
-        }
+    if (!patch)
+        return nullptr;
 
-        std::unique_lock<std::recursive_mutex> lock(system->voice_scheduler().mutex);
-        for (ngs::Rack *rack : system->racks()) {
-            if (!rack) {
-                continue;
-            }
+    ngs::System *system = nullptr;
+    ngs::Rack *rack = nullptr;
+    ngs::Voice *voice = nullptr;
+    if (!ngs::find_patch_owner(patch.address(), system, rack, voice) || !system || !rack || !voice)
+        return nullptr;
 
-            for (const Ptr<ngs::Voice> voice_handle : rack->voices) {
-                ngs::Voice *voice = voice_handle.get(mem);
-                if (!voice) {
-                    continue;
-                }
+    std::unique_lock<std::mutex> systems_lock(ngs.systems_mutex);
+    if (!std::ranges::contains(ngs.systems, system))
+        return nullptr;
 
-                for (const auto &patches : voice->patches()) {
-                    for (const Ptr<ngs::Patch> owned_patch : patches) {
-                        if (owned_patch == patch) {
-                            scheduler_lock = std::move(lock);
-                            return voice;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    std::unique_lock<std::recursive_mutex> lock(system->voice_scheduler().mutex);
+    systems_lock.unlock();
+    if (!std::ranges::contains(system->racks(), rack))
+        return nullptr;
 
-    return nullptr;
+    ngs::System *cur_system = nullptr;
+    ngs::Rack *cur_rack = nullptr;
+    ngs::Voice *cur_voice = nullptr;
+    if (!ngs::find_patch_owner(patch.address(), cur_system, cur_rack, cur_voice)
+        || cur_system != system || cur_rack != rack || cur_voice != voice)
+        return nullptr;
+
+    scheduler_lock = std::move(lock);
+    return voice;
 }
 
 enum SceNgsErrorCode : uint32_t {
@@ -390,30 +390,32 @@ EXPORT(SceInt32, sceNgsRackRelease, ngs::Rack *rack, Ptr<void> callback) {
     if (!emuenv.cfg.current_config.ngs_enable)
         return SCE_NGS_OK;
 
-    if (!rack)
+    if (!rack || !rack->system)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
-    std::unique_lock<std::recursive_mutex> lock(rack->system->voice_scheduler().mutex);
-    if (!rack->system->voice_scheduler().is_updating && !callback) {
-        ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
-    } else if (!callback) {
-        // wait for the update to finish
-        // if this is called in an interrupt handler it will softlock ngs
-        // but I don't think this is allowed (and if it is I don't know how to prevent this)
-        LOG_WARN_ONCE("sceNgsRackRelease called in a synchronous way during a ngs update, contact devs if your game softlocks now.");
-
+    ngs::System *system = rack->system;
+    ngs::VoiceScheduler &scheduler = system->voice_scheduler();
+    std::unique_lock<std::recursive_mutex> lock(scheduler.mutex);
+    if (!scheduler.is_updating && !callback) {
+        if (std::ranges::contains(system->racks(), rack))
+            ngs::release_rack(emuenv.ngs, emuenv.mem, system, rack);
+    } else if (!callback && scheduler.updating_thread != thread_id) {
+        // Wait for the other thread's NGS update to finish before releasing the rack.
         guest_sched_release_for_block();
-        rack->system->voice_scheduler().condvar.wait(lock, [&] { return !rack->system->voice_scheduler().is_updating; });
-        ngs::release_rack(emuenv.ngs, emuenv.mem, rack->system, rack);
+        scheduler.condvar.wait(lock, [&] { return !scheduler.is_updating; });
+        if (std::ranges::contains(system->racks(), rack))
+            ngs::release_rack(emuenv.ngs, emuenv.mem, system, rack);
     } else {
-        // destroy rack asynchronously
+        // Asynchronous release, or a synchronous release called from an NGS callback on the
+        // updating thread: defer destruction until the end of update() so we neither self-deadlock
+        // on condvar nor invalidate active pointers held by VoiceScheduler::update().
         ngs::OperationPending op;
         op.type = ngs::PendingType::ReleaseRack;
-        op.system = rack->system;
+        op.system = system;
         op.release_data.state = &emuenv.ngs;
         op.release_data.rack = rack;
         op.release_data.callback = callback.address();
-        rack->system->voice_scheduler().operations_pending.push(op);
+        scheduler.operations_pending.push(op);
     }
 
     return SCE_NGS_OK;
@@ -467,12 +469,15 @@ EXPORT(SceInt32, sceNgsSystemRelease, ngs::System *system) {
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     {
-        std::unique_lock<std::recursive_mutex> lock(system->voice_scheduler().mutex);
-        if (system->voice_scheduler().is_updating) {
-            LOG_WARN_ONCE("sceNgsSystemRelease called during a ngs update, contact devs if your game softlocks now.");
+        ngs::VoiceScheduler &scheduler = system->voice_scheduler();
+        std::unique_lock<std::recursive_mutex> lock(scheduler.mutex);
+        if (scheduler.is_updating) {
+            // A callback must return to the scheduler that releasing the system would destroy.
+            if (scheduler.updating_thread == thread_id)
+                return RET_ERROR(SCE_NGS_ERROR_INVALID_STATE);
 
             guest_sched_release_for_block();
-            system->voice_scheduler().condvar.wait(lock);
+            scheduler.condvar.wait(lock, [&] { return !scheduler.is_updating; });
         }
     }
 
@@ -842,6 +847,8 @@ EXPORT(SceInt32, sceNgsVoiceGetStateData, ngs::Voice *voice, const SceUInt32 mod
     if (mem) {
         memset(mem, 0, mem_size);
         memcpy(mem, storage->guest_state_data.data(), std::min<std::size_t>(mem_size, storage->guest_state_data.size()));
+        if (voice->rack && voice->rack->vdef && voice->rack->vdef->type == ngs::BussType::BUSS_MASTER && module == 1)
+            ngs::note_master_state_read(voice->rack->system, mem, mem_size);
     }
 
     return SCE_NGS_OK;
@@ -862,6 +869,12 @@ EXPORT(SceInt32, sceNgsVoiceInit, ngs::Voice *voice, const SceNgsVoicePreset *pr
     std::lock_guard<std::mutex> guard(voice->mutex());
 
     if (init_flags == SCE_NGS_VOICE_INIT_BASE || init_flags == SCE_NGS_VOICE_INIT_ALL) {
+        ngs::VoiceHwState &hw = voice->hw_state();
+        if (hw.handle != ngs::INVALID_HW_VOICE && voice->rack && voice->rack->system) {
+            if (ngs::HardwareMixer *mixer = voice->rack->system->hw_mixer())
+                mixer->release_voice(hw.handle, false);
+            hw.handle = ngs::INVALID_HW_VOICE;
+        }
         voice->state_generation++;
         voice->state = ngs::VoiceState::VOICE_STATE_AVAILABLE;
         voice->is_paused = false;
@@ -916,7 +929,7 @@ EXPORT(SceInt32, sceNgsVoiceKeyOff, ngs::Voice *voice) {
     const std::lock_guard<std::mutex> voice_lock(voice->mutex());
     // Only a playing voice can be keyed off: one that is not playing yet (or any
     // more) keeps its state, so a sound started right after is not cut
-    // (Killzone's gunfire).
+    // (Killzone's gunfire). From Vita3K-Plus (nckstwrt).
     if (voice->state != ngs::VoiceState::VOICE_STATE_ACTIVE)
         return SCE_NGS_OK;
     for (size_t i = 0; i < voice->rack->modules.size(); ++i) {

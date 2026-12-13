@@ -113,6 +113,7 @@ struct DKTextureCache : public TextureCache {
     bool init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id);
     void select(size_t index, const SceGxmTexture &texture) override;
     void configure_texture(const SceGxmTexture &texture) override;
+    bool upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) override;
     void upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, uint32_t mip_index, const void *pixels, int face, uint32_t pixels_per_stride) override;
     void upload_done() override;
 
@@ -129,7 +130,7 @@ struct DKTextureCache : public TextureCache {
     void cleanup();
 
 private:
-    void create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle);
+    void create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle, uint32_t flags = 0);
 };
 
 // Guest memory mapped for the GPU. With a block, its pages are imported and read without a copy.
@@ -173,12 +174,18 @@ struct SyncSignalRequest {
     uint32_t timestamp;
 };
 
+struct ColorSurfaceCacheInfo;
+
 // copy what the GPU wrote to guest memory
 struct BufferSyncRequest {
     Address location;
     const uint8_t *source;
     uint32_t size;
     renderer::texture::ReadbackRows rows;
+    ColorSurfaceCacheInfo *cache_info = nullptr;
+    uint32_t generation = 0;
+    uint32_t sync_generation = 0;
+    bool partial = false;
 };
 
 // write the visibility buffer entries of a scene
@@ -191,22 +198,28 @@ struct ReadbackDoneRequest {
     uint64_t head;
 };
 
-struct ColorSurfaceCacheInfo;
-
 struct PostSurfaceSyncRequest {
     ColorSurfaceCacheInfo *cache_info;
-    // drops the request if the surface was destroyed or bound again since
+    // drops the request if the surface was destroyed since
     uint32_t generation;
+    // skips recording synced_hash if the surface was bound again since
+    uint32_t sync_generation;
     DkScissor rect;
     // in the format of its image
     const uint8_t *source;
     uint32_t source_size;
+    // the rest of guest memory is behind the image
+    bool partial;
 };
 
 using CallbackRequestFunction = std::function<void()>;
 struct CallbackRequest {
     CallbackRequestFunction *callback;
     bool wait_for_gpu = false;
+};
+
+struct DisplayFrameDoneRequest {
+    uint64_t frame_id;
 };
 
 using WaitThreadRequest = std::variant<
@@ -217,7 +230,8 @@ using WaitThreadRequest = std::variant<
     VisibilityResolveRequest,
     ReadbackDoneRequest,
     PostSurfaceSyncRequest,
-    CallbackRequest>;
+    CallbackRequest,
+    DisplayFrameDoneRequest>;
 
 struct Submission {
     DkFence fence{};
@@ -239,10 +253,16 @@ struct DKContext : public renderer::Context {
 
     bool scene_wrote_depth = false;
     bool scene_has_unsynced_color_draw = false;
+    uint64_t draw_sequence = 0;
     int32_t draw_rect_x0 = INT32_MAX;
     int32_t draw_rect_y0 = INT32_MAX;
     int32_t draw_rect_x1 = 0;
     int32_t draw_rect_y1 = 0;
+    // the same for the draws of at most surface_sync_max_pixels
+    int32_t small_draw_x0 = INT32_MAX;
+    int32_t small_draw_y0 = INT32_MAX;
+    int32_t small_draw_x1 = 0;
+    int32_t small_draw_y1 = 0;
 
     // last lookups of textures that are not surfaces, valid until the scene, the guest memory or the cache changes
     struct BoundTexture {
@@ -250,9 +270,14 @@ struct DKContext : public renderer::Context {
         uint64_t scene_timestamp = 0;
         uint64_t hash_generation = 0;
         uint64_t cache_changes = 0;
+        uint64_t palette_hash = 0;
         DkResHandle handle = 0;
     };
     std::array<BoundTexture, 512> bound_textures;
+
+    // std::log2 of the resolution multiplier, too slow to compute for each draw
+    float lod_res_multiplier = 1.0f;
+    float surface_lod = 0.0f;
 
     // 0 when the game never set the unit
     std::array<DkResHandle, SCE_GXM_MAX_TEXTURE_UNITS> vertex_textures{};
@@ -272,6 +297,23 @@ struct DKContext : public renderer::Context {
     // for programs that read them as storage buffers
     std::array<DkBufExtents, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> vertex_storage{};
     std::array<DkBufExtents, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> fragment_storage{};
+    bool has_storage = false;
+
+    // per-scene cache of read-only storage buffer copies placed in RING_VERTEX, so hot
+    // frame-wide buffers (like global lighting tables) are copied once per scene instead
+    // of once per draw
+    struct StorageCopy {
+        Address address = 0;
+        uint32_t size = 0;
+        uint64_t scene_timestamp = 0;
+        uint64_t submission_head = 0;
+        uint64_t generation = 0;
+        // head of the ring before the copy was allocated
+        uint64_t ring_position = 0;
+        DkGpuAddr copy = 0;
+    };
+    std::array<StorageCopy, 256> storage_copies{};
+    uint64_t storage_copy_generation = 1;
 
     shader::RenderVertUniformBlock prev_vert_ublock;
     shader::RenderFragUniformBlock prev_frag_ublock;

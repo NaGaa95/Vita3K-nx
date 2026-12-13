@@ -25,6 +25,7 @@
 #include <util/hash.h>
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <cstring>
@@ -89,6 +90,7 @@ enum class GXMState : std::uint16_t {
     FragmentProgramEnable,
     VisibilityBuffer,
     VisibilityIndex,
+    UniformRing,
     TotalState
 };
 
@@ -143,8 +145,10 @@ struct GxmRecordState {
     bool is_gamma_corrected = false;
     // the scene has no color surface and nothing can observe the fragment color, see cmd_handle_draw
     bool skip_color_output = false;
+    // with the viewport disabled (pre-transformed screen-space vertices), face culling is bypassed
+    bool viewport_flat = false;
 
-    uint8_t _padding[5] = {};
+    uint8_t _padding[4] = {};
 
     // Do not put any state not used for the Vulkan pipeline creation before vertex_streams
     std::array<GXMStreamInfo, SCE_GXM_MAX_VERTEX_STREAMS> vertex_streams;
@@ -156,7 +160,6 @@ struct GxmRecordState {
     SceGxmColorSurface color_surface;
     SceGxmDepthStencilSurface depth_stencil_surface;
 
-    bool viewport_flat = false;
     std::array<float, 4> viewport_flip = { 1.0f, 1.0f, 1.0f, 1.0f };
     float z_offset = 0.5f;
     float z_scale = 0.5f;
@@ -191,6 +194,23 @@ inline bool may_write_depth_stencil(const GxmRecordState &record) {
     return false;
 }
 
+// On a Vita a fragment beyond the far plane fails a NEVER, LESS, EQUAL or
+// LESS_EQUAL depth test; with a depth clamp it would tie at 1.0 and pass.
+// Such draws clip it instead, when nothing (a stencil op) depends on the fail.
+// From Vita3K-Plus (nckstwrt).
+inline bool draw_drops_fragments_beyond_far_plane(const GxmRecordState &record) {
+    const auto depth_test_fails = [](SceGxmDepthFunc func) {
+        return func == SCE_GXM_DEPTH_FUNC_NEVER || func == SCE_GXM_DEPTH_FUNC_LESS || func == SCE_GXM_DEPTH_FUNC_EQUAL || func == SCE_GXM_DEPTH_FUNC_LESS_EQUAL;
+    };
+    const auto stencil_quiet = [](const GxmStencilStateOp &op) {
+        return (op.func == SCE_GXM_STENCIL_FUNC_ALWAYS || op.stencil_fail == SCE_GXM_STENCIL_OP_KEEP) && op.depth_fail == SCE_GXM_STENCIL_OP_KEEP;
+    };
+    const bool two_sided = record.two_sided != SCE_GXM_TWO_SIDED_DISABLED;
+    const bool front_drops = depth_test_fails(record.front_depth_func) && stencil_quiet(record.front_stencil_state_op);
+    const bool back_drops = !two_sided || (depth_test_fails(record.back_depth_func) && stencil_quiet(record.back_stencil_state_op));
+    return front_drops && back_drops;
+}
+
 // whether the vertex or the fragment program of a draw recorded with this state may store to guest memory
 inline bool may_store_to_memory(const GxmRecordState &record, const MemState &mem) {
     const auto stores = [&](const Ptr<const SceGxmProgram> &program) {
@@ -199,6 +219,15 @@ inline bool may_store_to_memory(const GxmRecordState &record, const MemState &me
 
     return stores(record.vertex_program.get(mem)->program) || stores(record.fragment_program.get(mem)->program);
 }
+
+// How far a ring buffer of default uniforms is used, in bytes since the start
+struct UniformRing {
+    uint32_t position = 0; // of the buffer the game reserved last
+    uint32_t offset = 0; // the same in the ring buffer
+    uint32_t marked = 0; // the last position that the render thread gets
+    uint32_t submitted = 0; // the last one in a list that was submitted
+    std::atomic<uint32_t> read{ 0 }; // the draws before it are done with their uniforms
+};
 
 struct Context {
     RenderTarget *current_render_target{};
@@ -210,6 +239,9 @@ struct Context {
 
     int render_finish_status = 0;
     int notification_finish_status = 0;
+
+    // vertex and fragment
+    std::array<UniformRing, 2> uniform_rings;
 
 #ifdef __SWITCH__
     // Guest-side emission dedup: material-sorted engines re-set identical state

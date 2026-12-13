@@ -353,7 +353,18 @@ bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, cons
     state->current_backend = backend;
 
     // Can change this
+#ifdef VITA3K_SWITCH32
+    // How far the game may run ahead of the render thread, in command lists
+    // (roughly one per scene). A 3D game submits about 11 a frame, so 30 let it
+    // queue nearly 3 frames, all of it input lag; 16 still lets the game's CPU
+    // work overlap the render thread's. switch-low-latency halves that: about
+    // two thirds of a frame less lag, less slack in the heaviest scenes. A game
+    // with more scenes a frame gets more room (submit_command_list).
+    state->min_pending_lists = config.switch_low_latency ? 8 : 16;
+    state->command_buffer_queue.maxPendingCount_ = state->min_pending_lists;
+#else
     state->command_buffer_queue.maxPendingCount_ = 30;
+#endif
 
     return true;
 }

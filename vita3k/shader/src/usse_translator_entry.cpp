@@ -941,6 +941,7 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
     const usse::USSEOffset pc_end = code.offset + code.size - 1;
 
     for (usse::USSEOffset pc = code.offset; pc <= pc_end; pc++) {
+        usse::check_translation_deadline();
         cur_pc = pc;
         cur_instr = inst[pc];
 

@@ -65,6 +65,8 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
         logical->current_loop_count = 0;
         state->current_buffer = 0;
         logical->decoded_pcm.clear();
+        logical->decoded_pcm16.clear();
+        logical->pcm16_phase = 0.0;
         logical->rate_resampler.reset();
         logical->superframe_staging.clear();
         logical->failed_superframes = 0;
@@ -73,11 +75,31 @@ void Atrac9Module::on_state_change(const MemState &mem, ModuleData &data, const 
         state->current_byte_position_in_buffer = 0;
         logical->current_loop_count = 0;
         state->current_buffer = 0;
+        logical->pcm16_phase = 0.0;
         logical->rate_resampler.reset();
     }
 }
 
-bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+bool Atrac9Module::can_offload_hw(const MemState &mem, ModuleData &data, double &out_step) {
+    const SceNgsAT9Params *params = data.get_parameters<SceNgsAT9Params>(mem);
+    if (!params)
+        return false;
+    const int32_t sys_rate = data.parent->rack->system->sample_rate;
+    if (sys_rate <= 0)
+        return false;
+    double src_rate = params->playback_frequency;
+    if (params->playback_scalar != 1.0f)
+        src_rate *= params->playback_scalar;
+    if (!std::isfinite(src_rate) || src_rate <= 0.0)
+        return false;
+    const double step = src_rate / static_cast<double>(sys_rate);
+    if (!std::isfinite(step) || step < 0.0625 || step > 16.0)
+        return false;
+    out_step = static_cast<double>(static_cast<float>(step));
+    return true;
+}
+
+bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, const SceNgsAT9Params *params, SceNgsAT9States *state, Atrac9LogicalState *logical, Atrac9RuntimeState *runtime, const bool pcm16_mode, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
     const SceNgsAT9BufferParams &bufparam = params->buffer_params[state->current_buffer];
 
     const bool config_changed = (params->config_data != logical->decoder_config);
@@ -208,7 +230,11 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
         }
     }
 
-    runtime->decoded_superframe_samples.resize(static_cast<size_t>(runtime->decoder->get(DecoderQuery::AT9_SAMPLE_PER_SUPERFRAME)) * sizeof(float) * 2);
+    const uint32_t channel_count = runtime->decoder->get(DecoderQuery::CHANNELS);
+    if (pcm16_mode)
+        runtime->decoded_superframe_pcm16.resize(static_cast<size_t>(samples_per_superframe) * channel_count);
+    else
+        runtime->decoded_superframe_samples.resize(static_cast<size_t>(samples_per_superframe) * sizeof(float) * 2);
     uint32_t decoded_superframe_pos = 0;
     bool got_decode_error = false;
     // A decoder flush must resume at a superframe boundary, including after errors.
@@ -220,71 +246,90 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
             break;
         }
 
-        // convert from int16 to float
-        const uint32_t channel_count = runtime->decoder->get(DecoderQuery::CHANNELS);
-        runtime->temporary_bytes.resize(static_cast<size_t>(samples_per_frame) * sizeof(int16_t) * channel_count);
-        DecoderSize decoder_size;
-        runtime->decoder->receive(runtime->temporary_bytes.data(), &decoder_size);
-
-        SwrContext *swr;
-        if (channel_count == 1) {
-            if (!swr_mono_to_stereo) {
-                AVChannelLayout layout_mono = AV_CHANNEL_LAYOUT_MONO;
-                AVChannelLayout layout_stereo = AV_CHANNEL_LAYOUT_STEREO;
-
-                int ret = swr_alloc_set_opts2(&swr_mono_to_stereo,
-                    &layout_stereo, AV_SAMPLE_FMT_FLT, 480000,
-                    &layout_mono, AV_SAMPLE_FMT_S16, 480000,
-                    0, nullptr);
-                assert(ret == 0);
-                ret = swr_init(swr_mono_to_stereo);
-                assert(ret == 0);
-            }
-
-            swr = swr_mono_to_stereo;
+        if (pcm16_mode) {
+            DecoderSize decoder_size;
+            runtime->decoder->receive(
+                reinterpret_cast<uint8_t *>(runtime->decoded_superframe_pcm16.data() + decoded_superframe_pos),
+                &decoder_size);
+            decoded_superframe_pos += decoder_size.samples * channel_count;
         } else {
-            if (!swr_stereo) {
-                AVChannelLayout layout_stereo = AV_CHANNEL_LAYOUT_STEREO;
-                int ret = swr_alloc_set_opts2(&swr_stereo,
-                    &layout_stereo, AV_SAMPLE_FMT_FLT, 480000,
-                    &layout_stereo, AV_SAMPLE_FMT_S16, 480000,
-                    0, nullptr);
-                assert(ret == 0);
-                ret = swr_init(swr_stereo);
-                assert(ret == 0);
+            // convert from int16 to float
+            runtime->temporary_bytes.resize(static_cast<size_t>(samples_per_frame) * sizeof(int16_t) * channel_count);
+            DecoderSize decoder_size;
+            runtime->decoder->receive(runtime->temporary_bytes.data(), &decoder_size);
+
+            SwrContext *swr;
+            if (channel_count == 1) {
+                if (!swr_mono_to_stereo) {
+                    AVChannelLayout layout_mono = AV_CHANNEL_LAYOUT_MONO;
+                    AVChannelLayout layout_stereo = AV_CHANNEL_LAYOUT_STEREO;
+
+                    int ret = swr_alloc_set_opts2(&swr_mono_to_stereo,
+                        &layout_stereo, AV_SAMPLE_FMT_FLT, 480000,
+                        &layout_mono, AV_SAMPLE_FMT_S16, 480000,
+                        0, nullptr);
+                    assert(ret == 0);
+                    ret = swr_init(swr_mono_to_stereo);
+                    assert(ret == 0);
+                }
+
+                swr = swr_mono_to_stereo;
+            } else {
+                if (!swr_stereo) {
+                    AVChannelLayout layout_stereo = AV_CHANNEL_LAYOUT_STEREO;
+                    int ret = swr_alloc_set_opts2(&swr_stereo,
+                        &layout_stereo, AV_SAMPLE_FMT_FLT, 480000,
+                        &layout_stereo, AV_SAMPLE_FMT_S16, 480000,
+                        0, nullptr);
+                    assert(ret == 0);
+                    ret = swr_init(swr_stereo);
+                    assert(ret == 0);
+                }
+
+                swr = swr_stereo;
             }
 
-            swr = swr_stereo;
+            const uint8_t *swr_data_in = runtime->temporary_bytes.data();
+            uint8_t *swr_data_out = runtime->decoded_superframe_samples.data() + decoded_superframe_pos;
+            swr_convert(swr, &swr_data_out, decoder_size.samples, &swr_data_in, decoder_size.samples);
+
+            decoded_superframe_pos += decoder_size.samples * sizeof(float) * 2;
         }
 
-        const uint8_t *swr_data_in = runtime->temporary_bytes.data();
-        uint8_t *swr_data_out = runtime->decoded_superframe_samples.data() + decoded_superframe_pos;
-        swr_convert(swr, &swr_data_out, decoder_size.samples, &swr_data_in, decoder_size.samples);
-
-        decoded_superframe_pos += decoder_size.samples * sizeof(float) * 2;
         input += runtime->decoder->get_es_size();
         state->current_byte_position_in_buffer += runtime->decoder->get_es_size();
     }
 
     // In damaged data, what still decodes is noise: the start of a superframe that fails,
     // or a lone superframe after a run of failures.
-    if (got_decode_error || logical->failed_superframes >= MIN_DAMAGED_SUPERFRAMES)
-        std::ranges::fill(runtime->decoded_superframe_samples, 0);
+    if (got_decode_error || logical->failed_superframes >= MIN_DAMAGED_SUPERFRAMES) {
+        if (pcm16_mode)
+            std::ranges::fill(runtime->decoded_superframe_pcm16, int16_t{ 0 });
+        else
+            std::ranges::fill(runtime->decoded_superframe_samples, 0);
+    }
     logical->failed_superframes = got_decode_error ? logical->failed_superframes + 1 : 0;
 
-    const int32_t sample_rate = data.parent->rack->system->sample_rate;
-    const uint8_t *const decoded_frames = runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2;
-    if (logical->rate_resampler.active || params->playback_scalar != 1 || static_cast<int>(std::round(params->playback_frequency)) != sample_rate) {
-        double src_sample_rate = params->playback_frequency;
-        if (params->playback_scalar != 1.0f) {
-            src_sample_rate *= params->playback_scalar;
-        }
-
-        // sssume skipped samples happen before playback-rate scaling
-        decoded_size = logical->rate_resampler.process(decoded_frames, decoded_size, src_sample_rate, sample_rate, logical->decoded_pcm);
+    if (pcm16_mode) {
+        logical->decoded_pcm16.set_channels(channel_count);
+        logical->decoded_pcm16.append(
+            runtime->decoded_superframe_pcm16.data() + static_cast<size_t>(decoded_start_offset) * channel_count,
+            decoded_size);
     } else {
-        logical->decoded_pcm.append_bytes(decoded_frames, decoded_size);
-        logical->rate_resampler.pass_through(decoded_frames, decoded_size);
+        const int32_t sample_rate = data.parent->rack->system->sample_rate;
+        const uint8_t *const decoded_frames = runtime->decoded_superframe_samples.data() + decoded_start_offset * sizeof(float) * 2;
+        if (logical->rate_resampler.active || params->playback_scalar != 1 || static_cast<int>(std::round(params->playback_frequency)) != sample_rate) {
+            double src_sample_rate = params->playback_frequency;
+            if (params->playback_scalar != 1.0f) {
+                src_sample_rate *= params->playback_scalar;
+            }
+
+            // sssume skipped samples happen before playback-rate scaling
+            decoded_size = logical->rate_resampler.process(decoded_frames, decoded_size, src_sample_rate, sample_rate, logical->decoded_pcm);
+        } else {
+            logical->decoded_pcm.append_bytes(decoded_frames, decoded_size);
+            logical->rate_resampler.pass_through(decoded_frames, decoded_size);
+        }
     }
 
     if (got_decode_error) {
@@ -316,12 +361,70 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
     Atrac9RuntimeState *runtime = data.get_runtime_state<Atrac9RuntimeState>();
     assert(state);
     const uint32_t generation = data.parent->state_generation;
+    VoiceHwState &hw = data.hw_state();
+    const bool pcm16_mode = hw.tick_use_hw;
+    const int32_t sys_rate = data.parent->rack->system->sample_rate;
+    const uint32_t granularity = static_cast<uint32_t>(data.parent->rack->system->granularity);
 
-    logical->decoded_pcm.compact();
+    if (pcm16_mode) {
+        logical->decoded_pcm16.compact();
+        if (!logical->decoded_pcm.empty()) {
+            const uint32_t ch = runtime->decoder ? runtime->decoder->get(DecoderQuery::CHANNELS) : static_cast<uint32_t>(params->channels);
+            const uint32_t target_ch = (ch == 1) ? 1u : 2u;
+            migrate_pcm_to_pcm16(logical->decoded_pcm, logical->decoded_pcm16, target_ch, hw.tick_step);
+            logical->rate_resampler.reset();
+        }
+    } else {
+        logical->decoded_pcm.compact();
+        if (!logical->decoded_pcm16.empty()) {
+            const uint32_t leftover = logical->decoded_pcm16.available_frames();
+            const uint32_t ch = logical->decoded_pcm16.channels;
+            const int16_t *src = logical->decoded_pcm16.read_ptr();
+            std::vector<float> tmp(static_cast<size_t>(leftover) * 2);
+            constexpr float inv_s16 = 1.0f / 32768.0f;
+            if (ch == 1) {
+                for (uint32_t i = 0; i < leftover; i++) {
+                    const float s = src[i] * inv_s16;
+                    tmp[i * 2 + 0] = s;
+                    tmp[i * 2 + 1] = s;
+                }
+            } else {
+                for (uint32_t i = 0; i < leftover * 2; i++)
+                    tmp[i] = src[i] * inv_s16;
+            }
+            const uint8_t *tmp_bytes = reinterpret_cast<const uint8_t *>(tmp.data());
+            if (logical->rate_resampler.active || params->playback_scalar != 1.0f || static_cast<int>(std::round(params->playback_frequency)) != sys_rate) {
+                double src_sample_rate = params->playback_frequency;
+                if (params->playback_scalar != 1.0f)
+                    src_sample_rate *= params->playback_scalar;
+                logical->rate_resampler.process(tmp_bytes, leftover, src_sample_rate, sys_rate, logical->decoded_pcm);
+            } else {
+                logical->decoded_pcm.append_bytes(tmp_bytes, leftover);
+                logical->rate_resampler.pass_through(tmp_bytes, leftover);
+            }
+            logical->decoded_pcm16.clear();
+            logical->pcm16_phase = 0.0;
+        }
+    }
+
+    double step = hw.tick_step;
+    double prev_phase = 0.0;
+    double exact_src = 0.0;
+    uint32_t target_frames = granularity;
+    if (pcm16_mode) {
+        prev_phase = logical->pcm16_phase;
+        exact_src = prev_phase + static_cast<double>(granularity) * step;
+        target_frames = static_cast<uint32_t>(std::floor(exact_src));
+    }
 
     bool is_finished = false;
+    bool waiting = false;
+    const SceInt32 consumed_before = state->bytes_consumed_since_key_on;
+    auto available_frames = [&]() -> uint32_t {
+        return pcm16_mode ? logical->decoded_pcm16.available_frames() : logical->decoded_pcm.available_frames();
+    };
     // call decode more data until we either have an error or reached end of data
-    while (static_cast<int32_t>(logical->decoded_pcm.available_frames()) < data.parent->rack->system->granularity) {
+    while (available_frames() < target_frames) {
         if (state->current_buffer < 0 || state->current_buffer >= SCE_NGS_AT9_MAX_BUFFER_PARAMS) {
             is_finished = true;
             break;
@@ -336,17 +439,20 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
         if (!current_bufparam.buffer || current_bufparam.bytes_count <= 0) {
             const int32_t next_buffer = next_buffer_with_data(*params, state->current_buffer);
             // Wait for publication without wrapping an empty buffer or ending its chain.
-            if (next_buffer == -1)
+            if (next_buffer == -1) {
+                waiting = true;
                 break;
+            }
             state->current_buffer = next_buffer;
             state->current_byte_position_in_buffer = 0;
             logical->current_loop_count = 0;
             continue;
         }
         // Without a valid configuration no data is ever decoded.
-        if ((params->config_data & 0xFF) != 0xFE)
+        if ((params->config_data & 0xFF) != 0xFE) {
             break;
-        const bool more_data = decode_more_data(kern, mem, thread_id, data, params, state, logical, runtime, scheduler_lock, voice_lock);
+        }
+        const bool more_data = decode_more_data(kern, mem, thread_id, data, params, state, logical, runtime, pcm16_mode, scheduler_lock, voice_lock);
         if (data.parent->state_generation != generation || data.parent->is_paused)
             return false;
         params = data.get_parameters<SceNgsAT9Params>(mem);
@@ -356,24 +462,57 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
         }
     }
 
-    const uint32_t granularity = static_cast<uint32_t>(data.parent->rack->system->granularity);
-    const uint32_t available_samples = logical->decoded_pcm.available_frames();
-    const uint32_t samples_to_be_passed = std::min<uint32_t>(available_samples, granularity);
-
-    if (available_samples >= granularity) {
-        data.parent->products[0].data = logical->decoded_pcm.read_bytes();
-    } else {
-        data.ensure_scratch_size(static_cast<size_t>(granularity) * sizeof(float) * 2);
-        std::ranges::fill(data.scratch_data, 0);
-        if (available_samples > 0) {
-            std::memcpy(data.scratch_data.data(), logical->decoded_pcm.read_bytes(), static_cast<size_t>(available_samples) * sizeof(float) * 2);
-        }
-        data.parent->products[0].data = data.scratch_data.data();
+    // A second on an empty buffer ends the voice (ModuleData::starved).
+    if (data.starved(waiting && state->bytes_consumed_since_key_on == consumed_before && available_frames() == 0)) {
+        const SceNgsAT9BufferParams &waited = params->buffer_params[state->current_buffer];
+        log_starved_end("ATRAC9", state->current_buffer, waited.buffer.address(), waited.bytes_count, waited.loop_count,
+            waited.next_buffer_index, state->bytes_consumed_since_key_on);
+        if (!data.invoke_callback(kern, mem, thread_id, SCE_NGS_AT9_END_OF_DATA, 0, 0, scheduler_lock, voice_lock))
+            return false;
+        is_finished = true;
     }
 
-    logical->decoded_pcm.consume_frames(samples_to_be_passed);
+    uint32_t samples_to_be_passed = 0;
+    if (pcm16_mode) {
+        const uint32_t avail = logical->decoded_pcm16.available_frames();
+        const uint32_t take = std::min<uint32_t>(avail, target_frames);
+        const uint32_t ch = logical->decoded_pcm16.channels;
+        if (take > 0) {
+            hw.tick_pcm16.resize(static_cast<size_t>(take) * ch);
+            std::memcpy(hw.tick_pcm16.data(), logical->decoded_pcm16.read_ptr(), static_cast<size_t>(take) * ch * sizeof(int16_t));
+            logical->decoded_pcm16.consume_frames(take);
+            hw.tick_produced_pcm16 = true;
+            hw.tick_pcm16_frames = take;
+            hw.tick_pcm16_channels = static_cast<int>(ch);
+        }
+        if (take == target_frames) {
+            logical->pcm16_phase = exact_src - static_cast<double>(target_frames);
+            samples_to_be_passed = granularity;
+        } else {
+            logical->pcm16_phase = 0.0;
+            if (take > 0)
+                samples_to_be_passed = std::clamp<uint32_t>(static_cast<uint32_t>(std::round((static_cast<double>(take) - prev_phase) / step)), 1u, granularity);
+        }
+    } else {
+        const uint32_t available_samples = logical->decoded_pcm.available_frames();
+        samples_to_be_passed = std::min<uint32_t>(available_samples, granularity);
+
+        if (available_samples >= granularity) {
+            data.parent->products[0].data = logical->decoded_pcm.read_bytes();
+        } else {
+            data.ensure_scratch_size(static_cast<size_t>(granularity) * sizeof(float) * 2);
+            std::ranges::fill(data.scratch_data, 0);
+            if (available_samples > 0) {
+                std::memcpy(data.scratch_data.data(), logical->decoded_pcm.read_bytes(), static_cast<size_t>(available_samples) * sizeof(float) * 2);
+            }
+            data.parent->products[0].data = data.scratch_data.data();
+        }
+
+        logical->decoded_pcm.consume_frames(samples_to_be_passed);
+    }
     // Samples count as generated when they play, not when a superframe is
     // decoded ahead of them (games time their subtitles by it).
+    // From Vita3K-Plus (nckstwrt).
     state->samples_generated_since_key_on += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
     state->samples_generated_total += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
 

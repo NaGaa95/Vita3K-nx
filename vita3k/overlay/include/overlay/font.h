@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -73,6 +74,9 @@ private:
     std::string font_name;
     bool bold = false;
 
+    // Overlays are laid out on one thread and drawn on another: the list of pages and
+    // the cache are used with the lock held, a page never changes once it is listed.
+    mutable std::mutex m_mutex;
     std::vector<std::pair<char32_t, std::unique_ptr<codepage>>> m_glyph_map;
     bool initialized = false;
 
@@ -84,7 +88,8 @@ private:
     static char32_t get_page_id(char32_t c) { return c >> 8; }
     static language_class classify(char32_t codepage_id);
     glyph_load_setup get_glyph_files(language_class class_) const;
-    codepage *initialize_codepage(char32_t c);
+    codepage *find_codepage(char32_t codepage_id);
+    std::unique_ptr<codepage> make_codepage(char32_t c) const;
 
 public:
     font(std::string_view ttf_name, float size, bool bold = false);
@@ -107,14 +112,22 @@ public:
     bool is_bold() const { return bold; }
 
     // Renderer info
-    size3u get_glyph_data_dimensions() const { return { codepage::bitmap_width, codepage::bitmap_height, static_cast<uint32_t>(m_glyph_map.size()) }; }
-    const std::vector<uint8_t> &get_glyph_data() const;
+    size3u get_glyph_data_dimensions() const {
+        std::lock_guard lock(m_mutex);
+        return { codepage::bitmap_width, codepage::bitmap_height, static_cast<uint32_t>(m_glyph_map.size()) };
+    }
+    // The bitmap of a page. It stays where it is, so it can be read without the lock.
+    const uint8_t *get_glyph_page(uint32_t index) const {
+        std::lock_guard lock(m_mutex);
+        return m_glyph_map[index].second->glyph_data.data();
+    }
 };
 
 class fontmgr {
 private:
     std::vector<std::unique_ptr<font>> fonts;
     static fontmgr *m_instance;
+    static std::mutex s_mutex;
     static std::vector<std::string> s_system_font_dirs;
     static std::string s_firmware_font_dir;
     static int s_system_lang;
@@ -138,6 +151,7 @@ public:
     }
 
     static font *get(std::string_view name, int size, bool bold = false) {
+        std::lock_guard lock(s_mutex);
         if (m_instance == nullptr)
             m_instance = new fontmgr;
 
@@ -146,7 +160,13 @@ public:
 
     static void set_system_font_dirs(const std::vector<std::string> &dirs) {
         s_system_font_dirs = dirs;
+        forget_files();
     }
+
+    // A font file, or null when there is none. The last two stay in memory: every size,
+    // and every 256 characters of it, is drawn from the whole file.
+    static std::shared_ptr<const std::vector<uint8_t>> read_file(const std::string &path);
+    static void forget_files();
 
     static const std::vector<std::string> &get_system_font_dirs() {
         return s_system_font_dirs;
@@ -170,6 +190,7 @@ public:
     }
 
     static void shutdown() {
+        forget_files();
         delete m_instance;
         m_instance = nullptr;
         s_system_font_dirs.clear();

@@ -20,6 +20,7 @@
 #include <mem/mempool.h>
 #include <mem/ptr.h>
 #include <ngs/common.h>
+#include <ngs/hw_mixer.h>
 #include <ngs/scheduler.h>
 #include <ngs/types.h>
 #include <util/types.h>
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -147,9 +149,141 @@ struct PCMFrameQueue {
     }
 };
 
+struct PCM16FrameQueue {
+    std::vector<int16_t> samples;
+    uint32_t channels = 2;
+    uint32_t read_offset_frames = 0;
+
+    void clear() {
+        samples.clear();
+        read_offset_frames = 0;
+    }
+
+    void set_channels(const uint32_t ch) {
+        const uint32_t clamped = (ch == 1) ? 1u : 2u;
+        if (channels != clamped) {
+            clear();
+            channels = clamped;
+        }
+    }
+
+    bool empty() const {
+        return available_frames() == 0;
+    }
+
+    uint32_t total_frames() const {
+        return channels ? static_cast<uint32_t>(samples.size() / channels) : 0;
+    }
+
+    uint32_t available_frames() const {
+        const uint32_t total = total_frames();
+        return (read_offset_frames >= total) ? 0 : (total - read_offset_frames);
+    }
+
+    void compact() {
+        if (read_offset_frames == 0)
+            return;
+        if (read_offset_frames >= total_frames()) {
+            clear();
+            return;
+        }
+        samples.erase(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(read_offset_frames) * channels);
+        read_offset_frames = 0;
+    }
+
+    int16_t *append_uninitialized(const uint32_t frames) {
+        const size_t old_samples = samples.size();
+        samples.resize(old_samples + static_cast<size_t>(frames) * channels);
+        return samples.data() + old_samples;
+    }
+
+    void append(const int16_t *source, const uint32_t frames) {
+        if (frames == 0)
+            return;
+        int16_t *dest = append_uninitialized(frames);
+        std::memcpy(dest, source, static_cast<size_t>(frames) * channels * sizeof(int16_t));
+    }
+
+    const int16_t *read_ptr() const {
+        if (samples.empty())
+            return nullptr;
+        return samples.data() + static_cast<size_t>(read_offset_frames) * channels;
+    }
+
+    void consume_frames(const uint32_t frames) {
+        read_offset_frames += std::min(frames, available_frames());
+    }
+};
+
+// Migrate a short software-decoded float32 tail (at system sample rate) into
+// the source-rate PCM16 queue so a voice never stays stuck in software mode.
+inline void migrate_pcm_to_pcm16(PCMFrameQueue &src_q, PCM16FrameQueue &dst_q, const uint32_t target_ch, const double step) {
+    const uint32_t leftover = src_q.available_frames();
+    if (leftover == 0)
+        return;
+    const float *src = reinterpret_cast<const float *>(src_q.read_bytes());
+    const uint32_t ch = (target_ch == 1) ? 1u : 2u;
+    dst_q.set_channels(ch);
+    auto to_s16 = [](const float v) -> int16_t {
+        return static_cast<int16_t>(std::clamp(v * 32768.0f, -32768.0f, 32767.0f));
+    };
+    if (std::fabs(step - 1.0) <= 1.0e-5) {
+        int16_t *dst = dst_q.append_uninitialized(leftover);
+        if (ch == 1) {
+            for (uint32_t i = 0; i < leftover; i++)
+                dst[i] = to_s16((src[i * 2 + 0] + src[i * 2 + 1]) * 0.5f);
+        } else {
+            for (uint32_t i = 0; i < leftover * 2; i++)
+                dst[i] = to_s16(src[i]);
+        }
+    } else {
+        const uint32_t out_frames = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(leftover) * step)));
+        int16_t *dst = dst_q.append_uninitialized(out_frames);
+        const double inv_step = 1.0 / step;
+        for (uint32_t i = 0; i < out_frames; i++) {
+            const double pos = std::min(static_cast<double>(i) * inv_step, static_cast<double>(leftover - 1));
+            const uint32_t idx0 = static_cast<uint32_t>(pos);
+            const uint32_t idx1 = std::min(idx0 + 1, leftover - 1);
+            const float frac = static_cast<float>(pos - static_cast<double>(idx0));
+            const float l = src[idx0 * 2 + 0] + (src[idx1 * 2 + 0] - src[idx0 * 2 + 0]) * frac;
+            const float r = src[idx0 * 2 + 1] + (src[idx1 * 2 + 1] - src[idx0 * 2 + 1]) * frac;
+            if (ch == 1) {
+                dst[i] = to_s16((l + r) * 0.5f);
+            } else {
+                dst[i * 2 + 0] = to_s16(l);
+                dst[i * 2 + 1] = to_s16(r);
+            }
+        }
+    }
+    src_q.clear();
+}
+
+struct VoiceHwState {
+    HwVoiceHandle handle = INVALID_HW_VOICE;
+    int channels = 0;
+    int sample_rate = 0;
+    bool has_sw_input = false;
+
+    // Per-tick offload scratch used during VoiceScheduler::update.
+    bool tick_use_hw = false;
+    bool tick_produced_pcm16 = false;
+    uint32_t tick_pcm16_frames = 0;
+    int tick_pcm16_channels = 0;
+    double tick_step = 1.0;
+    std::vector<int16_t> tick_pcm16;
+};
+
+// A voice ended after a second on an empty buffer (ModuleData::starved): counted
+// for the scheduler's census, and the first ones logged with the buffer they waited
+// on, so a log shows which games end their sounds that way.
+extern std::atomic<uint32_t> starved_voice_ends;
+void log_starved_end(const char *module, int32_t buffer_index, uint32_t buffer, int32_t bytes_count,
+    int32_t loop_count, int32_t next_buffer_index, int32_t bytes_played);
+
 struct ModuleData {
     Voice *parent;
     uint32_t index;
+    VoiceHwState *hw = nullptr;
 
     Ptr<void> callback;
     Ptr<void> user_data;
@@ -169,6 +303,16 @@ struct ModuleData {
     };
 
     uint8_t flags;
+
+    // Updates in a row that this module's playing voice had nothing to play because
+    // its buffer is empty. Vista waits on an empty buffer (a stream refilled a little
+    // late carries on) where upstream Vita3K ends the voice at once; waited on for
+    // ever, a sound a game ends by emptying its buffer kept its voice, until Tearaway
+    // had all 36 taken and went silent (2026-12). Reset at key-on (Voice::transition).
+    uint32_t starved_updates = 0;
+    // One more such update (or, with |waiting| false, none): true once it has waited
+    // a second, when the module ends the voice with END_OF_DATA.
+    bool starved(bool waiting);
 
     explicit ModuleData();
 
@@ -224,6 +368,8 @@ struct ModuleData {
             scratch_data.resize(size);
         }
     }
+
+    VoiceHwState &hw_state() const;
 };
 
 class Module {
@@ -306,9 +452,17 @@ struct Voice {
     Ptr<void> finished_callback_user_data;
 
     // Kept outside game memory, which games can write over.
+    struct HostRef {
+        std::vector<ModuleData> *datas = nullptr;
+        PatchTable *patches = nullptr;
+        std::mutex *mutex = nullptr;
+        VoiceHwState *hw = nullptr;
+    };
+    HostRef host_ref();
     std::vector<ModuleData> &datas();
     PatchTable &patches();
     std::mutex &mutex();
+    VoiceHwState &hw_state();
     void release_host_state();
 
     void init(Rack *mama);
@@ -359,8 +513,20 @@ struct System : public MempoolObject {
     // Kept outside game memory, which games can write over.
     std::vector<Rack *> &racks();
     VoiceScheduler &voice_scheduler();
+    HardwareMixer *hw_mixer() const;
+    void set_hw_mixer(HardwareMixer *mixer);
+    bool query_hw_passthrough(float &out_mix_volume, uint32_t &out_lead_in_us);
     void release_host_state();
 };
+
+inline VoiceHwState &ModuleData::hw_state() const {
+    return hw ? *hw : parent->hw_state();
+}
+
+struct Rack;
+struct System;
+
+bool find_patch_owner(Address patch_addr, System *&out_system, Rack *&out_rack, Voice *&out_voice);
 
 bool deliver_data(const MemState &mem, const std::vector<Voice *> &voice_queue, Voice *source, const uint8_t output_port,
     const VoiceProduct &data_to_deliver);

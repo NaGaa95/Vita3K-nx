@@ -177,7 +177,7 @@ static int create_decoder(EmuEnvState &emuenv, SceAudiodecCtrl *ctrl, SceAudiode
         state->decoders[handle] = decoder;
 
         info.channels = decoder->get(DecoderQuery::CHANNELS);
-        // The Vita reports kbps; the decoder counts bits per second.
+        // The Vita reports kbps; the decoder counts bits per second. From Vita3K-Plus (nckstwrt).
         info.bit_rate = (decoder->get(DecoderQuery::BIT_RATE) + 500) / 1000;
         info.sample_rate = decoder->get(DecoderQuery::SAMPLE_RATE);
         info.super_frame_size = decoder->get(DecoderQuery::AT9_SUPERFRAME_SIZE);

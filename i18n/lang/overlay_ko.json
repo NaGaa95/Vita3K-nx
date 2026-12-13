@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "홈 화면에 애플리케이션이 추가되었습니다."
+  },
+  "overlay.hold_to_play_now": {
+    "message": "길게 눌러 바로 플레이"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "길게 눌러 돌아가기"
   }
 }

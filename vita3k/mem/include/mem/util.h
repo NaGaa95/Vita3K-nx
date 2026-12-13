@@ -32,7 +32,9 @@ constexpr size_t MB(size_t mb) {
     return mb * KB(1000);
 }
 
-constexpr size_t GB(size_t gb) {
+// 64-bit, so GB(4) and GiB(4) (the whole guest address space) are not zero
+// where size_t is 32-bit.
+constexpr uint64_t GB(uint64_t gb) {
     return gb * MB(1000);
 }
 
@@ -45,6 +47,6 @@ constexpr size_t MiB(size_t mib) {
     return mib * KiB(1024);
 }
 
-constexpr size_t GiB(size_t gib) {
+constexpr uint64_t GiB(uint64_t gib) {
     return gib * MiB(1024);
 }

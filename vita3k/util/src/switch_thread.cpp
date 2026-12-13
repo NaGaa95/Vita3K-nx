@@ -17,7 +17,14 @@
 
 #include <util/log.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
 #include <mutex>
+#include <string>
+#include <vector>
 
 
 namespace {
@@ -82,10 +89,288 @@ int32_t background_priority() {
 // Horizon when the scheduler places them on core 3.
 constexpr int32_t BACKGROUND_PRIORITY = 63;
 #endif
+// The lowest the app cores accept (the NPDM range ends there), still below the guest band.
+constexpr int32_t APP_BACKGROUND_PRIORITY = 59;
 
 } // namespace
 
+namespace {
+
+struct PerfThread {
+    std::string name;
+    Handle handle;
+    uint64_t last_ticks;
+};
+
+std::mutex g_perf_mutex;
+std::vector<PerfThread> g_perf_threads;
+struct PerfWindowEntry {
+    uint64_t ticks;
+    Handle handle;
+    std::string name;
+};
+// The last report's threads, busiest first.
+std::vector<PerfWindowEntry> g_perf_last_window;
+
+bool thread_ticks(Handle handle, uint64_t &ticks) {
+    u64 value = 0;
+    if (R_FAILED(svcGetInfo(&value, InfoType_ThreadTickCount, handle, UINT64_MAX)))
+        return false;
+    ticks = value;
+    return true;
+}
+
+} // namespace
+
+void switch_perf_register(const char *name) {
+    const Handle handle = threadGetCurHandle();
+    uint64_t ticks = 0;
+    if (!thread_ticks(handle, ticks))
+        return;
+    const std::lock_guard<std::mutex> lock(g_perf_mutex);
+    for (PerfThread &thread : g_perf_threads) {
+        if (thread.handle == handle) {
+            thread.name = name;
+            return;
+        }
+    }
+    g_perf_threads.push_back({ name, handle, ticks });
+}
+
+void switch_perf_unregister() {
+    const Handle handle = threadGetCurHandle();
+    const std::lock_guard<std::mutex> lock(g_perf_mutex);
+    std::erase_if(g_perf_threads, [handle](const PerfThread &thread) { return thread.handle == handle; });
+}
+
+std::string switch_perf_thread_report(const uint64_t window_ticks, const size_t max_items, uint64_t *listed_ticks) {
+    std::vector<std::pair<uint64_t, std::string>> used;
+    {
+        const std::lock_guard<std::mutex> lock(g_perf_mutex);
+        g_perf_last_window.clear();
+        std::erase_if(g_perf_threads, [&used](PerfThread &thread) {
+            uint64_t ticks = 0;
+            if (!thread_ticks(thread.handle, ticks))
+                return true;
+            const uint64_t delta = ticks >= thread.last_ticks ? ticks - thread.last_ticks : 0;
+            used.emplace_back(delta, thread.name);
+            thread.last_ticks = ticks;
+            g_perf_last_window.push_back({ delta, thread.handle, thread.name });
+            return false;
+        });
+        std::sort(g_perf_last_window.begin(), g_perf_last_window.end(),
+            [](const PerfWindowEntry &a, const PerfWindowEntry &b) { return a.ticks > b.ticks; });
+    }
+    std::sort(used.begin(), used.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    const auto percent = [window_ticks](uint64_t ticks) {
+        return window_ticks ? static_cast<unsigned>((ticks * 100 + window_ticks / 2) / window_ticks) : 0u;
+    };
+    std::string report;
+    uint64_t total = 0, others = 0;
+    for (size_t i = 0; i < used.size(); i++) {
+        total += used[i].first;
+        if (i >= max_items) {
+            others += used[i].first;
+            continue;
+        }
+        if (!report.empty())
+            report += ", ";
+        report += fmt::format("{} {}%", used[i].second, percent(used[i].first));
+    }
+    if (others)
+        report += fmt::format(", others {}%", percent(others));
+    if (listed_ticks)
+        *listed_ticks = total;
+    return report;
+}
+
+namespace {
+
+// Open addressing on (thread, nid); a slot's key is never cleared, so a key
+// seen once keeps its slot and only its count resets.
+struct ImportSlot {
+    std::atomic<uint64_t> key{ 0 };
+    std::atomic<uint32_t> count{ 0 };
+};
+constexpr size_t IMPORT_SLOTS = 4096;
+constexpr size_t IMPORT_PROBES = 64;
+ImportSlot g_import_slots[IMPORT_SLOTS];
+
+} // namespace
+
+// --- Frame timeline (switch_trace) ------------------------------------------
+
+namespace {
+struct TraceEntry {
+    uint64_t tick;
+    uint32_t thread; // libnx handle of the thread
+    uint16_t event;
+    uint32_t arg;
+};
+// A ring (a power of two): it keeps the last few seconds, so a slow stretch can be
+// written out after it is noticed, with what led up to it.
+constexpr uint32_t TRACE_CAPACITY = 131072;
+// What switch_trace_end writes: the last seconds of the ring.
+constexpr uint64_t TRACE_WRITE_SECONDS = 4;
+std::atomic<bool> g_trace_on{ false };
+std::atomic<uint32_t> g_trace_next{ 0 };
+TraceEntry *g_trace = nullptr;
+uint64_t g_trace_start = 0;
+
+constexpr const char *TRACE_NAMES[] = {
+    "game-queue-full+", "game-queue-full-", "display-add+", "display-add-",
+    "display-sync+", "display-sync-", "display-callback+", "display-callback-",
+    "vblank-wait+", "vblank-wait-", "render-idle+", "render-idle-",
+    "render-sync+", "render-sync-", "render-list+", "render-list-",
+    "new-frame-wait+", "new-frame-wait-", "scene-submit", "acquire+", "acquire-",
+    "present+", "present-", "gpu-frame-busy-us", "gpu-frame-span-us", "gpu-idle-before-us",
+    "frame-done", "notify", "sync-signal", "gpu-scene", "surface-sync", "surface-sync-skip",
+    "post-sync+", "post-sync-", "buffer-sync+", "buffer-sync-"
+};
+static_assert(std::size(TRACE_NAMES) == static_cast<size_t>(SwitchTrace::Count));
+} // namespace
+
+void switch_trace(const SwitchTrace event, const uint32_t arg) {
+    if (!g_trace_on.load(std::memory_order_relaxed))
+        return;
+    const uint32_t index = g_trace_next.fetch_add(1, std::memory_order_relaxed) & (TRACE_CAPACITY - 1);
+    g_trace[index] = { armGetSystemTick(), static_cast<uint32_t>(threadGetCurHandle()), static_cast<uint16_t>(event), arg };
+}
+
+void switch_trace_begin() {
+    if (!g_trace) {
+        g_trace = static_cast<TraceEntry *>(malloc(sizeof(TraceEntry) * TRACE_CAPACITY));
+        if (!g_trace)
+            return;
+    }
+    g_trace_next.store(0, std::memory_order_relaxed);
+    g_trace_start = armGetSystemTick();
+    g_trace_on.store(true, std::memory_order_release);
+}
+
+bool switch_trace_end(const char *path, const char *title) {
+    if (!g_trace_on.exchange(false, std::memory_order_acq_rel))
+        return false;
+    // Writers that loaded the flag just before it cleared finish their entry.
+    svcSleepThread(1000000);
+    const uint32_t written = g_trace_next.load(std::memory_order_relaxed);
+    const uint32_t count = std::min(written, TRACE_CAPACITY);
+    std::vector<std::pair<uint32_t, std::string>> names;
+    {
+        const std::lock_guard<std::mutex> lock(g_perf_mutex);
+        for (const PerfThread &thread : g_perf_threads)
+            names.emplace_back(static_cast<uint32_t>(thread.handle), thread.name);
+    }
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return false;
+    std::sort(g_trace, g_trace + count, [](const TraceEntry &a, const TraceEntry &b) { return a.tick < b.tick; });
+    const uint64_t freq = armGetSystemTickFreq();
+    // Only the last seconds (the ring may hold more), timed from the first one written.
+    uint32_t first = 0;
+    if (count > 0) {
+        const uint64_t from = g_trace[count - 1].tick > TRACE_WRITE_SECONDS * freq ? g_trace[count - 1].tick - TRACE_WRITE_SECONDS * freq : 0;
+        while (first < count && g_trace[first].tick < from)
+            first++;
+        g_trace_start = std::max(g_trace_start, g_trace[first < count ? first : 0].tick);
+    }
+    fprintf(f, "# Vita3K frame timeline: %s, %u events (the last %llu s)%s\n# time_us thread event arg\n", title, count - first,
+        static_cast<unsigned long long>(TRACE_WRITE_SECONDS), written > TRACE_CAPACITY ? ", earlier ones overwritten" : "");
+    for (uint32_t i = first; i < count; i++) {
+        const TraceEntry &entry = g_trace[i];
+        const char *name = "?";
+        for (const auto &[handle, thread_name] : names)
+            if (handle == entry.thread) {
+                name = thread_name.c_str();
+                break;
+            }
+        const uint64_t us = entry.tick > g_trace_start ? (entry.tick - g_trace_start) * 1000000 / freq : 0;
+        fprintf(f, "%llu %s %s %u\n", static_cast<unsigned long long>(us), name,
+            entry.event < std::size(TRACE_NAMES) ? TRACE_NAMES[entry.event] : "?", entry.arg);
+    }
+    fclose(f);
+    return true;
+}
+
+bool switch_fast_imports_enabled = true;
+int switch_display_vblanks = 1;
+static std::atomic<uint64_t> g_fast_imports{ 0 };
+
+// Draw-heavy games make hundreds of thousands of imports a second, so the
+// counters batch per thread and the per-import table is sampled.
+constexpr uint32_t FAST_IMPORT_BATCH = 64;
+constexpr uint32_t IMPORT_SAMPLE_EVERY = 16;
+
+void switch_perf_count_fast_import() {
+    thread_local uint32_t pending = 0;
+    if (++pending == FAST_IMPORT_BATCH) {
+        g_fast_imports.fetch_add(FAST_IMPORT_BATCH, std::memory_order_relaxed);
+        pending = 0;
+    }
+}
+
+uint64_t switch_perf_take_fast_imports() {
+    return g_fast_imports.exchange(0, std::memory_order_relaxed);
+}
+
+void switch_perf_count_import(const uint32_t nid, const int32_t thread_id) {
+    thread_local uint32_t calls = 0;
+    if (++calls % IMPORT_SAMPLE_EVERY)
+        return;
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(thread_id)) << 32) | nid;
+    if (!key)
+        return;
+    size_t index = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 52) % IMPORT_SLOTS;
+    for (size_t probe = 0; probe < IMPORT_PROBES; probe++, index = (index + 1) % IMPORT_SLOTS) {
+        ImportSlot &slot = g_import_slots[index];
+        uint64_t current = slot.key.load(std::memory_order_relaxed);
+        if (current == 0 && slot.key.compare_exchange_strong(current, key, std::memory_order_relaxed))
+            current = key;
+        if (current == key) {
+            slot.count.fetch_add(IMPORT_SAMPLE_EVERY, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+std::vector<SwitchImportCount> switch_perf_take_import_counts() {
+    std::vector<SwitchImportCount> counts;
+    for (ImportSlot &slot : g_import_slots) {
+        const uint64_t key = slot.key.load(std::memory_order_relaxed);
+        if (!key)
+            continue;
+        if (const uint32_t count = slot.count.exchange(0, std::memory_order_relaxed))
+            counts.push_back({ static_cast<uint32_t>(key), static_cast<int32_t>(key >> 32), count });
+    }
+    return counts;
+}
+
+bool switch_perf_busiest_thread(uint32_t &handle, std::string &name, uint64_t &ticks, uint32_t exclude) {
+    const std::lock_guard<std::mutex> lock(g_perf_mutex);
+    for (const PerfWindowEntry &entry : g_perf_last_window) {
+        if (entry.handle == exclude || !entry.ticks)
+            continue;
+        handle = entry.handle;
+        name = entry.name;
+        ticks = entry.ticks;
+        return true;
+    }
+    return false;
+}
+
+bool switch_perf_find_thread(const char *name, uint32_t &handle) {
+    const std::lock_guard<std::mutex> lock(g_perf_mutex);
+    for (const PerfThread &thread : g_perf_threads) {
+        if (thread.name == name) {
+            handle = thread.handle;
+            return true;
+        }
+    }
+    return false;
+}
+
 void switch_pin_to_app_cores(const char *what) {
+    switch_perf_register(what);
     Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, IDEAL_CORE_DONT_CARE, APP_CORE_MASK);
     if (R_SUCCEEDED(rc))
         return;
@@ -102,6 +387,7 @@ void switch_pin_to_app_cores(const char *what) {
 
 
 bool switch_pin_to_helper_core(const char *what, const int32_t helper_priority) {
+    switch_perf_register(what);
     // Only a build whose NPDM asks for the fourth core may run there; the call
     // simply fails otherwise. Horizon never preempts between equal priorities,
     // so every core-3 tenant carries a distinct one, ordered by how long it runs
@@ -132,8 +418,11 @@ void switch_apply_guest_thread_affinity(const int32_t affinity_mask) {
     constexpr int32_t VITA_USER_CORE_ALL = 0x70000;
     constexpr int32_t VITA_USER_CORE_SHIFT = 16;
 
+    // The Vita's fourth core (CapUnlocker's): any application core, so a thread
+    // allowed there is not restricted at all.
+    constexpr int32_t VITA_CORE_3 = 0x80000;
     const int32_t requested = affinity_mask & VITA_USER_CORE_ALL;
-    if (requested == 0 || requested == VITA_USER_CORE_ALL)
+    if (requested == 0 || requested == VITA_USER_CORE_ALL || (affinity_mask & VITA_CORE_3))
         return;
 
 #ifdef __SWITCH2__
@@ -184,6 +473,15 @@ void switch_pin_to_hardware_priority(const char *what, const int32_t helper_prio
         LOG_WARN("Could not raise {} above the guest band", what);
 }
 
+void switch_pin_above_guest(const char *what) {
+    switch_pin_to_app_cores(what);
+    const int32_t priority = GUEST_PRIORITY_HIGHEST - 1;
+    if (R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, priority)))
+        LOG_INFO("[switch] {} runs on the app cores at priority {}", what, priority);
+    else
+        LOG_WARN("Could not raise {} above the guest band", what);
+}
+
 void switch_allow_helper_core(const char *what) {
     // Permits the helper core without moving the thread there: the scheduler
     // uses core 3's idle time, but the tenants above always preempt it.
@@ -197,8 +495,15 @@ void switch_allow_helper_core(const char *what) {
     if (R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, BACKGROUND_PRIORITY)))
         LOG_INFO("[switch] {} may use any core, at background priority {} (inherited {})", what,
             BACKGROUND_PRIORITY, inherited);
+    else if (R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, APP_BACKGROUND_PRIORITY)))
+        LOG_INFO("[switch] {} stays on the app cores, at background priority {} (inherited {})", what,
+            APP_BACKGROUND_PRIORITY, inherited);
     else
         LOG_WARN("Could not lower {} to background priority", what);
+}
+
+void switch_use_background_storage() {
+    fsSetPriority(FsPriority_Background);
 }
 
 

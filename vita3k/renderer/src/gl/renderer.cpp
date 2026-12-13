@@ -44,6 +44,8 @@
 #endif
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -78,7 +80,7 @@ static bool switch_mask_bit_enabled() {
         if (const char *from_environment = std::getenv("VITA3K_GL_MASK_BIT")) {
             requested = from_environment;
         } else {
-            std::ifstream override_file("sdmc:/switch/vita3k/gl_mask_bit.txt");
+            std::ifstream override_file(VITA3K_SWITCH_SD_DIR "gl_mask_bit.txt");
             if (override_file)
                 override_file >> requested;
         }
@@ -89,13 +91,30 @@ static bool switch_mask_bit_enabled() {
 
 #endif
 
+#ifdef VITA3K_SWITCH32
+// The 32-bit build's heap is 1 GiB, shared by Vita3K and Mesa (whose buffers
+// come from it; guest memory has its own): 720 MiB of persistently mapped ring
+// buffers does not fit. A ring that wraps within a frame or two waits on GPU
+// work submitted moments earlier, so the CPU and GPU take turns: a 3D game
+// copies tens of MiB of vertex data a frame. 220 MiB in all.
+static constexpr std::size_t VERTEX_RING_SIZE = MiB(96);
+static constexpr std::size_t INDEX_RING_SIZE = MiB(32);
+static constexpr std::size_t UNIFORM_RING_SIZE = MiB(48);
+static constexpr std::size_t INFO_RING_SIZE = MiB(4);
+#else
+static constexpr std::size_t VERTEX_RING_SIZE = MiB(128);
+static constexpr std::size_t INDEX_RING_SIZE = MiB(64);
+static constexpr std::size_t UNIFORM_RING_SIZE = MiB(256);
+static constexpr std::size_t INFO_RING_SIZE = MiB(8);
+#endif
+
 GLContext::GLContext()
-    : vertex_stream_ring_buffer(GL_ARRAY_BUFFER, MiB(128))
-    , index_stream_ring_buffer(GL_ELEMENT_ARRAY_BUFFER, MiB(64))
-    , vertex_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, MiB(256))
-    , fragment_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, MiB(256))
-    , vertex_info_uniform_buffer(GL_UNIFORM_BUFFER, MiB(8))
-    , fragment_info_uniform_buffer(GL_UNIFORM_BUFFER, MiB(8)) {
+    : vertex_stream_ring_buffer(GL_ARRAY_BUFFER, VERTEX_RING_SIZE)
+    , index_stream_ring_buffer(GL_ELEMENT_ARRAY_BUFFER, INDEX_RING_SIZE)
+    , vertex_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, UNIFORM_RING_SIZE)
+    , fragment_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, UNIFORM_RING_SIZE)
+    , vertex_info_uniform_buffer(GL_UNIFORM_BUFFER, INFO_RING_SIZE)
+    , fragment_info_uniform_buffer(GL_UNIFORM_BUFFER, INFO_RING_SIZE) {
     std::memset(&previous_vert_info, 0, sizeof(shader::RenderVertUniformBlock));
     std::memset(&previous_frag_info, 0, sizeof(shader::RenderFragUniformBlock));
 }
@@ -406,7 +425,12 @@ void GLState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     if (features.saturate_f16)
         shader_version += "sat";
     shader_debug_dump = cfg.current_config.shader_debug_dump;
-#ifdef __SWITCH__
+#if defined(VITA3K_IDENTITY_MEMORY)
+    // Guest memory can be write-protected here (mem.cpp, write tracking), and
+    // with OpenGL the GPU never writes guest memory, so protection sees every
+    // change to a large texture.
+    texture_cache.init(true, texture_folder(), game_id);
+#elif defined(__SWITCH__)
     // Same reason as the Vulkan backend: protect_inner is a no-op on Horizon, so
     // a texture that opts out of hashing is never invalidated again. Video frames
     // clear the size threshold for that, which froze an FMV on its first frame.
@@ -1122,12 +1146,41 @@ void GLState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
     }
 }
 
+#ifdef __SWITCH__
+static std::atomic<uint32_t> g_presents{ 0 };
+// Presents at which the GPU had not yet finished the previous frame: when
+// that is most of them, the GPU itself is the limit.
+static std::atomic<uint32_t> g_gpu_behind{ 0 };
+static GLsync g_previous_frame_fence = nullptr;
+static std::atomic<uint64_t> g_swap_wait_us{ 0 };
+static std::atomic<uint64_t> g_longest_swap_us{ 0 };
+
+#endif
+
 void GLState::swap_window() {
     const int pending_vsync = this->pending_vsync.exchange(-1, std::memory_order_relaxed);
     if (pending_vsync >= 0 && !frame->set_vsync(pending_vsync != 0))
         LOG_WARN("Failed to update OpenGL swap interval");
 
+#ifdef __SWITCH__
+    if (g_previous_frame_fence) {
+        if (glClientWaitSync(g_previous_frame_fence, 0, 0) == GL_TIMEOUT_EXPIRED)
+            g_gpu_behind.fetch_add(1, std::memory_order_relaxed);
+        glDeleteSync(g_previous_frame_fence);
+    }
+    g_previous_frame_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    const auto start = std::chrono::steady_clock::now();
     frame->swap_buffers();
+    const uint64_t waited = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    g_presents.fetch_add(1, std::memory_order_relaxed);
+    g_swap_wait_us.fetch_add(waited, std::memory_order_relaxed);
+    uint64_t longest = g_longest_swap_us.load(std::memory_order_relaxed);
+    while (waited > longest && !g_longest_swap_us.compare_exchange_weak(longest, waited, std::memory_order_relaxed)) {
+    }
+#else
+    frame->swap_buffers();
+#endif
 }
 
 bool GLState::set_current() {
@@ -1428,3 +1481,24 @@ void GLState::cleanup() {
 }
 
 } // namespace renderer::gl
+
+#ifdef __SWITCH__
+namespace renderer {
+extern std::atomic<uint32_t> g_command_lists;
+extern std::atomic<uint64_t> g_submit_wait_us;
+extern std::atomic<uint32_t> g_max_queued;
+} // namespace renderer
+
+renderer::PresentStats renderer::take_present_stats() {
+    PresentStats stats;
+    stats.command_lists = g_command_lists.exchange(0, std::memory_order_relaxed);
+    stats.submit_wait_us = g_submit_wait_us.exchange(0, std::memory_order_relaxed);
+    stats.max_queued = g_max_queued.exchange(0, std::memory_order_relaxed);
+    stats.presents = gl::g_presents.exchange(0, std::memory_order_relaxed);
+    stats.swap_wait_us = gl::g_swap_wait_us.exchange(0, std::memory_order_relaxed);
+    stats.longest_swap_us = gl::g_longest_swap_us.exchange(0, std::memory_order_relaxed);
+    stats.gpu_behind = gl::g_gpu_behind.exchange(0, std::memory_order_relaxed);
+    take_vulkan_frame_stats(stats);
+    return stats;
+}
+#endif

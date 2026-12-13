@@ -109,13 +109,14 @@ static void remove_install_tree(const fs::path &path, std::error_code &error) {
 #endif
 }
 
-static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path) {
+// progress: the decryption's share done, 0 to 1 (the archive's bar would otherwise stand still through it).
+static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path, const std::function<void(float)> &progress = {}) {
     const auto app_license_path{ emuenv.vita_fs_path / "ux0/license" / emuenv.app_info.app_title_id / fmt::format("{}.rif", emuenv.app_info.app_content_id) };
     const auto is_patch_found_app_license = (emuenv.app_info.app_category == "gp") && fs::exists(app_license_path);
     if (fs::exists(output_path / "sce_sys/package/work.bin") || is_patch_found_app_license) {
         fs::path licpath = is_patch_found_app_license ? app_license_path : output_path / "sce_sys/package/work.bin";
         LOG_INFO("Decrypt layer: {}", output_path);
-        if (!decrypt_install_nonpdrm(emuenv, licpath, output_path)) {
+        if (!decrypt_install_nonpdrm(emuenv, licpath, output_path, progress)) {
             LOG_ERROR("NoNpDrm installation failed, deleting data!");
             fs_utils::remove_path(output_path);
             return false;
@@ -181,6 +182,9 @@ static void set_theme_name(EmuEnvState &emuenv, const vfs::FileBuffer &buffer, c
         buffer.size());
     emuenv.app_info.app_content_id = resolved_id;
     emuenv.app_info.app_title_id = resolved_id;
+    // A theme says what it is (as a theme's .pkg does), so nothing takes it for an app
+    // (an earlier content's category would otherwise stay).
+    emuenv.app_info.app_category = "theme";
 
     if (!title.empty()) {
         emuenv.app_info.app_title = title;
@@ -287,7 +291,11 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
 
     if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
         update_progress();
-        if (is_nonpdrm(emuenv, output_path))
+        const auto on_decrypt = [&](float done) {
+            decrypt_progress = done * 100.f;
+            update_progress();
+        };
+        if (is_nonpdrm(emuenv, output_path, on_decrypt))
             decrypt_progress = 100.f;
         else
             return false;
@@ -505,7 +513,12 @@ static void do_patches(MemState &mem, const Patches &patches, const SceKernelMod
             if (seg_ptr) {
                 LOG_INFO("Patching segment {} at offset 0x{:X} with {} values", patch.seg, patch.offset, patch.values.size());
                 if (patch.offset + patch.values.size() <= seg.memsz) {
+#ifdef VITA3K_IDENTITY_MEMORY
+                    // The segment may already be executable code.
+                    write_guest_code(mem, seg_ptr.address() + patch.offset, patch.values.data(), static_cast<uint32_t>(patch.values.size()));
+#else
                     memcpy(seg_ptr.get(mem) + patch.offset, patch.values.data(), patch.values.size());
+#endif
                 } else {
                     LOG_ERROR("Patch out of bounds for segment {} at offset 0x{:X}", patch.seg, patch.offset);
                 }
@@ -570,7 +583,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
     }
 
     LOG_INFO("CPU Optimisation state: {}", emuenv.cfg.current_config.cpu_opt);
-    LOG_INFO("ngs state: {}", emuenv.cfg.current_config.ngs_enable);
+    LOG_INFO("ngs state: {} (hw mixer: {})", emuenv.cfg.current_config.ngs_enable, emuenv.cfg.current_config.ngs_hw_mixer);
     LOG_INFO("Resolution multiplier: {}", emuenv.cfg.resolution_multiplier);
 
     if (emuenv.ctrl.controllers_num) {

@@ -124,6 +124,7 @@ bool create(std::unique_ptr<VertexProgram> &vp, DKState &state, const SceGxmProg
             vp->varying_location_mask |= 1U << location;
 
     vp->deko3d_buffers = shader::get_deko3d_buffer_layout(program);
+    vp->uniform_read_sizes = shader::usse::get_uniform_read_sizes(program);
     vp->buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
 
     return true;
@@ -132,6 +133,7 @@ bool create(std::unique_ptr<VertexProgram> &vp, DKState &state, const SceGxmProg
 bool create(std::unique_ptr<FragmentProgram> &fp, DKState &state, const SceGxmProgram &program, const SceGxmBlendInfo *blend) {
     auto fragment = std::make_unique<DKFragmentProgram>();
     fragment->deko3d_buffers = shader::get_deko3d_buffer_layout(program);
+    fragment->uniform_read_sizes = shader::usse::get_uniform_read_sizes(program);
     fragment->buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
     dkBlendStateDefaults(&fragment->blending);
     dkBlendStateSetFactors(&fragment->blending, DkBlendFactor_One, DkBlendFactor_Zero, DkBlendFactor_One, DkBlendFactor_Zero);

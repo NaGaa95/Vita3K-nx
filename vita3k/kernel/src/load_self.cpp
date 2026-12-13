@@ -22,12 +22,15 @@
 #include <kernel/types.h>
 
 #include <cpu/arm.h>
+#include <cpu/native.h>
 #include <mem/functions.h>
 #include <nids/functions.h>
 #ifdef __SWITCH__
 #include <util/hash.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <map>
 #include <vector>
 
@@ -170,6 +173,12 @@ static void fix_uncharted_job_drain(KernelState &kernel, MemState &mem, Address 
         static_cast<uint16_t>(0xF000 | (sign << 10) | ((immediate >> 12) & 0x3FF)),
         static_cast<uint16_t>(0xD000 | (j1 << 13) | (j2 << 11) | ((immediate >> 1) & 0x7FF))
     };
+#ifdef VITA3K_NATIVE_CPU
+    if (!set_guest_code_executable(mem, address, UNCHARTED_JOB_DRAIN_CODE_SIZE)) {
+        LOG_ERROR("[COMPAT] Cannot make the Uncharted job drain code executable");
+        return;
+    }
+#endif
     kernel.invalidate_jit_cache(address, UNCHARTED_JOB_DRAIN_CODE_SIZE);
     memcpy(Ptr<uint8_t>(call).get(mem), branch, sizeof(branch));
     kernel.invalidate_jit_cache(call, sizeof(branch));
@@ -293,23 +302,76 @@ static void unload_var_imports(const ImportEntry &import, KernelState &kernel, c
     }
 }
 
+static std::array<uint32_t, 3> make_stub(const KernelState &kernel, uint32_t nid, Address address) {
+#ifdef VITA3K_NATIVE_CPU
+    // Native execution: a stub is always a branch, an svc would reach the Switch's kernel
+    if (!address) {
+        const auto veneer = kernel.import_veneers.find(nid);
+        address = veneer != kernel.import_veneers.end() ? veneer->second : 0;
+    }
+#else
+    if (!address) {
+        return {
+            arm::ARM_SVC, // Call our interrupt hook.
+            arm::ARM_MOV_PC_LR, // Return to the caller.
+            nid // Our interrupt hook will read this.
+        };
+    }
+#endif
+    return {
+        arm::encode_arm_inst(arm::Instruction::MOVW, static_cast<uint16_t>(address), arm::REG_IP),
+        arm::encode_arm_inst(arm::Instruction::MOVT, static_cast<uint16_t>(address >> 16), arm::REG_IP),
+        arm::encode_arm_inst(arm::Instruction::BRANCH, 0, arm::REG_IP)
+    };
+}
+
 // A stub that no library is linked to calls the HLE function of its NID
-static bool is_unlinked(const uint32_t *stub) {
-    return stub[0] == arm::ARM_SVC && stub[1] == arm::ARM_MOV_PC_LR;
+static bool is_unlinked(const KernelState &kernel, const uint32_t *stub, uint32_t nid) {
+    const auto unlinked = make_stub(kernel, nid, 0);
+    return memcmp(stub, unlinked.data(), sizeof(unlinked)) == 0;
 }
 
 // Points an import stub at a function, or at the HLE function of its NID for address 0
-static void write_stub(uint32_t *stub, uint32_t nid, Address address) {
-    if (!address) {
-        stub[0] = arm::ARM_SVC; // Call our interrupt hook.
-        stub[1] = arm::ARM_MOV_PC_LR; // Return to the caller.
-        stub[2] = nid; // Our interrupt hook will read this.
-    } else {
-        stub[0] = arm::encode_arm_inst(arm::Instruction::MOVW, static_cast<uint16_t>(address), arm::REG_IP);
-        stub[1] = arm::encode_arm_inst(arm::Instruction::MOVT, static_cast<uint16_t>(address >> 16), arm::REG_IP);
-        stub[2] = arm::encode_arm_inst(arm::Instruction::BRANCH, 0, arm::REG_IP);
-    }
+static void write_stub(const KernelState &kernel, MemState &mem, Address stub_address, uint32_t nid, Address address) {
+    uint32_t *const current = Ptr<uint32_t>(stub_address).get(mem);
+    const auto stub = make_stub(kernel, nid, address);
+#ifdef VITA3K_NATIVE_CPU
+    // The code around it can already run
+    if (memcmp(current, stub.data(), sizeof(stub)) != 0 && !write_guest_code(mem, stub_address, stub.data(), sizeof(stub)))
+        LOG_ERROR("Could not point the import stub at {} to {}", log_hex(stub_address), log_hex(address));
+#else
+    memcpy(current, stub.data(), sizeof(stub));
+#endif
 }
+
+#ifdef VITA3K_NATIVE_CPU
+// Makes the code that calls the HLE functions of an import entry, one for each NID
+static bool make_import_veneers(KernelState &kernel, MemState &mem, const ImportEntry &import) {
+    std::vector<uint32_t> nids;
+    for (size_t i = 0; i < import.func_count; ++i) {
+        if (!kernel.import_veneers.contains(import.func_nids[i]))
+            nids.push_back(import.func_nids[i]);
+    }
+    if (nids.empty())
+        return true;
+    uint32_t size = 0;
+    for (const uint32_t nid : nids)
+        size += static_cast<uint32_t>(native_import_code(nid).size_bytes() + NATIVE_IMPORT_VENEER_SIZE);
+    const Address veneers = alloc(mem, size, "native import veneers");
+    if (!veneers) {
+        LOG_CRITICAL("Could not allocate {} import veneers", nids.size());
+        return false;
+    }
+    Address address = veneers;
+    for (const uint32_t nid : nids) {
+        const std::span<const uint32_t> code = native_import_code(nid);
+        native_make_import_veneer(std::ranges::copy(code, Ptr<uint32_t>(address).get(mem)).out, nid);
+        kernel.import_veneers.emplace(nid, address);
+        address += static_cast<Address>(code.size_bytes() + NATIVE_IMPORT_VENEER_SIZE);
+    }
+    return set_guest_code_executable(mem, veneers, size);
+}
+#endif
 
 static bool same_name(const MemState &mem, Address name, Address other) {
     if (!name || !other)
@@ -343,13 +405,18 @@ static void link_stub(KernelState &kernel, MemState &mem, uint32_t nid, FuncBind
         address = it != kernel.export_nids_by_lib.end() ? it->second : 0;
     } else if (const auto it = kernel.export_nids.find(nid); it != kernel.export_nids.end() && !kernel.export_nid_owners.contains(nid))
         address = it->second;
-    write_stub(Ptr<uint32_t>(import.entry_address).get(mem), nid, address);
+    write_stub(kernel, mem, import.entry_address, nid, address);
     kernel.invalidate_jit_cache(import.entry_address, 3 * sizeof(uint32_t));
 }
 
 // Gives each function stub the HLE form until the start links it, and relocates the uses of the
 // stubs' addresses
 static bool load_func_imports(const ImportEntry &import, const SegmentInfosForReloc &segments, KernelState &kernel, MemState &mem) {
+#ifdef VITA3K_NATIVE_CPU
+    const std::lock_guard<std::mutex> guard(kernel.export_nids_mutex);
+    if (!make_import_veneers(kernel, mem, import))
+        return false;
+#endif
     for (size_t i = 0; i < import.func_count; ++i) {
         const uint32_t nid = import.func_nids[i];
         const Ptr<uint32_t> entry = import.func_entries[i];
@@ -371,7 +438,7 @@ static bool load_func_imports(const ImportEntry &import, const SegmentInfosForRe
         }
 #endif
         uint32_t *const stub = entry.get(mem);
-        write_stub(stub, nid, 0);
+        write_stub(kernel, mem, entry.address(), nid, 0);
         if (stub[3]) { // if function's associated reftable exists
             void *references;
             uint32_t reloc_size;
@@ -447,7 +514,7 @@ static void link_imports(KernelState &kernel, MemState &mem, const KernelModule 
                     break;
                 }
             }
-            write_stub(Ptr<uint32_t>(stub_address).get(mem), nid, 0);
+            write_stub(kernel, mem, stub_address, nid, 0);
             kernel.invalidate_jit_cache(stub_address, 3 * sizeof(uint32_t));
         }
     }
@@ -573,11 +640,11 @@ static void link_unlinked_imports(KernelState &kernel, MemState &mem, const Expo
         const auto range = kernel.func_binding_infos.equal_range(nids[i]);
         for (auto it = range.first; it != range.second; ++it) {
             FuncBindingInfo &import = it->second;
-            uint32_t *const stub = Ptr<uint32_t>(import.entry_address).get(mem);
-            if (import.library_nid != entry.library_nid || import.version > entry.version || !is_unlinked(stub) || !same_name(mem, import.library_name, entry.library_name))
+            const uint32_t *const stub = Ptr<uint32_t>(import.entry_address).get(mem);
+            if (import.library_nid != entry.library_nid || import.version > entry.version || !is_unlinked(kernel, stub, nids[i]) || !same_name(mem, import.library_name, entry.library_name))
                 continue;
             import.library = &library;
-            write_stub(stub, nids[i], entries[i].address());
+            write_stub(kernel, mem, import.entry_address, nids[i], entries[i].address());
             kernel.invalidate_jit_cache(import.entry_address, 3 * sizeof(uint32_t));
         }
     }
@@ -1073,6 +1140,25 @@ SceUID load_self(KernelState &kernel, MemState &mem, const void *self, const std
             }
         }
     }
+
+#ifdef VITA3K_NATIVE_CPU
+    // Loaded, relocated, linked and patched: the code runs where it is from here on.
+    for (const auto &[index, segment] : segment_reloc_info) {
+        if (!(segments[index].p_flags & ELF_PF_X))
+            continue;
+        if (segments[index].p_flags & 2 /* PF_W */)
+            LOG_WARN("{}: segment {} is writable and executable; only executable here", self_path, index);
+        const size_t code_bytes = std::min<size_t>(segments[index].p_filesz, segment.size);
+        const size_t tls_reads = native_patch_tls_reads(Ptr<uint8_t>(segment.addr).get(mem), code_bytes);
+        const size_t exclusives = native_patch_exclusives(Ptr<uint8_t>(segment.addr).get(mem), code_bytes);
+        if (!set_guest_code_executable(mem, segment.addr, segment.size)) {
+            LOG_CRITICAL("{}: could not make segment {} executable", self_path, index);
+            return -1;
+        }
+        LOG_INFO("{}: segment {} executable at {} (+{}), {} TLS register reads redirected, {} exclusive pairs ordered", self_path, index,
+            log_hex(segment.addr), log_hex(segment.size), tls_reads, exclusives);
+    }
+#endif
 
     const SceUID uid = kernel.get_next_uid();
     sceKernelModuleInfo->modid = uid;

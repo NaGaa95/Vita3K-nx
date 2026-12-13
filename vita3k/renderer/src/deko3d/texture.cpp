@@ -20,6 +20,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <mem/functions.h>
 #include <renderer/functions.h>
 #include <util/align.h>
 #include <util/log.h>
@@ -93,8 +94,11 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const auto descriptor = std::bit_cast<std::array<uint32_t, 4>>(texture);
     const uint32_t descriptor_hash = (descriptor[0] * 0x9E3779B1U) ^ (descriptor[1] * 0x85EBCA77U) ^ (descriptor[2] * 0xC2B2AE3DU) ^ (descriptor[3] * 0x27D4EB2FU);
     DKContext::BoundTexture &bound = context.bound_textures[descriptor_hash >> 23];
+    // the palette is checked each time
+    const uint64_t palette_hash = TextureCache::get_palette_hash(texture, mem);
     const bool already_bound = bound.descriptor == descriptor && bound.scene_timestamp == context.scene_timestamp
-        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes;
+        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes
+        && bound.palette_hash == palette_hash;
 
     std::optional<TextureLookupResult> surface;
     SceGxmColorBaseFormat format_target_of_texture;
@@ -108,9 +112,12 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
 
-    if (!already_bound && !texture_is_cube && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+    if (!already_bound && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
         // try to retrieve it from the color surface cache
-        surface = state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
+        if (texture_is_cube)
+            surface = state.surface_cache.retrieve_color_surface_as_cube_texture(texture, format_target_of_texture);
+        else
+            surface = state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
     }
 
     bool is_depth_surface = false;
@@ -136,16 +143,14 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
     if (already_bound) {
         handle = bound.handle;
     } else if (surface.has_value()) {
-        // integers and raw bits cannot be filtered, and surfaces have a single level
-        const bool force_nearest = surface->is_raw_bits || is_integer_format(surface->format);
+        // integers, 32-bit float color formats and raw bits cannot be filtered, and surfaces have a single level
+        const bool force_nearest = surface->is_raw_bits || is_integer_format(surface->format) || is_non_filterable_float_format(surface->format);
         texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
         handle = dkMakeTextureHandle(surface->slot, texture_cache.get_retrieved_sampler());
     } else {
         texture_cache.cache_and_bind_texture(texture, mem);
         handle = dkMakeTextureHandle(texture_cache.current_texture->image.slot, texture_cache.get_retrieved_sampler());
-        // the palette is checked each time
-        if (!gxm::is_paletted_format(base_format))
-            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, handle };
+        bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, palette_hash, handle };
     }
 
     if (!is_vertex) {
@@ -208,18 +213,26 @@ void DKTextureCache::select(size_t index, const SceGxmTexture &texture) {
     current_texture = &textures[index];
 }
 
-void DKTextureCache::create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle) {
+void DKTextureCache::create_texture_image(DkImageFormat format, uint32_t width, uint32_t height, uint16_t mip_count, bool is_cube, const Swizzle &swizzle, uint32_t flags) {
     Image &image = current_texture->image;
     // the draws recorded so far can still read the old one
     state.destroy_image(image);
     current_texture->swizzle = swizzle;
 
-    if (!state.create_image(image, format, width, height, 0, mip_count, is_cube))
+    if (!state.create_image(image, format, width, height, flags, mip_count, is_cube))
         return;
 
     DkImageView view = image.view();
     std::copy(swizzle.begin(), swizzle.end(), view.swizzle);
     image.slot = state.allocate_image_slot(view);
+}
+
+// Small images are cheaper to convert on the CPU. Rectangles have a different
+// swizzle above the last bit shared by the two coordinates.
+static bool can_decode_p8(const SceGxmTexture &texture) {
+    return texture.texture_type() == SCE_GXM_TEXTURE_SWIZZLED
+        && gxm::get_base_format(gxm::get_format(texture)) == SCE_GXM_TEXTURE_BASE_FORMAT_P8
+        && gxm::get_width(texture) >= 256 && gxm::get_width(texture) == gxm::get_height(texture);
 }
 
 void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
@@ -243,10 +256,51 @@ void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         // formats without an sRGB sibling stay linear
         dk_format = linear_to_srgb(dk_format);
 
-    create_texture_image(dk_format, width, height, mip_count, is_cube, texture::translate_swizzle(format));
+    const uint32_t flags = can_decode_p8(gxm_texture) ? DkImageFlags_UsageRender : 0;
+    create_texture_image(dk_format, width, height, mip_count, is_cube, texture::translate_swizzle(format), flags);
 
     if (!gxm_texture.normalize_mode)
         LOG_ERROR("Unhandled unnormalized texture, please report it to the developers");
+}
+
+bool DKTextureCache::upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) {
+    if (!can_decode_p8(texture) || state.shader_cache.p8_fragment.status.load() != ShaderStatus::Ready)
+        return false;
+
+    // PlayStation All-Stars animates a 2048-square paletted texture. Keep one
+    // snapshot of the indices and palette for all levels, then expand directly
+    // into the sampled image so the normal mip and filter settings still apply.
+    const Image &image = current_texture->image;
+    const uint32_t bytes = renderer::texture::texture_source_size(texture);
+    constexpr uint32_t palette_bytes = 256 * sizeof(uint32_t);
+    auto &staging = state.rings[RING_STAGING];
+    if (!image || bytes == 0 || bytes + palette_bytes > staging.size() / 2
+        || !is_valid_addr_range_size(mem, texture.data_addr << 2, bytes)
+        || !is_valid_addr_range_size(mem, texture.palette_addr << 6, palette_bytes))
+        return false;
+
+    DkGpuAddr address;
+    uint8_t *const snapshot = staging.allocate(palette_bytes + bytes, address);
+    if (!snapshot)
+        return false;
+    memcpy(snapshot, renderer::texture::get_texture_palette(texture, mem), palette_bytes);
+    memcpy(snapshot + palette_bytes, Ptr<const uint8_t>(texture.data_addr << 2).get(mem), bytes);
+
+    const DkCmdBuf cmd = state.pre_cmd;
+    state.pre_draw_barrier();
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Shader);
+    uint32_t offset = palette_bytes;
+    for (uint32_t mip = 0; mip < image.mip_levels; ++mip) {
+        const uint32_t side = image.width >> mip;
+        const uint32_t size = align(side * side, 4u);
+        state.bind_word_copy(image, mip, state.shader_cache.p8_fragment.handle);
+        const DkBufExtents buffers[] = { { address, palette_bytes }, { address + offset, size } };
+        dkCmdBufBindStorageBuffers(cmd, DkStage_Fragment, 0, buffers, 2);
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        offset += size;
+    }
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    return true;
 }
 
 void DKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height,
@@ -266,61 +320,92 @@ void DKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
 
     uint32_t upload_size;
     uint32_t row_bytes;
+    uint32_t block_height = 1;
+    uint32_t src_row_bytes;
     if (add_alpha) {
         row_bytes = pixels_per_stride * 4;
+        src_row_bytes = pixels_per_stride * 3;
         upload_size = row_bytes * height;
     } else if (gxm::is_bcn_format(base_format) || (gxm::is_etc_format(base_format) && support_etc)) {
+        block_height = 4;
         upload_size = renderer::texture::get_compressed_size(base_format, pixels_per_stride, height);
         row_bytes = (align(pixels_per_stride, 4) / 4) * get_bytes_per_block(image.format);
+        src_row_bytes = row_bytes;
     } else if (renderer::texture::is_astc_format(base_format)) {
         upload_size = renderer::texture::get_compressed_size(base_format, pixels_per_stride, height);
-        const uint32_t block_width = gxm::get_block_size(base_format).first;
+        const auto [block_width, astc_block_height] = gxm::get_block_size(base_format);
+        block_height = astc_block_height;
         row_bytes = ((pixels_per_stride + block_width - 1) / block_width) * get_bytes_per_block(image.format);
+        src_row_bytes = row_bytes;
     } else {
         const uint32_t bytes_per_pixel = (gxm::bits_per_pixel(base_format) + 7) >> 3;
         row_bytes = pixels_per_stride * bytes_per_pixel;
+        src_row_bytes = row_bytes;
         upload_size = row_bytes * height;
     }
     if (upload_size == 0)
         return;
 
-    DkGpuAddr address;
-    uint8_t *const destination = state.rings[RING_STAGING].allocate(upload_size, address);
-    if (!destination) {
-        LOG_ERROR("No staging memory for a texture of {} bytes", upload_size);
-        return;
-    }
-
-    if (add_alpha) {
-        const uint8_t *src = static_cast<const uint8_t *>(pixels);
-        uint8_t *dst = destination;
-        for (uint32_t i = 0; i < pixels_per_stride * height; i++) {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = 255;
-            src += 3;
-            dst += 4;
-        }
-    } else {
-        memcpy(destination, pixels, upload_size);
-    }
-
     DkImageView view = image.view();
     view.mipLevelOffset = static_cast<uint8_t>(mip_index);
     view.mipLevelCount = 1;
-    const DkCopyBuf source{ address, row_bytes, 0 };
-    const DkImageRect rect{ 0, 0, static_cast<uint32_t>(face), width, height, 1 };
-    // before the draws of the scene
-    state.pre_copy_barrier(true);
-    dkCmdBufCopyBufferToImage(state.pre_cmd, &source, &view, &rect, 0);
+
+    const auto upload_strip = [&](uint32_t y, uint32_t strip_h, const uint8_t *src_pixels, uint32_t strip_bytes) {
+        DkGpuAddr address;
+        uint8_t *const destination = state.rings[RING_STAGING].allocate(strip_bytes, address);
+        if (!destination) {
+            LOG_ERROR("No staging memory for a texture of {} bytes", strip_bytes);
+            return false;
+        }
+        if (add_alpha) {
+            const uint8_t *src = src_pixels;
+            uint8_t *dst = destination;
+            for (uint32_t i = 0; i < pixels_per_stride * strip_h; i++) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+                src += 3;
+                dst += 4;
+            }
+        } else {
+            memcpy(destination, src_pixels, strip_bytes);
+        }
+        const DkCopyBuf source{ address, row_bytes, 0 };
+        const DkImageRect rect{ 0, y, static_cast<uint32_t>(face), width, strip_h, 1 };
+        // before the draws of the scene
+        state.pre_copy_barrier(true);
+        dkCmdBufCopyBufferToImage(state.pre_cmd, &source, &view, &rect, 0);
+        return true;
+    };
+
+    const uint32_t max_chunk = state.rings[RING_STAGING].size() / 2;
+    if (upload_size <= max_chunk) {
+        upload_strip(0, height, static_cast<const uint8_t *>(pixels), upload_size);
+        return;
+    }
+
+    // Flush pending draws before streaming large textures in chunks across RING_STAGING.
+    state.queue_commands();
+    const uint32_t block_rows_per_chunk = std::max<uint32_t>(1, max_chunk / row_bytes);
+    const uint32_t rows_per_chunk = block_rows_per_chunk * block_height;
+    const uint8_t *const src_base = static_cast<const uint8_t *>(pixels);
+    for (uint32_t y = 0; y < height; y += rows_per_chunk) {
+        const uint32_t strip_h = std::min(rows_per_chunk, height - y);
+        const uint32_t strip_block_rows = (strip_h + block_height - 1) / block_height;
+        const uint32_t strip_bytes = strip_block_rows * row_bytes;
+        const uint8_t *const strip_src = src_base + static_cast<size_t>(y / block_height) * src_row_bytes;
+        if (!upload_strip(y, strip_h, strip_src, strip_bytes))
+            return;
+    }
 }
 
 void DKTextureCache::upload_done() {
 }
 
 bool DKTextureCache::texture_supports_linear_filter() {
-    return !is_integer_format(current_texture->image.format);
+    const DkImageFormat fmt = current_texture->image.format;
+    return !is_integer_format(fmt) && !is_non_filterable_float_format(fmt);
 }
 
 void DKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear, bool has_mipmaps) {

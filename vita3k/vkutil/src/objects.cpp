@@ -19,6 +19,8 @@
 
 #include "vkutil/vkutil.h"
 
+#include <atomic>
+
 #include <util/align.h>
 #include <util/log.h>
 
@@ -35,6 +37,58 @@ void init(vma::Allocator vma_allocator) {
 void deinit() {
     allocator = nullptr;
 }
+
+#ifdef __SWITCH__
+static std::atomic<int64_t> g_kind_bytes[static_cast<uint32_t>(MemoryKind::Count)];
+static std::atomic<int32_t> g_kind_count[static_cast<uint32_t>(MemoryKind::Count)];
+static std::atomic<int64_t> g_texture_format_bytes[MEMORY_FORMAT_SLOTS];
+
+// The tag is 1 + kind + (format slot << 8), so an untagged allocation reads as null.
+static void *memory_tag(MemoryKind kind, vk::Format format) {
+    const uint32_t slot = std::min<uint32_t>(static_cast<uint32_t>(format), MEMORY_FORMAT_SLOTS - 1);
+    return reinterpret_cast<void *>(static_cast<uintptr_t>(1 + static_cast<uint32_t>(kind) + (slot << 8)));
+}
+
+static void count_tag(void *tag, vk::DeviceSize size, int sign) {
+    const uint32_t value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(tag)) - 1;
+    const uint32_t kind = value & 0xFF;
+    const uint32_t slot = value >> 8;
+    if (kind >= static_cast<uint32_t>(MemoryKind::Count) || slot >= MEMORY_FORMAT_SLOTS)
+        return;
+    g_kind_bytes[kind].fetch_add(sign * static_cast<int64_t>(size), std::memory_order_relaxed);
+    g_kind_count[kind].fetch_add(sign, std::memory_order_relaxed);
+    if (kind == static_cast<uint32_t>(MemoryKind::Texture))
+        g_texture_format_bytes[slot].fetch_add(sign * static_cast<int64_t>(size), std::memory_order_relaxed);
+}
+
+void track_allocation(vma::Allocation allocation, MemoryKind kind, vk::Format format) {
+    if (!allocator || !allocation)
+        return;
+    const vma::AllocationInfo info = allocator.getAllocationInfo(allocation);
+    if (info.pUserData)
+        count_tag(info.pUserData, info.size, -1);
+    void *const tag = memory_tag(kind, format);
+    allocator.setAllocationUserData(allocation, tag);
+    count_tag(tag, info.size, 1);
+}
+
+void untrack_allocation(vma::Allocation allocation) {
+    if (!allocator || !allocation)
+        return;
+    const vma::AllocationInfo info = allocator.getAllocationInfo(allocation);
+    if (info.pUserData)
+        count_tag(info.pUserData, info.size, -1);
+}
+
+void get_memory_usage(MemoryUsage &out) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(MemoryKind::Count); i++) {
+        out.bytes[i] = g_kind_bytes[i].load(std::memory_order_relaxed);
+        out.count[i] = g_kind_count[i].load(std::memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < MEMORY_FORMAT_SLOTS; i++)
+        out.texture_format_bytes[i] = g_texture_format_bytes[i].load(std::memory_order_relaxed);
+}
+#endif
 
 Image::Image() = default;
 
@@ -77,6 +131,9 @@ void Image::destroy() {
         view = nullptr;
     }
     if (image) {
+#ifdef __SWITCH__
+        untrack_allocation(allocation);
+#endif
         allocator.destroyImage(image, allocation);
         image = nullptr;
     }
@@ -116,6 +173,11 @@ void Image::init_image(vk::ImageUsageFlags usage, vk::ComponentMapping mapping, 
             vk::to_string(usage), vk::to_string(image_create_flags));
         throw;
     }
+    track_allocation(allocation,
+        (usage & vk::ImageUsageFlagBits::eDepthStencilAttachment) ? MemoryKind::DepthStencil
+            : (usage & vk::ImageUsageFlagBits::eColorAttachment) ? MemoryKind::RenderTarget
+                                                                   : MemoryKind::Other,
+        format);
 #else
     std::tie(image, allocation) = allocator.createImage(image_info, vma_auto_alloc);
 #endif
@@ -180,6 +242,9 @@ void Buffer::destroy() {
         return;
 
     if (buffer) {
+#ifdef __SWITCH__
+        untrack_allocation(allocation);
+#endif
         allocator.destroyBuffer(buffer, allocation);
         buffer = nullptr;
     }
@@ -198,6 +263,9 @@ void Buffer::init_buffer(vk::BufferUsageFlags usage_flags, const vma::Allocation
     vma::AllocationInfo alloc_info;
     std::tie(buffer, allocation) = allocator.createBuffer(buffer_info, alloc_create_info, alloc_info);
     mapped_data = alloc_info.pMappedData;
+#ifdef __SWITCH__
+    track_allocation(allocation, MemoryKind::Other);
+#endif
 }
 
 bool Buffer::is_host_coherent() const {
@@ -280,6 +348,9 @@ bool RingBuffer::allocate(uint32_t data_size, bool overwrite_when_full) {
 
 void HostRingBuffer::create() {
     buffer.init_buffer(usage, vma_mapped_alloc_cached);
+#ifdef __SWITCH__
+    track_allocation(buffer.allocation, MemoryKind::Ring);
+#endif
 
     vk::MemoryPropertyFlags memory_properties = allocator.getAllocationMemoryProperties(buffer.allocation);
     is_coherent = static_cast<bool>(memory_properties & vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -305,16 +376,26 @@ bool HostRingBuffer::grow(const uint32_t needed) {
     return true;
 }
 
+#ifdef __SWITCH__
+void (*deferred_clean)(void *context, const void *address, uint32_t size) = nullptr;
+void *deferred_clean_context = nullptr;
+#endif
+
 void HostRingBuffer::copy(vk::CommandBuffer cmd_buffer, const uint32_t size, const void *data, const uint32_t offset) {
     memcpy(static_cast<uint8_t *>(buffer.mapped_data) + data_offset + offset, data, size);
-
-    if (!is_coherent)
-        allocator.flushAllocation(buffer.allocation, data_offset + offset, size);
+    flush(size, offset);
 }
 
-void HostRingBuffer::flush(const uint32_t size) {
-    if (!is_coherent)
-        allocator.flushAllocation(buffer.allocation, data_offset, size);
+void HostRingBuffer::flush(const uint32_t size, const uint32_t offset) {
+    if (is_coherent)
+        return;
+#ifdef __SWITCH__
+    if (deferred_clean) {
+        deferred_clean(deferred_clean_context, static_cast<uint8_t *>(buffer.mapped_data) + data_offset + offset, size);
+        return;
+    }
+#endif
+    allocator.flushAllocation(buffer.allocation, data_offset + offset, size);
 }
 
 void LocalRingBuffer::create() {
@@ -345,7 +426,7 @@ void DestroyQueue::add_image(Image &image) {
     if (image.image) {
         add(image.image);
         image.image = nullptr;
-        destroy_list.push_back(std::bit_cast<uint64_t>(image.allocation));
+        destroy_list.push_back(handle_to_u64(image.allocation));
     }
 }
 
@@ -353,18 +434,18 @@ void DestroyQueue::add_buffer(Buffer &buffer) {
     if (buffer.buffer) {
         add(buffer.buffer);
         buffer.buffer = nullptr;
-        destroy_list.push_back(std::bit_cast<uint64_t>(buffer.allocation));
+        destroy_list.push_back(handle_to_u64(buffer.allocation));
     }
 }
 
 void DestroyQueue::add_cmd_buffer(vk::CommandBuffer cmd_buffer, vk::CommandPool cmd_pool) {
     add(cmd_buffer);
-    destroy_list.push_back(std::bit_cast<uint64_t>(cmd_pool));
+    destroy_list.push_back(handle_to_u64(cmd_pool));
 }
 
 #define HANDLE_DESTROY(type)                          \
     case vk::ObjectType::e##type: {                   \
-        auto vk_object = std::bit_cast<vk::type>(el); \
+        auto vk_object = handle_from_u64<vk::type>(el); \
         device.destroy(vk_object);                    \
         break;                                        \
     }
@@ -382,24 +463,30 @@ void DestroyQueue::destroy_objects() {
 
         case vk::ObjectType::eImage: {
             // special case: this is a vma allocation
-            auto image = std::bit_cast<vk::Image>(el);
-            auto allocation = std::bit_cast<vma::Allocation>(destroy_list[idx++]);
+            auto image = handle_from_u64<vk::Image>(el);
+            auto allocation = handle_from_u64<vma::Allocation>(destroy_list[idx++]);
+#ifdef __SWITCH__
+            untrack_allocation(allocation);
+#endif
             allocator.destroyImage(image, allocation);
             break;
         }
 
         case vk::ObjectType::eBuffer: {
             // special case: this is a vma allocation
-            auto buffer = std::bit_cast<vk::Buffer>(el);
-            auto allocation = std::bit_cast<vma::Allocation>(destroy_list[idx++]);
+            auto buffer = handle_from_u64<vk::Buffer>(el);
+            auto allocation = handle_from_u64<vma::Allocation>(destroy_list[idx++]);
+#ifdef __SWITCH__
+            untrack_allocation(allocation);
+#endif
             allocator.destroyBuffer(buffer, allocation);
             break;
         }
 
         case vk::ObjectType::eCommandBuffer: {
             // special case: we must specify the command pool
-            auto cmd_buffer = std::bit_cast<vk::CommandBuffer>(el);
-            auto cmd_pool = std::bit_cast<vk::CommandPool>(destroy_list[idx++]);
+            auto cmd_buffer = handle_from_u64<vk::CommandBuffer>(el);
+            auto cmd_pool = handle_from_u64<vk::CommandPool>(destroy_list[idx++]);
             device.freeCommandBuffers(cmd_pool, cmd_buffer);
             break;
         }

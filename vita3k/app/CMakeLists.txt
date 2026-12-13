@@ -10,6 +10,7 @@ add_library(
 	src/apps_list.cpp
 	src/discord.cpp
 	src/session_controller.cpp
+	src/shader_prepare.cpp
 	src/user.cpp
 )
 
@@ -20,6 +21,7 @@ if(USE_DISCORD_RICH_PRESENCE)
   target_link_libraries(app PUBLIC discord-rpc)
 endif()
 target_link_libraries(app PRIVATE audio camera cheat config ctrl dialog display gdbstub gxm ime io mem modules motion net ngs np patch regmgr renderer touch SDL3::SDL3 pugixml::pugixml compat packages http)
+target_link_libraries(app PRIVATE miniz vita-toolchain)
 if(WIN32)
 	target_link_libraries(app PRIVATE dwmapi)
 endif()

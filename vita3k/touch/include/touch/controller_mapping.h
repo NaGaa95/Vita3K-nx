@@ -104,6 +104,46 @@ inline std::string serialize(const Bindings &bindings) {
     return text;
 }
 
+// A game's own touch buttons (the in-game Touch buttons screen): the same
+// entries, only those in use; none at all is "" (not the rear preset).
+inline Bindings parse_own(std::string_view text) {
+    return text.empty() ? Bindings{} : parse_bindings(text);
+}
+
+inline std::string serialize_used(const Bindings &bindings) {
+    Bindings used{};
+    size_t count = 0;
+    for (const Binding &binding : bindings)
+        if (binding.button != Button::None)
+            used[count++] = binding;
+    if (count == 0)
+        return {};
+    std::string text = serialize(used);
+    // serialize() writes every slot: drop the unused ones after the last used.
+    size_t end = 0;
+    for (size_t i = 0; i < count; ++i)
+        end = text.find(';', end + (i ? 1 : 0));
+    return end == std::string::npos ? text : text.substr(0, end);
+}
+
+// A game's own buttons first, then those of `base` (the rear touchpad's
+// setting) whose button is not one of them, while slots last.
+inline Bindings merge(const Bindings &own, const Bindings &base) {
+    Bindings out{};
+    size_t count = 0;
+    for (const Binding &binding : own)
+        if (binding.button != Button::None && count < out.size())
+            out[count++] = binding;
+    for (const Binding &binding : base) {
+        if (binding.button == Button::None || count >= out.size())
+            continue;
+        const bool taken = std::any_of(own.begin(), own.end(), [&](const Binding &o) { return o.button == binding.button; });
+        if (!taken)
+            out[count++] = binding;
+    }
+    return out;
+}
+
 template <typename Mask>
 struct Presses {
     uint8_t slots = 0;

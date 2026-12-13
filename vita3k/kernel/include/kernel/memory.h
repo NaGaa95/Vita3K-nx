@@ -69,7 +69,12 @@ constexpr Address USER_CDRAM_BASE = 0x60000000;
 constexpr Address USER_CDIALOG_UNCACHED_BASE = 0x68000000;
 constexpr Address USER_UNCACHED_BASE = 0x70000000;
 constexpr Address USER_MAIN_BASE = 0x80000000;
+#ifdef VITA3K_IDENTITY_MEMORY
+// Guest memory ends at 0xC0000000 (mem.cpp), and the search for a free range only goes up
+constexpr Address USER_CDIALOG_BASE = USER_MAIN_BASE;
+#else
 constexpr Address USER_CDIALOG_BASE = 0xD0000000;
+#endif
 
 // The physical memory a block's pages come from
 enum class PhyMemPart {

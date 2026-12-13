@@ -326,6 +326,10 @@ int ctrl_get(const SceUID thread_id, EmuEnvState &emuenv, int port, SceCtrlData2
         uint64_t vblank_count = emuenv.display.vblank_count.load();
         nb_returned_data = static_cast<int>(std::min<uint64_t>(count, vblank_count - state.last_vcount[port]));
         state.last_vcount[port] = vblank_count;
+        // A wait that ended before the vblank still reads one sample: a read of
+        // none made Disgaea's save/load miss its input. From Vita3K-Plus (nckstwrt).
+        if (count > 0 && nb_returned_data < 1)
+            nb_returned_data = 1;
     }
 
     std::chrono::time_point<std::chrono::steady_clock> ts = std::chrono::steady_clock::now();

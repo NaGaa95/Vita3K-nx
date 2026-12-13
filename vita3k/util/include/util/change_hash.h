@@ -16,6 +16,12 @@
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO))
 #define CHANGE_HASH_AES
 #include <arm_neon.h>
+#elif defined(VITA3K_SWITCH32)
+#define CHANGE_HASH_AES
+#include <arm_neon.h>
+// only here, the rest is built for an FPU without AES
+#pragma GCC push_options
+#pragma GCC target("fpu=crypto-neon-fp-armv8")
 #else
 #include <xxhash.h>
 #endif
@@ -77,3 +83,7 @@ inline uint64_t change_hash(const void *data, size_t size) {
     return XXH3_64bits(data, size);
 #endif
 }
+
+#ifdef VITA3K_SWITCH32
+#pragma GCC pop_options
+#endif

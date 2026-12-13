@@ -24,7 +24,9 @@
 #include <renderer/gxm_types.h>
 #include <util/containers.h>
 
+#include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -82,6 +84,14 @@ struct CastedTexture {
     uint32_t alt_gamma_slot = BLANK_IMAGE_SLOT;
 };
 
+#ifdef VITA3K_IDENTITY_MEMORY
+struct SurfaceWriteWatch {
+    std::atomic<uint64_t> active_generation{ 0 };
+    std::atomic<uint64_t> lifted_generation{ 0 };
+    std::atomic<uint64_t> written_generation{ 0 };
+};
+#endif
+
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     uint16_t width;
     uint16_t height;
@@ -100,6 +110,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     DkScissor synced_rect{};
     // raised when the surface is destroyed, to drop its queued conversions
     uint32_t generation = 0;
+    // raised when the surface is bound again, to avoid recording stale synced_hash
+    uint32_t sync_generation = 0;
     int32_t written_x0 = INT32_MAX;
     int32_t written_y0 = INT32_MAX;
     int32_t written_x1 = 0;
@@ -123,10 +135,23 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // only used when upscaling is enabled, to downscale the image first
     Image blit_image;
 
+    // linear copy kept on the GPU for shaders reading this surface as a storage buffer
+    Block gpu_read_buffer{};
+    uint64_t gpu_read_scene = 0;
+    uint64_t gpu_read_draw = 0;
+
     // always set for linear surfaces, as guest reads cannot be trapped
     bool need_surface_sync = false;
     // do we need some CPU convert/unswizzling part for surface sync
     bool need_post_surface_sync = false;
+    // With surface_sync_max_pixels, a transfer read its memory: each scene end writes it back whole from now on.
+    bool memory_read_seen = false;
+    // a scene end wrote back only a part of it, or nothing
+    bool writeback_partial = false;
+    // the last write-back copied what small draws covered
+    bool sync_rect_only = false;
+    // until this frame, scene ends do not write it back again
+    uint64_t next_partial_sync_frame = 0;
     // the game read the second word of its texels through an offset view
     bool has_phase_view = false;
     // the game reads this F16F16F16F16 surface with another format: its halves are drawn bit for bit
@@ -141,6 +166,18 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     // last known guest memory of a small surface, empty if unknown
     std::vector<uint8_t> guest_content;
     uint64_t guest_content_frame = 0;
+
+#ifdef VITA3K_IDENTITY_MEMORY
+    std::shared_ptr<SurfaceWriteWatch> write_watch;
+    uint64_t write_watch_gen = 0;
+    uint64_t write_watch_id = 0;
+    Address write_watch_start = 0;
+    Address write_watch_end = 0;
+    uint64_t last_write_watch_frame = 0;
+    uint8_t consecutive_write_watch_hits = 0;
+    bool write_watch_armed = false;
+    bool write_watch_covers_all = false;
+#endif
 
     // pointer to decoder used for surface sync (if necessary)
     SwsContext *sws_context = nullptr;
@@ -181,6 +218,22 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     std::vector<DepthSurfaceView> read_surfaces;
 };
 
+// a cubemap assembled from rendered color surfaces (and static guest faces where unrendered)
+struct CubeSurfaceCacheInfo {
+    Image texture;
+    Address base_address = 0;
+    uint32_t original_width = 0;
+    uint32_t original_height = 0;
+    DkImageFormat storage_format = DkImageFormat_None;
+    DkImageFormat sampled_format = DkImageFormat_None;
+    Swizzle swizzle = rgba_mapping;
+    uint64_t last_used_scene = 0;
+    std::array<ColorSurfaceCacheInfo *, 6> face_surface{};
+    std::array<uint32_t, 6> face_generation{};
+    std::array<uint64_t, 6> face_written_scene{};
+    std::array<bool, 6> static_loaded{};
+};
+
 // result when looking in the surface cache for a texture
 struct TextureLookupResult {
     uint32_t slot;
@@ -211,6 +264,9 @@ private:
 
     // only have 64 color surfaces and 64 depth surfaces allocated at most at a given time
     static constexpr uint32_t max_surfaces_allowed = 64;
+    static constexpr uint32_t max_cube_surfaces = 8;
+
+    std::vector<CubeSurfaceCacheInfo> cube_surfaces;
 
     // surfaces whose second word is read, as they are often made again
     std::map<Address, SceGxmColorBaseFormat> phase_view_surfaces;
@@ -258,7 +314,15 @@ private:
     // Shows what the game wrote itself to the memory of a surface: copies a part of it to the image, before the scene
     bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, DkScissor region);
     // looks for new guest writes in a small surface that is not drawn every frame
-    void update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info);
+    bool update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, bool watch_triggered = false);
+    // compares guest memory against the last synced hash under post_sync_mutex
+    bool check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, uint64_t scene_timestamp);
+#ifdef VITA3K_IDENTITY_MEMORY
+    bool write_watch_enabled = false;
+    void arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info);
+    bool consume_write_watch(ColorSurfaceCacheInfo &info);
+    void disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem = nullptr);
+#endif
 
     void update_rendered_extent(ColorSurfaceCacheInfo &surface);
     uint32_t retrieve_alternate_view(ColorSurfaceCacheInfo &info, DkImageFormat format, const Swizzle &mapping);
@@ -273,6 +337,8 @@ public:
 
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
     std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only, bool allow_raw_bits = false);
+    std::optional<TextureLookupResult> retrieve_color_surface_as_cube_texture(const SceGxmTexture &texture, SceGxmColorBaseFormat base_format);
+    DkBufExtents retrieve_color_surface_as_buffer(Address address, uint32_t size);
 
     SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
     bool begin_ds_scene_depth_check(const SceGxmDepthStencilSurface &depth_stencil, bool this_scene_stores, Address scene_color_addr);
@@ -295,10 +361,12 @@ public:
     void note_cpu_write(Address address);
     std::map<Address, ColorSurfaceCacheInfo *>::iterator find_color_surface_containing(Address address, uint32_t size);
 
-    // if non-null, the result must be sent as a PostSurfaceSyncRequest once its bytes are in guest memory
-    ColorSurfaceCacheInfo *perform_surface_sync(BufferSyncRequest &copy);
+    // if non-null, the result must be sent with send_surface_sync once its commands are submitted
+    ColorSurfaceCacheInfo *perform_surface_sync(BufferSyncRequest &copy, bool scene_end = false);
+    void send_surface_sync(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy);
 
     // Called after the render has been done
+    void perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request);
     void perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request);
 
     // Return the slot of the image to be displayed on the screen, BLANK_IMAGE_SLOT if there is none
@@ -312,6 +380,12 @@ public:
     void clear_surfaces_changed() {
         cpu_surfaces_changed.clear();
     }
+
+#ifdef VITA3K_IDENTITY_MEMORY
+    void set_write_watch_enabled(bool enabled) {
+        write_watch_enabled = enabled;
+    }
+#endif
 };
 
 } // namespace renderer::deko3d

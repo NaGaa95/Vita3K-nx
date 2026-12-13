@@ -94,6 +94,14 @@ public:
         return true;
     }
 
+    void set_max_pending(const unsigned int count) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            maxPendingCount_ = count;
+        }
+        cond_.notify_all();
+    }
+
     bool wait_space() {
         std::unique_lock<std::mutex> mlock(mutex_);
         cond_.wait(mlock, [&]() { return aborted || queue_.size() < maxPendingCount_; });

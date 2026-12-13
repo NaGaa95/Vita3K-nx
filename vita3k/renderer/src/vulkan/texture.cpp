@@ -141,9 +141,12 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
 
-    if (!already_bound && !texture_is_cube && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+    if (!already_bound && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
         // try to retrieve it from the color surface cache
-        lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
+        if (texture_is_cube)
+            lookup_result = context.state.surface_cache.retrieve_color_surface_as_cube_texture(texture, format_target_of_texture);
+        else
+            lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled, !is_vertex);
     }
 
     bool is_depth_surface = false;
@@ -176,6 +179,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
         sampler = texture_cache.get_retrieved_sampler();
     } else {
+        context.state.surface_cache.note_texture_memory_read(texture);
         texture_cache.cache_and_bind_texture(texture, mem);
         auto &image = texture_cache.current_texture->texture;
         lookup_result = TextureLookupResult{
@@ -516,6 +520,7 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
             vk::to_string(image_info.imageType), vk::to_string(image_info.flags));
         throw;
     }
+    vkutil::track_allocation(image.allocation, vkutil::MemoryKind::Texture, image_info.format);
 #else
     std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, vkutil::vma_auto_alloc);
 #endif
@@ -672,6 +677,16 @@ bool VKTextureCache::format_supports_sampled_image(vk::Format format) {
 }
 
 bool VKTextureCache::format_supports_linear_filter(vk::Format format) {
+    // SGX543 does not support hardware linear filtering on 32-bit float color formats.
+    switch (format) {
+    case vk::Format::eR32Sfloat:
+    case vk::Format::eR32G32Sfloat:
+    case vk::Format::eR32G32B32A32Sfloat:
+        return false;
+    default:
+        break;
+    }
+
     const uint32_t key = static_cast<uint32_t>(format);
     const auto it = linear_filter_support_cache.find(key);
     if (it != linear_filter_support_cache.end())
@@ -689,10 +704,10 @@ bool VKTextureCache::texture_supports_linear_filter() {
 
 void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear, bool has_mipmaps) {
     vk::Sampler &sampler = samplers[index];
-    if (sampler) {
-        // the previous one has not been used for a while, we can destroy it
-        state.device.destroy(sampler);
-    }
+    // The previous one goes when this frame's work is done: a game going through more
+    // textures than the cache holds can replace one a frame in flight still samples
+    // with (a suspect in J-Stars Victory VS+ breaking after its first match).
+    state.frame().destroy_queue.add(sampler);
 
     // linear strided textures use the mag filter as the min filter too
     const bool is_linear_strided = texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED;
@@ -793,6 +808,7 @@ void VKTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format, 
             vk::to_string(image_info.imageType), vk::to_string(image_info.flags));
         throw;
     }
+    vkutil::track_allocation(image.allocation, vkutil::MemoryKind::Texture, image_info.format);
 #else
     std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, vkutil::vma_auto_alloc);
 #endif

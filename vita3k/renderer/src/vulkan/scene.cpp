@@ -19,6 +19,7 @@
 #include <renderer/vulkan/vertex_input.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 #include <gxm/functions.h>
@@ -33,6 +34,11 @@
 #include <util/log.h>
 
 namespace renderer::vulkan {
+
+#ifdef __SWITCH__
+extern std::atomic<uint32_t> g_vk_ordered_draws;
+extern std::atomic<uint64_t> g_vk_ordered_primitives;
+#endif
 
 static void record_draw_rect(VKContext &context) {
     const float vx1f = context.viewport.x + context.viewport.width;
@@ -61,6 +67,20 @@ static void record_draw_rect(VKContext &context) {
     context.draw_rect_y0 = std::min(context.draw_rect_y0, y0);
     context.draw_rect_x1 = std::max(context.draw_rect_x1, x1);
     context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
+
+    // surface-sync-max-pixels: only passes drawn into a small viewport or
+    // scissor (a luminance or mip chain level) are written back at the scene end.
+    const uint32_t max_pixels = context.state.surface_sync_max_pixels.load(std::memory_order_relaxed);
+    if (max_pixels && context.state.res_multiplier > 0.0f) {
+        const float scale = context.state.res_multiplier * context.state.res_multiplier;
+        const double native_pixels = static_cast<double>(x1 - x0) * static_cast<double>(y1 - y0) / scale;
+        if (native_pixels <= static_cast<double>(max_pixels)) {
+            context.small_draw_x0 = std::min(context.small_draw_x0, x0);
+            context.small_draw_y0 = std::min(context.small_draw_y0, y0);
+            context.small_draw_x1 = std::max(context.small_draw_x1, x1);
+            context.small_draw_y1 = std::max(context.small_draw_y1, y1);
+        }
+    }
 }
 
 #ifdef __SWITCH__
@@ -470,7 +490,7 @@ static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         for (int i = 0; i < max_stream_idx; i++) {
             if ((layout.used_streams & (1u << i)) && state.vertex_streams[i].data)
                 // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
-                context.state.buffer_trapping.access_buffer(state.vertex_streams[i].data.address(), static_cast<uint32_t>(state.vertex_streams[i].size), mem, context.state.has_shader_store);
+                context.state.buffer_trapping.access_buffer(state.vertex_streams[i].data.address(), static_cast<uint32_t>(state.vertex_streams[i].size), mem, context.state.has_shader_store, false, BufferUse::Vertex);
         }
     }
 
@@ -832,6 +852,7 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     vert_ublock.z_offset = context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
     vert_ublock.point_scale = pixel_scale;
+    vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
     vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
     vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
 
@@ -1001,6 +1022,10 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         }
         const uint32_t vertices_per_primitive = type == SCE_GXM_PRIMITIVE_POINTS ? 1U : type == SCE_GXM_PRIMITIVE_LINES ? 2U
                                                                                                                         : 3U;
+#ifdef __SWITCH__
+        g_vk_ordered_draws.fetch_add(1, std::memory_order_relaxed);
+        g_vk_ordered_primitives.fetch_add(static_cast<uint64_t>(count / vertices_per_primitive) * instance_count, std::memory_order_relaxed);
+#endif
         for (uint32_t instance = 0; instance < instance_count; ++instance) {
             for (size_t first = 0; first + vertices_per_primitive <= count; first += vertices_per_primitive) {
                 framebuffer_fetch_barrier(context);
@@ -1021,6 +1046,12 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     }
     if (maskupdate && count && instance_count && context.record.writing_mask < 0.5f)
         context.render_target->mask_may_reject = true;
+    // Diagnostic: the first mask updates, where they land and what they write.
+    if (maskupdate && context.state.mask_logs.fetch_add(1, std::memory_order_relaxed) < 24)
+        LOG_INFO("Mask update: writes {} with {} vertices x{} in viewport {}x{} at {},{} scissor {}x{} at {},{} | render target {}x{}",
+            context.record.writing_mask, count, instance_count, context.viewport.width, context.viewport.height, context.viewport.x,
+            context.viewport.y, context.scissor.extent.width, context.scissor.extent.height, context.scissor.offset.x, context.scissor.offset.y,
+            context.render_target->width, context.render_target->height);
     if (count && instance_count) {
         record_draw_rect(context);
         context.scene_has_unsynced_color_draw = true;

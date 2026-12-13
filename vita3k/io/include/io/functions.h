@@ -43,6 +43,9 @@ void io_deinit(IOState &io);
 
 bool find_case_isens_path(IOState &io, VitaIoDevice &device, const fs::path &translated_path, const fs::path &system_path);
 fs::path find_in_cache(IOState &io, const std::string &system_path);
+// ux0:rePatch/<title id>/ (for app0:) or ux0:reAddcont/<title id>/ (for addcont0:):
+// the file that replaces this one, or an empty path when there is none.
+fs::path find_mod_file(const IOState &io, VitaIoDevice original_device, const std::string &translated_path, const fs::path &vita_fs_path);
 
 fs::path expand_path(IOState &io, const char *path, const fs::path &vita_fs_path);
 std::string translate_path(const char *path, VitaIoDevice &device, const IOState::DevicePaths &device_paths);
@@ -81,9 +84,9 @@ SceOff tell_file(IOState &io, const SceUID fd, const char *export_name);
 SceSSize pread_file(IOState &io, SceUID fd, void *data, SceSize size, SceOff offset, const char *export_name);
 SceSSize pwrite_file(IOState &io, SceUID fd, const void *data, SceSize size, SceOff offset, const char *export_name);
 // Reads and writes of a guest buffer with one io call each
-int read_guest_buffer(IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, const char *export_name);
+int read_guest_buffer(IOState &io, MemState &mem, SceUID fd, Address buf, SceSize size, const char *export_name);
 int write_guest_buffer(const IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, const char *export_name);
-SceSSize pread_guest_buffer(IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, SceOff offset, const char *export_name);
+SceSSize pread_guest_buffer(IOState &io, MemState &mem, SceUID fd, Address buf, SceSize size, SceOff offset, const char *export_name);
 SceSSize pwrite_guest_buffer(IOState &io, const MemState &mem, SceUID fd, Address buf, SceSize size, SceOff offset, const char *export_name);
 // Answers the buffer cache commands of a file and refuses the rest
 // The descriptor and command checks an ioctl makes before it reads its input and output

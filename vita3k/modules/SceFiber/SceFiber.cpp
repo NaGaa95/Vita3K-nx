@@ -29,7 +29,7 @@ TRACY_MODULE_NAME(SceFiber);
 
 #define SCE_FIBER_CONTEXT_MINIMUM_SIZE 512
 // libfiber marks a fiber's context with one guard word at its start, and leaves
-// the rest of the game's memory as it is.
+// the rest of the game's memory as it is. From Vita3K-Plus (nckstwrt).
 #define SCE_FIBER_CONTEXT_GUARD 0xEEEEEEEE
 
 enum SceFiberErrorCode : uint32_t {

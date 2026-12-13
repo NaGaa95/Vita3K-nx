@@ -221,7 +221,8 @@ EXPORT(int, sceNpTusAbortRequest, SceInt32 requestId) {
 }
 
 EXPORT(int, sceNpTusAddAndGetVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusAddAndGetVariableAsync) {
@@ -230,7 +231,8 @@ EXPORT(int, sceNpTusAddAndGetVariableAsync) {
 }
 
 EXPORT(int, sceNpTusAddAndGetVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusAddAndGetVariableVUserAsync) {
@@ -286,7 +288,8 @@ EXPORT(int, sceNpTusCreateTitleCtx, const np::CommunicationID *communicationId,
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotData) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotDataAsync) {
@@ -295,7 +298,8 @@ EXPORT(int, sceNpTusDeleteMultiSlotDataAsync) {
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotDataVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotDataVUserAsync) {
@@ -304,7 +308,8 @@ EXPORT(int, sceNpTusDeleteMultiSlotDataVUserAsync) {
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotVariableAsync) {
@@ -313,7 +318,8 @@ EXPORT(int, sceNpTusDeleteMultiSlotVariableAsync) {
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusDeleteMultiSlotVariableVUserAsync) {
@@ -354,7 +360,8 @@ EXPORT(int, sceNpTusDeleteTitleCtx, SceInt32 titleCtxId) {
 }
 
 EXPORT(int, sceNpTusGetData) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetDataAsync) {
@@ -363,7 +370,8 @@ EXPORT(int, sceNpTusGetDataAsync) {
 }
 
 EXPORT(int, sceNpTusGetDataVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetDataVUserAsync) {
@@ -372,7 +380,8 @@ EXPORT(int, sceNpTusGetDataVUserAsync) {
 }
 
 EXPORT(int, sceNpTusGetFriendsDataStatus) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetFriendsDataStatusAsync) {
@@ -381,7 +390,8 @@ EXPORT(int, sceNpTusGetFriendsDataStatusAsync) {
 }
 
 EXPORT(int, sceNpTusGetFriendsVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetFriendsVariableAsync) {
@@ -390,7 +400,8 @@ EXPORT(int, sceNpTusGetFriendsVariableAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiSlotDataStatus) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiSlotDataStatusAsync) {
@@ -399,7 +410,8 @@ EXPORT(int, sceNpTusGetMultiSlotDataStatusAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiSlotDataStatusVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiSlotDataStatusVUserAsync) {
@@ -408,7 +420,8 @@ EXPORT(int, sceNpTusGetMultiSlotDataStatusVUserAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiSlotVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiSlotVariableAsync) {
@@ -417,7 +430,8 @@ EXPORT(int, sceNpTusGetMultiSlotVariableAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiSlotVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiSlotVariableVUserAsync) {
@@ -426,7 +440,8 @@ EXPORT(int, sceNpTusGetMultiSlotVariableVUserAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiUserDataStatus) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiUserDataStatusAsync) {
@@ -435,7 +450,8 @@ EXPORT(int, sceNpTusGetMultiUserDataStatusAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiUserDataStatusVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiUserDataStatusVUserAsync) {
@@ -444,7 +460,8 @@ EXPORT(int, sceNpTusGetMultiUserDataStatusVUserAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiUserVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiUserVariableAsync) {
@@ -453,7 +470,8 @@ EXPORT(int, sceNpTusGetMultiUserVariableAsync) {
 }
 
 EXPORT(int, sceNpTusGetMultiUserVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusGetMultiUserVariableVUserAsync) {
@@ -481,7 +499,8 @@ EXPORT(int, sceNpTusPollAsync, SceInt32 requestId, SceInt32 *result) {
 }
 
 EXPORT(int, sceNpTusSetData) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusSetDataAsync) {
@@ -490,7 +509,8 @@ EXPORT(int, sceNpTusSetDataAsync) {
 }
 
 EXPORT(int, sceNpTusSetDataVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusSetDataVUserAsync) {
@@ -499,7 +519,8 @@ EXPORT(int, sceNpTusSetDataVUserAsync) {
 }
 
 EXPORT(int, sceNpTusSetMultiSlotVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusSetMultiSlotVariableAsync) {
@@ -508,7 +529,8 @@ EXPORT(int, sceNpTusSetMultiSlotVariableAsync) {
 }
 
 EXPORT(int, sceNpTusSetMultiSlotVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusSetMultiSlotVariableVUserAsync) {
@@ -533,7 +555,8 @@ EXPORT(int, sceNpTusTerm) {
 }
 
 EXPORT(int, sceNpTusTryAndSetVariable) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusTryAndSetVariableAsync) {
@@ -542,7 +565,8 @@ EXPORT(int, sceNpTusTryAndSetVariableAsync) {
 }
 
 EXPORT(int, sceNpTusTryAndSetVariableVUser) {
-    return UNIMPLEMENTED();
+    STUBBED("TUS operation is unavailable without PSN storage");
+    return RET_ERROR(SCE_NP_COMMUNITY_ERROR_NO_RESOURCE);
 }
 
 EXPORT(int, sceNpTusTryAndSetVariableVUserAsync) {

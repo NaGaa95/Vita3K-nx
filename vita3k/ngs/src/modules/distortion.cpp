@@ -52,7 +52,7 @@ bool distortion_applies(const SceNgsDistortionParams &p) {
 }
 } // namespace
 
-bool DistortionModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+bool DistortionModule::is_active(const MemState &mem, ModuleData &data) {
     const SceNgsDistortionParams *params = data.get_parameters<SceNgsDistortionParams>(mem);
     if (data.is_bypassed || !params || params->desc.id != SCE_NGS_DISTORTION_PARAMS_STRUCT_ID)
         return false;
@@ -63,9 +63,14 @@ bool DistortionModule::process(KernelState &kern, const MemState &mem, const Sce
         logical->have_params = true;
         logical->active = distortion_applies(*params);
     }
-    if (!logical->active)
+    return logical->active;
+}
+
+bool DistortionModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+    if (data.hw_state().tick_use_hw || !is_active(mem, data))
         return false;
 
+    DistortionLogicalState *logical = data.get_logical_state<DistortionLogicalState>();
     float *signal = main_signal_of(data);
     const int32_t granularity = data.parent->rack->system->granularity;
     if (!signal || granularity <= 0)

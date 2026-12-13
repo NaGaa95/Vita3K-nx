@@ -24,13 +24,14 @@
 #include <emuenv/state.h>
 #include <kernel/state.h>
 #include <renderer/state.h>
+#include <util/log.h>
+#include <util/save_activity.h>
 #include <util/switch_thread.h>
 
 #include <algorithm>
 #include <chrono>
 #include <motion/functions.h>
 #include <touch/functions.h>
-#include <util/log.h>
 
 // Code heavily influenced by PPSSSPP's SceDisplay.cpp
 
@@ -46,8 +47,10 @@ static int64_t vblank_period_ns(const DisplayState &display, const int rate) {
     return (display.vblank_rate.load() > 0 ? 1'001'000'000LL : 1'000'000'000LL) / rate;
 }
 
-// A game that plays a video with its own player often shows one frame per 2 vblanks, so a faster vblank would play it too
-// fast. The console's rate is kept while the game decodes video frames, until half a second after the last one.
+// A game playing a video with its own player (decoding the H.264 frames itself, with sceAvcdecDecode)
+// often shows one frame per 2 vblanks, so a faster vblank would play it too fast. The console's rate is
+// kept while the game decodes video frames, until half a second after the last one. (Videos played with
+// SceAvPlayer keep to the clock already.)
 static bool game_video_playing(const DisplayState &display) {
     if (!display.rest_in_videos)
         return false;
@@ -78,6 +81,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
         emuenv.kernel.invalidate_jit_cache(address, size);
     };
 
+    bool cheats_held = false;
     while (!display.abort.load()) {
         const int rate = current_vblank_rate(display);
         display.active_vblank_rate = rate;
@@ -129,7 +133,17 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                 // Cheat codes are re-applied on every vblank, the same way the Vita cheat plugins do.
                 // The pad is read here rather than taken from the game, which may stop reading it while a button is held.
                 cheat::set_buttons(emuenv.cheat, ctrl_peek_buttons(emuenv, 1));
-                cheat::apply(emuenv.cheat, emuenv.mem, invalidate_jit);
+                // Not while the game saves: its save dialog is up, or it wrote its saved data
+                // in the last two seconds (util/save_activity.h).
+                const bool saving = save_activity_recent()
+                    || (emuenv.common_dialog.type == SAVEDATA_DIALOG && emuenv.common_dialog.status == SCE_COMMON_DIALOG_STATUS_RUNNING);
+                if (saving != cheats_held) {
+                    cheats_held = saving;
+                    if (cheat::enabled_cheat_count(emuenv.cheat) > 0)
+                        LOG_INFO("Cheats: {}", saving ? "held while the game saves" : "on again");
+                }
+                if (!saving)
+                    cheat::apply(emuenv.cheat, emuenv.mem, invalidate_jit);
             }
 
             // Wakes the display waits and notifies the vblank start callbacks

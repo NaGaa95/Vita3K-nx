@@ -558,15 +558,25 @@ EXPORT(int, sceAppMgrSaveDataAddMount) {
 
 EXPORT(int, sceAppMgrSaveDataDataRemove, Ptr<SceAppMgrSaveDataDataDelete> data) {
     TRACY_FUNC(sceAppMgrSaveDataDataRemove, data);
-    for (int i = 0; i < data.get(emuenv.mem)->fileNum; i++) {
-        const auto file = fs::path(construct_savedata0_path(data.get(emuenv.mem)->files.get(emuenv.mem)[i].dataPath.get(emuenv.mem)));
-        // Guest path: see sceAppUtilSaveDataDataRemove. Throwing here aborts the
-        // emulator on Horizon, where "savedata0:" hits a real device lookup.
-        std::error_code file_ec;
-        if (fs::is_regular_file(file, file_ec)) {
-            remove_file(emuenv.io, file.string().c_str(), emuenv.vita_fs_path, export_name);
-        } else
-            remove_dir(emuenv.io, file.string().c_str(), emuenv.vita_fs_path, export_name, true);
+    const auto *const delete_data = data.get(emuenv.mem);
+    if (!delete_data)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+    const auto *const files = delete_data->files.get(emuenv.mem);
+    if (!files && delete_data->fileNum > 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+
+    for (int i = 0; i < delete_data->fileNum; i++) {
+        const char *const data_path = files[i].dataPath.get(emuenv.mem);
+        if (!data_path)
+            continue;
+        const auto file_path = construct_savedata0_path(data_path);
+        SceIoStat stat{};
+        if (stat_file(emuenv.io, file_path.c_str(), &stat, emuenv.vita_fs_path, export_name) >= 0) {
+            if ((stat.st_mode & SCE_S_IFMT) == SCE_S_IFREG) {
+                remove_file(emuenv.io, file_path.c_str(), emuenv.vita_fs_path, export_name);
+            } else
+                remove_dir(emuenv.io, file_path.c_str(), emuenv.vita_fs_path, export_name, true);
+        }
     }
 
     return 0;
@@ -579,31 +589,40 @@ EXPORT(int, sceAppMgrSaveDataDataRemove2) {
 
 EXPORT(int, sceAppMgrSaveDataDataSave, Ptr<SceAppMgrSaveDataData> data) {
     TRACY_FUNC(sceAppMgrSaveDataDataSave, data);
+    const auto *const save_data = data.get(emuenv.mem);
+    if (!save_data)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
+    const auto *const files = save_data->files.get(emuenv.mem);
+    if (!files && save_data->fileNum > 0)
+        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
     SceUID fd;
 
-    for (int i = 0; i < data.get(emuenv.mem)->fileNum; i++) {
-        auto files = data.get(emuenv.mem)->files.get(emuenv.mem);
+    for (int i = 0; i < save_data->fileNum; i++) {
+        const char *const data_path = files[i].dataPath.get(emuenv.mem);
+        if (!data_path)
+            continue;
 
-        const auto file_path = construct_savedata0_path(files[i].dataPath.get(emuenv.mem));
+        const auto file_path = construct_savedata0_path(data_path);
         switch (files[i].mode) {
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_DIRECTORY:
             create_dir(emuenv.io, file_path.c_str(), 0, emuenv.vita_fs_path, export_name, true);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE_TRUNCATE:
+            fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
+            if (fd < 0)
+                break;
             if (files[i].buf) {
-                fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
                 seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);
-                close_file(emuenv.io, fd, export_name);
             }
-            // The file keeps what was just written and ends after it
-            fd = open_file(emuenv.io, file_path.c_str(), SCE_O_WRONLY, 0, emuenv.vita_fs_path, export_name);
             truncate_file(fd, files[i].bufSize + files[i].offset, emuenv.io, export_name);
             close_file(emuenv.io, fd, export_name);
             break;
         case SCE_APPUTIL_SAVEDATA_DATA_SAVE_MODE_FILE:
         default:
             fd = create_savedata0_file(emuenv.io, file_path, emuenv.vita_fs_path, export_name);
+            if (fd < 0)
+                break;
             seek_file(fd, static_cast<int>(files[i].offset), SCE_SEEK_SET, emuenv.io, export_name);
             if (files[i].buf.get(emuenv.mem)) {
                 write_file(fd, files[i].buf.get(emuenv.mem), files[i].bufSize, emuenv.io, export_name);

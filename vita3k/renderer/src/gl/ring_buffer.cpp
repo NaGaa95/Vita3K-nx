@@ -22,7 +22,30 @@
 #include <util/align.h>
 #include <util/log.h>
 
+#include <renderer/functions.h>
+
+#include <atomic>
+#include <chrono>
+
 namespace renderer::gl {
+
+#ifdef __SWITCH__
+// For the performance log: per kind of ring, bytes handed out, wraps, and the
+// time spent waiting for the GPU to free the start of the ring.
+static std::atomic<uint64_t> g_ring_bytes[RING_KINDS];
+static std::atomic<uint32_t> g_ring_wraps[RING_KINDS];
+static std::atomic<uint64_t> g_ring_wait_us[RING_KINDS];
+
+static size_t ring_kind(GLenum purpose) {
+    switch (purpose) {
+    case GL_ARRAY_BUFFER: return 0;
+    case GL_ELEMENT_ARRAY_BUFFER: return 1;
+    case GL_SHADER_STORAGE_BUFFER: return 2;
+    case GL_UNIFORM_BUFFER: return 3;
+    default: return 4;
+    }
+}
+#endif
 
 RingBuffer::RingBuffer(GLenum purpose, const std::size_t capacity)
     : base_(nullptr)
@@ -68,17 +91,30 @@ std::pair<std::uint8_t *, std::size_t> RingBuffer::allocate(const std::size_t da
     std::size_t offset = align(cursor_, 256);
 
     if ((offset + data_size) >= capacity_) {
+#ifdef __SWITCH__
+        const auto wait_start = std::chrono::steady_clock::now();
+#endif
         if (!safe_segment_consumed_fence_.empty()) {
             safe_segment_consumed_fence_.wait_for_signal();
         } else {
             LOG_ERROR("Sync fence has not been inserted but the size of the ring buffer has already reached full!");
             glFinish();
         }
+#ifdef __SWITCH__
+        g_ring_wraps[ring_kind(purpose_)].fetch_add(1, std::memory_order_relaxed);
+        g_ring_wait_us[ring_kind(purpose_)].fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::steady_clock::now() - wait_start)
+                                                                                .count()),
+            std::memory_order_relaxed);
+#endif
 
         offset = 0;
         cursor_ = 0;
     }
 
+#ifdef __SWITCH__
+    g_ring_bytes[ring_kind(purpose_)].fetch_add(data_size, std::memory_order_relaxed);
+#endif
     cursor_ = align(offset + data_size, 256);
     return std::make_pair(base_ + offset, offset);
 }
@@ -91,3 +127,15 @@ void RingBuffer::draw_call_done() {
 }
 
 } // namespace renderer::gl
+
+#ifdef __SWITCH__
+renderer::RingStats renderer::take_ring_stats() {
+    RingStats stats;
+    for (size_t i = 0; i < RING_KINDS; i++) {
+        stats.bytes[i] = gl::g_ring_bytes[i].exchange(0, std::memory_order_relaxed);
+        stats.wraps[i] = gl::g_ring_wraps[i].exchange(0, std::memory_order_relaxed);
+        stats.wait_us[i] = gl::g_ring_wait_us[i].exchange(0, std::memory_order_relaxed);
+    }
+    return stats;
+}
+#endif

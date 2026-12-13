@@ -18,6 +18,8 @@
 #include <ngs/modules/player.h>
 #include <util/log.h>
 
+#include <atomic>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -73,6 +75,8 @@ void PlayerModule::on_state_change(const MemState &mem, ModuleData &data, const 
         state->current_byte_position_in_buffer = params->start_bytes;
         logical->current_loop_count = 0;
         logical->decoded_pcm.clear();
+        logical->decoded_pcm16.clear();
+        logical->pcm16_phase = 0.0;
         logical->rate_resampler.reset();
         logical->adpcm_buffer.clear();
         logical->requested_initial_buffer = false;
@@ -82,8 +86,34 @@ void PlayerModule::on_state_change(const MemState &mem, ModuleData &data, const 
         state->current_buffer = params->start_buffer;
         state->current_byte_position_in_buffer = params->start_bytes;
         logical->current_loop_count = 0;
+        logical->pcm16_phase = 0.0;
         logical->rate_resampler.reset();
     }
+}
+
+bool PlayerModule::can_offload_hw(const MemState &mem, ModuleData &data, double &out_step) {
+    const SceNgsPlayerParams *params = data.get_parameters<SceNgsPlayerParams>(mem);
+    if (!params)
+        return false;
+    const int32_t sys_rate = data.parent->rack->system->sample_rate;
+    if (sys_rate <= 0)
+        return false;
+    const int ch = params->channels == 0 ? 2 : params->channels;
+    if (ch != 1 && ch != 2)
+        return false;
+    double step = 1.0;
+    if (params->playback_frequency >= 1.0f) {
+        double src_rate = params->playback_frequency;
+        if (params->playback_scalar != 1.0f)
+            src_rate *= params->playback_scalar;
+        if (!std::isfinite(src_rate) || src_rate <= 0.0)
+            return false;
+        step = src_rate / static_cast<double>(sys_rate);
+    }
+    if (!std::isfinite(step) || step < 0.0625 || step > 16.0)
+        return false;
+    out_step = static_cast<double>(static_cast<float>(step));
+    return true;
 }
 
 void PlayerModule::on_param_change(const MemState &mem, ModuleData &data) {
@@ -110,6 +140,18 @@ void PlayerModule::on_param_change(const MemState &mem, ModuleData &data) {
             new_params->playback_frequency = 48000.f;
         }
     }
+
+    if (old_params->playback_frequency != new_params->playback_frequency || old_params->playback_scalar != new_params->playback_scalar) {
+        // Diagnostic (music playing far too slowly in a rhythm game): the rate a player voice is
+        // told to play at, against the system's own, for the first changes of a session.
+        static std::atomic<int> logged{ 0 };
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 40) {
+            const ngs::System *system = data.parent && data.parent->rack ? data.parent->rack->system : nullptr;
+            LOG_INFO("NGS player: plays at {} Hz x{} (was {} Hz x{}), the system at {} Hz in blocks of {} samples",
+                new_params->playback_frequency, new_params->playback_scalar, old_params->playback_frequency, old_params->playback_scalar,
+                system ? system->sample_rate : 0, system ? system->granularity : 0);
+        }
+    }
 }
 
 void PlayerModule::set_default_preset(const MemState &mem, ModuleData &data) {
@@ -128,9 +170,13 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
     PlayerRuntimeState *runtime = data.get_runtime_state<PlayerRuntimeState>();
     bool finished = false;
     bool callback_aborted = false;
+    bool waiting = false;
+    const SceInt32 consumed_before = state->bytes_consumed_since_key_on;
 
     const int32_t sample_rate = data.parent->rack->system->sample_rate;
     const int32_t granularity = data.parent->rack->system->granularity;
+    VoiceHwState &hw = data.hw_state();
+    const bool pcm16_mode = hw.tick_use_hw;
 
     // fix right now because it might be set by default in SceNgsVoiceInit, which we do not support
     if (params->channels == 0) {
@@ -143,7 +189,55 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
         runtime->decoder = std::make_unique<PCMDecoderState>(static_cast<float>(sample_rate));
     }
 
-    logical->decoded_pcm.compact();
+    if (pcm16_mode) {
+        logical->decoded_pcm16.compact();
+        if (!logical->decoded_pcm.empty()) {
+            const uint32_t target_ch = (params->channels == 1) ? 1u : 2u;
+            migrate_pcm_to_pcm16(logical->decoded_pcm, logical->decoded_pcm16, target_ch, hw.tick_step);
+            logical->rate_resampler.reset();
+        }
+    } else {
+        logical->decoded_pcm.compact();
+        if (!logical->decoded_pcm16.empty()) {
+            const uint32_t leftover = logical->decoded_pcm16.available_frames();
+            const uint32_t ch = logical->decoded_pcm16.channels;
+            const int16_t *src = logical->decoded_pcm16.read_ptr();
+            std::vector<float> tmp(static_cast<size_t>(leftover) * 2);
+            constexpr float inv_s16 = 1.0f / 32768.0f;
+            if (ch == 1) {
+                for (uint32_t i = 0; i < leftover; i++) {
+                    const float s = src[i] * inv_s16;
+                    tmp[i * 2 + 0] = s;
+                    tmp[i * 2 + 1] = s;
+                }
+            } else {
+                for (uint32_t i = 0; i < leftover * 2; i++)
+                    tmp[i] = src[i] * inv_s16;
+            }
+            const uint8_t *tmp_bytes = reinterpret_cast<const uint8_t *>(tmp.data());
+            float src_sample_rate = params->playback_frequency;
+            if ((src_sample_rate >= 1.f) && (logical->rate_resampler.active || (params->playback_scalar != 1.f) || (static_cast<int>(src_sample_rate) != sample_rate))) {
+                if (params->playback_scalar != 1.0f)
+                    src_sample_rate *= params->playback_scalar;
+                logical->rate_resampler.process(tmp_bytes, leftover, src_sample_rate, sample_rate, logical->decoded_pcm);
+            } else {
+                logical->decoded_pcm.append_bytes(tmp_bytes, leftover);
+                logical->rate_resampler.pass_through(tmp_bytes, leftover);
+            }
+            logical->decoded_pcm16.clear();
+            logical->pcm16_phase = 0.0;
+        }
+    }
+
+    const double step = hw.tick_step;
+    double prev_phase = 0.0;
+    double exact_src = 0.0;
+    uint32_t target_frames = static_cast<uint32_t>(granularity);
+    if (pcm16_mode) {
+        prev_phase = logical->pcm16_phase;
+        exact_src = prev_phase + static_cast<double>(granularity) * step;
+        target_frames = static_cast<uint32_t>(std::floor(exact_src));
+    }
 
     // The guest may publish its initial buffer after parameters are snapshotted.
     const auto prefer_live_params_before_first_consume = [&]() {
@@ -184,7 +278,11 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
 
     prefer_live_params_before_first_consume();
 
-    while (static_cast<int>(logical->decoded_pcm.available_frames()) < granularity) {
+    auto available_frames = [&]() -> uint32_t {
+        return pcm16_mode ? logical->decoded_pcm16.available_frames() : logical->decoded_pcm.available_frames();
+    };
+
+    while (available_frames() < target_frames) {
         if (state->current_buffer < 0 || state->current_buffer >= SCE_NGS_PLAYER_MAX_BUFFERS) {
             finished = true;
             break;
@@ -226,6 +324,7 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
                 break;
             }
             // A valid chain entry can be published by the guest after this update.
+            waiting = true;
             break;
         } else if (state->current_byte_position_in_buffer >= params->buffer_params[state->current_buffer].bytes_count) {
             const int32_t prev_index = state->current_buffer;
@@ -278,14 +377,19 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
         auto *input = params->buffer_params[state->current_buffer].buffer.cast<uint8_t>().get(mem);
 
         DecoderSize samples_count;
-        // we need to know how many samples (not bytes!) we need to send (just enough for the system granularity)
-        uint32_t samples_needed = granularity - logical->decoded_pcm.available_frames();
+        uint32_t samples_needed;
+        if (pcm16_mode) {
+            samples_needed = target_frames - logical->decoded_pcm16.available_frames();
+        } else {
+            // we need to know how many samples (not bytes!) we need to send (just enough for the system granularity)
+            samples_needed = granularity - logical->decoded_pcm.available_frames();
 
-        if (params->playback_scalar != 1.0f) {
-            samples_needed = static_cast<uint32_t>(samples_needed * params->playback_scalar) + 0x10;
-        }
-        if (static_cast<int>(params->playback_frequency) != sample_rate) {
-            samples_needed = static_cast<uint32_t>((samples_needed * params->playback_frequency) / sample_rate) + 0x10;
+            if (params->playback_scalar != 1.0f) {
+                samples_needed = static_cast<uint32_t>(samples_needed * params->playback_scalar) + 0x10;
+            }
+            if (static_cast<int>(params->playback_frequency) != sample_rate) {
+                samples_needed = static_cast<uint32_t>((samples_needed * params->playback_frequency) / sample_rate) + 0x10;
+            }
         }
 
         // Convert samples count to actual bytes count that we need
@@ -317,19 +421,25 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
             // HE-ADPCM requires full frames (0x10 bytes per channel).
             // We accumulate leftover bytes from previous chunks until we have enough to form one or more complete frames, then send them in a single block.
             decoded_new_audio = (bytes_to_send_adpcm != 0);
+            const uint8_t *adpcm_src = nullptr;
             if (carried_bytes == 0) {
-                // Case 1: No leftover -> frames can be sent directly from the input chunk
-                if (decoded_new_audio) {
-                    runtime->decoder->send(chunk, bytes_to_send_adpcm);
-                }
+                adpcm_src = chunk;
             } else {
                 // Case 2: We have leftover -> complete the partial frame first
                 const size_t old_size = logical->adpcm_buffer.size();
                 logical->adpcm_buffer.resize(old_size + init_bytes_to_send);
                 std::memcpy(logical->adpcm_buffer.data() + old_size, chunk, init_bytes_to_send);
+                adpcm_src = logical->adpcm_buffer.data();
+            }
 
-                if (decoded_new_audio) {
-                    runtime->decoder->send(logical->adpcm_buffer.data(), bytes_to_send_adpcm);
+            if (decoded_new_audio) {
+                if (pcm16_mode) {
+                    logical->decoded_pcm16.set_channels(static_cast<uint32_t>(params->channels));
+                    const uint32_t out_frames = full_frames * 28;
+                    int16_t *dst = logical->decoded_pcm16.append_uninitialized(out_frames);
+                    runtime->decoder->decode_he_adpcm(adpcm_src, bytes_to_send_adpcm, dst);
+                } else {
+                    runtime->decoder->send(adpcm_src, bytes_to_send_adpcm);
                 }
             }
 
@@ -347,6 +457,15 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
             logical->adpcm_buffer.resize(leftover_bytes);
 
             consumed_bytes = init_bytes_to_send;
+        } else if (pcm16_mode) {
+            const uint32_t frame_bytes = static_cast<uint32_t>(params->channels) * sizeof(int16_t);
+            const uint32_t copy_frames = bytes_to_send / frame_bytes;
+            decoded_new_audio = (copy_frames > 0);
+            if (decoded_new_audio) {
+                logical->decoded_pcm16.set_channels(static_cast<uint32_t>(params->channels));
+                int16_t *dst = logical->decoded_pcm16.append_uninitialized(copy_frames);
+                std::memcpy(dst, chunk, static_cast<size_t>(copy_frames) * frame_bytes);
+            }
         } else {
             runtime->decoder->send(chunk, bytes_to_send);
         }
@@ -359,7 +478,7 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
             std::copy_n(runtime->decoder->adpcm_history, runtime->decoder->source_channels, logical->adpcm_history);
         }
 
-        if (!decoded_new_audio) {
+        if (!decoded_new_audio || pcm16_mode) {
             continue;
         }
 
@@ -384,21 +503,56 @@ bool PlayerModule::process(KernelState &kern, const MemState &mem, const SceUID 
         }
     }
 
-    const uint32_t available_samples = logical->decoded_pcm.available_frames();
-    const uint32_t samples_to_be_passed = std::min<uint32_t>(available_samples, granularity);
-
-    if (available_samples >= static_cast<uint32_t>(granularity)) {
-        data.parent->products[0].data = logical->decoded_pcm.read_bytes();
-    } else {
-        data.ensure_scratch_size(static_cast<size_t>(granularity) * sizeof(float) * 2);
-        std::ranges::fill(data.scratch_data, 0);
-        if (available_samples > 0) {
-            std::memcpy(data.scratch_data.data(), logical->decoded_pcm.read_bytes(), static_cast<size_t>(available_samples) * sizeof(float) * 2);
-        }
-        data.parent->products[0].data = data.scratch_data.data();
+    // A second on an empty buffer ends the voice (ModuleData::starved).
+    if (data.starved(waiting && state->bytes_consumed_since_key_on == consumed_before && available_frames() == 0)) {
+        const int32_t index = state->current_buffer;
+        const bool valid = index >= 0 && index < SCE_NGS_PLAYER_MAX_BUFFERS;
+        log_starved_end("player", index, valid ? params->buffer_params[index].buffer.address() : 0,
+            valid ? params->buffer_params[index].bytes_count : 0, valid ? params->buffer_params[index].loop_count : 0,
+            valid ? params->buffer_params[index].next_buffer_index : -1, state->bytes_consumed_since_key_on);
+        if (!data.invoke_callback(kern, mem, thread_id, SCE_NGS_PLAYER_END_OF_DATA, 0, 0, scheduler_lock, voice_lock))
+            return false;
+        finished = true;
     }
 
-    logical->decoded_pcm.consume_frames(samples_to_be_passed);
+    uint32_t samples_to_be_passed = 0;
+    if (pcm16_mode) {
+        const uint32_t avail = logical->decoded_pcm16.available_frames();
+        const uint32_t take = std::min<uint32_t>(avail, target_frames);
+        const uint32_t ch = logical->decoded_pcm16.channels;
+        if (take > 0) {
+            hw.tick_pcm16.resize(static_cast<size_t>(take) * ch);
+            std::memcpy(hw.tick_pcm16.data(), logical->decoded_pcm16.read_ptr(), static_cast<size_t>(take) * ch * sizeof(int16_t));
+            logical->decoded_pcm16.consume_frames(take);
+            hw.tick_produced_pcm16 = true;
+            hw.tick_pcm16_frames = take;
+            hw.tick_pcm16_channels = static_cast<int>(ch);
+        }
+        if (take == target_frames) {
+            logical->pcm16_phase = exact_src - static_cast<double>(target_frames);
+            samples_to_be_passed = static_cast<uint32_t>(granularity);
+        } else {
+            logical->pcm16_phase = 0.0;
+            if (take > 0)
+                samples_to_be_passed = std::clamp<uint32_t>(static_cast<uint32_t>(std::round((static_cast<double>(take) - prev_phase) / step)), 1u, static_cast<uint32_t>(granularity));
+        }
+    } else {
+        const uint32_t available_samples = logical->decoded_pcm.available_frames();
+        samples_to_be_passed = std::min<uint32_t>(available_samples, granularity);
+
+        if (available_samples >= static_cast<uint32_t>(granularity)) {
+            data.parent->products[0].data = logical->decoded_pcm.read_bytes();
+        } else {
+            data.ensure_scratch_size(static_cast<size_t>(granularity) * sizeof(float) * 2);
+            std::ranges::fill(data.scratch_data, 0);
+            if (available_samples > 0) {
+                std::memcpy(data.scratch_data.data(), logical->decoded_pcm.read_bytes(), static_cast<size_t>(available_samples) * sizeof(float) * 2);
+            }
+            data.parent->products[0].data = data.scratch_data.data();
+        }
+
+        logical->decoded_pcm.consume_frames(samples_to_be_passed);
+    }
     state->samples_generated_since_key_on += samples_to_be_passed * params->channels;
     state->samples_generated_total += samples_to_be_passed * params->channels;
 

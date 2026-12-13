@@ -66,6 +66,10 @@ void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const Fe
     context.draw_rect_y0 = INT32_MAX;
     context.draw_rect_x1 = 0;
     context.draw_rect_y1 = 0;
+    context.small_draw_x0 = INT32_MAX;
+    context.small_draw_y0 = INT32_MAX;
+    context.small_draw_x1 = 0;
+    context.small_draw_y1 = 0;
 
     if (context.in_renderpass)
         context.stop_render_pass();
@@ -333,7 +337,7 @@ void DKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
     ColorSurfaceCacheInfo *surface_info = nullptr;
     BufferSyncRequest surface_copy{};
     if (!state.disable_surface_sync && submit)
-        surface_info = state.surface_cache.perform_surface_sync(surface_copy);
+        surface_info = state.surface_cache.perform_surface_sync(surface_copy, true);
     if (surface_info)
         scene_has_unsynced_color_draw = false;
 
@@ -356,15 +360,12 @@ void DKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             queries.release();
     }
 
-    if (surface_info) {
-        if (surface_info->need_post_surface_sync) {
-            state.request_queue.push(PostSurfaceSyncRequest{ surface_info, surface_info->generation, surface_info->synced_rect, surface_copy.source, surface_copy.size });
-        } else if (surface_copy.size != 0) {
-            state.request_queue.push(surface_copy);
-        }
-    }
-
-    state.release_readback();
+    // The game does not wait for the conversion of small passes, it reads that memory now and then
+    const bool sync_after = surface_info && surface_info->need_post_surface_sync && surface_info->sync_rect_only;
+    if (surface_info && !sync_after)
+        state.surface_cache.send_surface_sync(*surface_info, surface_copy);
+    if (!sync_after)
+        state.release_readback();
 
     if (notif1.address || notif2.address) {
         // notifications last
@@ -372,6 +373,11 @@ void DKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
             .notifications = { notif1, notif2 },
         };
         state.request_queue.push(request);
+    }
+
+    if (sync_after) {
+        state.surface_cache.send_surface_sync(*surface_info, surface_copy);
+        state.release_readback();
     }
 }
 

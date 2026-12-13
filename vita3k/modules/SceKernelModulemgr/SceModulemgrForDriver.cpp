@@ -69,6 +69,8 @@ EXPORT(SceUID, ksceKernelSearchModuleByName, const char *module_name) {
         if (std::strncmp(module->info.module_name, module_name, sizeof(module->info.module_name)) == 0)
             return module_id;
     }
+    if (const SceUID builtin = builtin_kernel_module_uid(module_name); builtin > 0)
+        return builtin;
 
     return RET_ERROR(SCE_KERNEL_ERROR_MODULEMGR_NO_MOD);
 }

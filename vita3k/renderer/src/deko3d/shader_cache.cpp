@@ -24,8 +24,11 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <renderer/shaders.h>
 #include <renderer/types.h>
+#include <shader/gxp_parser.h>
 #include <shader/spirv_recompiler.h>
+#include <shader/usse_program_analyzer.h>
 #include <util/align.h>
 #include <util/fs.h>
 #include <util/hash.h>
@@ -39,7 +42,9 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <future>
 
 namespace renderer::deko3d {
 
@@ -80,8 +85,16 @@ struct DkshProgram {
 
 constexpr uint32_t DKSH_MAGIC = 0x48534B44;
 
+// A prepared shader is for 8-bit color textures and the output type its program declares, unless others give the same code
+constexpr uint32_t PREPARED_CLIP_DISTANCES = 0xFFFF;
+constexpr uint32_t PREPARED_ANY_TEXTURE = 1 << 16;
+constexpr uint32_t PREPARED_ANY_OUTPUT = 1 << 17;
+
 struct ShaderCache::Job {
-    Shader *shader;
+    // null when a program is prepared
+    Shader *shader = nullptr;
+    std::promise<bool> prepared;
+    std::chrono::steady_clock::time_point deadline = shader::usse::get_translation_deadline();
     ShaderKey key;
     bool is_vertex;
     // copies, as the game can free its programs at any time
@@ -113,6 +126,9 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
     zero(record.back_side_fragment_program_mode);
     if (record.two_sided != SCE_GXM_TWO_SIDED_ENABLED)
         zero(record.back_stencil_state_op);
+    zero(record.viewport_flat);
+    if (record.viewport_flat)
+        zero(record.cull_mode);
     return XXH3_64bits(block, record_pipeline_len);
 }
 
@@ -120,21 +136,26 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
 // program's colour target when it has one channel or two F32 channels (where the colour
 // is read from, and F16 results kept at F32), and a vertex program's attributes when its
 // GXP declares none (stripped symbols). Those draws get their own key.
+static bool is_translated_for_target(const shader::Hints &hints) {
+    return gxm::one_channel_source_component(hints.color_format) > 0 || gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
+}
+
 static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints &hints) {
-    const int one_channel = gxm::one_channel_source_component(hints.color_format);
-    const bool f32f32 = gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
     // how they are translated has changed since the first caches
     const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
-    if (one_channel <= 0 && !f32f32 && !indexes_uniforms)
+    const bool storage_buffers = program && shader::get_deko3d_buffer_layout(*program).storage;
+    if (!is_translated_for_target(hints) && !indexes_uniforms && !storage_buffers)
         return hash;
     std::vector<uint8_t> keyed(hash.begin(), hash.end());
-    if (one_channel > 0 || f32f32) {
+    if (is_translated_for_target(hints)) {
         keyed.push_back('C');
-        keyed.push_back(static_cast<uint8_t>(std::max(one_channel, 0)));
-        keyed.push_back(f32f32 ? 1 : 0);
+        keyed.push_back(static_cast<uint8_t>(std::max(gxm::one_channel_source_component(hints.color_format), 0)));
+        keyed.push_back(gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32 ? 1 : 0);
     }
     if (indexes_uniforms)
         keyed.push_back('I');
+    if (storage_buffers)
+        keyed.push_back('S');
     return sha256(keyed.data(), keyed.size());
 }
 
@@ -144,13 +165,16 @@ static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, c
     // how they are translated has changed since the first caches
     const bool draws_points = program && (gxp::get_vertex_outputs(*program) & SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE);
     const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
-    if (!draws_points && !stripped && !indexes_uniforms)
+    const bool storage_buffers = data.deko3d_buffers.storage;
+    if (!draws_points && !stripped && !indexes_uniforms && !storage_buffers)
         return data.hash;
     std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
     if (draws_points)
         keyed.push_back('P');
     if (indexes_uniforms)
         keyed.push_back('I');
+    if (storage_buffers)
+        keyed.push_back('S');
     keyed.push_back('A');
     for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
         keyed.push_back(static_cast<uint8_t>(attribute.regIndex & 0xff));
@@ -159,6 +183,17 @@ static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, c
         keyed.push_back(static_cast<uint8_t>(attribute.format));
     }
     return sha256(keyed.data(), keyed.size());
+}
+
+static std::string get_shader_name(bool is_vertex, const ShaderKey &key) {
+    return fmt::format("{}{}-{:x}", is_vertex ? 'v' : 'f', hex_string(key.hash), key.variant);
+}
+
+// with the hash of the program alone
+static std::string get_prepared_name(const SceGxmProgram &program) {
+    return fmt::format("{}{}-p{}{}", program.is_vertex() ? 'v' : 'f', hex_string(sha256(&program, program.size)),
+        shader::may_index_written_uniforms(program) ? "i" : "",
+        shader::get_deko3d_buffer_layout(program).storage ? "s" : "");
 }
 
 static std::vector<uint32_t> copy_program(const SceGxmProgram &program) {
@@ -172,6 +207,7 @@ void ShaderCache::Pack::open(const fs::path &path) {
     entries.clear();
     new_entries.clear();
     new_bytes = 0;
+    end = 0;
     if (file.is_open())
         file.close();
 
@@ -188,26 +224,47 @@ void ShaderCache::Pack::open(const fs::path &path) {
     }
 
     file.seekg(0, std::ios::end);
-    const uint64_t size = static_cast<uint64_t>(file.tellg());
-    file.seekg(0);
+    const std::streamoff raw_size = file.tellg();
+    if (raw_size < 0) {
+        LOG_WARN("Could not read the shader pack {}", path);
+        file.close();
+        return;
+    }
+    const uint64_t size = static_cast<uint64_t>(raw_size);
+
+    // in large blocks, as a game can have thousands of records
+    std::vector<uint8_t> block(256 * 1024);
+    uint64_t block_start = 0;
+    size_t block_size = 0;
+    const auto read_at = [&](uint64_t offset, void *data, size_t length) {
+        if (offset + length > size)
+            return false;
+        if (offset < block_start || offset + length > block_start + block_size) {
+            block_start = offset;
+            block_size = static_cast<size_t>(std::min<uint64_t>(block.size(), size - offset));
+            file.seekg(offset);
+            if (!file.read(reinterpret_cast<char *>(block.data()), block_size)) {
+                block_size = 0;
+                return false;
+            }
+        }
+        memcpy(data, block.data() + (offset - block_start), length);
+        return true;
+    };
 
     uint32_t header[2] = {};
-    end = 0;
-    if (size >= sizeof(header) && file.read(reinterpret_cast<char *>(header), sizeof(header)) && header[0] == PACK_MAGIC && header[1] == PACK_VERSION) {
+    if (read_at(0, header, sizeof(header)) && header[0] == PACK_MAGIC && header[1] == PACK_VERSION) {
         end = sizeof(header);
         // a record cut by a power off ends the pack and is written over
-        while (end + 3 * sizeof(uint32_t) <= size) {
-            uint32_t record[3];
-            file.seekg(end);
-            if (!file.read(reinterpret_cast<char *>(record), sizeof(record)))
-                break;
+        uint32_t record[3];
+        while (read_at(end, record, sizeof(record))) {
             const uint32_t name_size = record[0];
             const uint32_t shader_size = record[2];
             const uint64_t data = end + sizeof(record) + name_size;
             if (name_size == 0 || name_size > 256 || shader_size == 0 || shader_size > MAX_SHADER_SIZE || data + shader_size > size)
                 break;
             std::string name(name_size, '\0');
-            if (!file.read(name.data(), name_size))
+            if (!read_at(end + sizeof(record), name.data(), name_size))
                 break;
             entries[std::move(name)] = { data, shader_size, record[1] };
             end = data + shader_size;
@@ -220,7 +277,24 @@ void ShaderCache::Pack::open(const fs::path &path) {
         header[1] = PACK_VERSION;
         file.seekp(0);
         file.write(reinterpret_cast<const char *>(header), sizeof(header));
+        file.flush();
+        if (!file) {
+            LOG_WARN("Could not initialize the shader pack {}", path);
+            file.close();
+            return;
+        }
         end = sizeof(header);
+    }
+    if (end < size) {
+        file.close();
+        fs::resize_file(path, end, error);
+        file.open(path, std::ios::in | std::ios::out | std::ios::binary);
+        if (!file.is_open()) {
+            LOG_WARN("Could not reopen the shader pack {} after trimming", path);
+            entries.clear();
+            end = 0;
+            return;
+        }
     }
 }
 
@@ -234,16 +308,13 @@ void ShaderCache::Pack::close() {
     new_bytes = 0;
 }
 
-bool ShaderCache::Pack::read(const std::string &name, std::vector<uint8_t> &dksh, uint32_t &clip_distances) {
-    Entry entry;
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        const auto it = entries.find(name);
-        if (it == entries.end())
-            return false;
-        entry = it->second;
-    }
+std::optional<ShaderCache::Pack::Entry> ShaderCache::Pack::find(const std::string &name) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto it = entries.find(name);
+    return it == entries.end() ? std::nullopt : std::make_optional(it->second);
+}
 
+bool ShaderCache::Pack::read(const Entry &entry, std::vector<uint8_t> &dksh) {
     const std::lock_guard<std::mutex> lock(file_mutex);
     if (!file.is_open())
         return false;
@@ -254,15 +325,16 @@ bool ShaderCache::Pack::read(const std::string &name, std::vector<uint8_t> &dksh
         file.clear();
         return false;
     }
-    clip_distances = entry.clip_distances;
     return true;
 }
 
-void ShaderCache::Pack::write(const std::string &name, const uint8_t *dksh, size_t size, uint32_t clip_distances) {
+void ShaderCache::Pack::write(const std::string &name, const uint8_t *dksh, size_t size, uint32_t info) {
+    if (name.empty() || name.size() > 256 || !dksh || size == 0 || size > MAX_SHADER_SIZE)
+        return;
     const std::lock_guard<std::mutex> lock(mutex);
     if (entries.contains(name))
         return;
-    new_entries.push_back({ name, std::vector<uint8_t>(dksh, dksh + size), clip_distances });
+    new_entries.push_back({ name, std::vector<uint8_t>(dksh, dksh + size), info });
     new_bytes += size;
 }
 
@@ -285,7 +357,7 @@ void ShaderCache::Pack::flush(const bool everything) {
     std::vector<uint8_t> records;
     std::vector<uint64_t> offsets;
     for (const NewEntry &entry : added) {
-        const uint32_t record[3] = { static_cast<uint32_t>(entry.name.size()), entry.clip_distances, static_cast<uint32_t>(entry.dksh.size()) };
+        const uint32_t record[3] = { static_cast<uint32_t>(entry.name.size()), entry.info, static_cast<uint32_t>(entry.dksh.size()) };
         const auto *const record_bytes = reinterpret_cast<const uint8_t *>(record);
         records.insert(records.end(), record_bytes, record_bytes + sizeof(record));
         records.insert(records.end(), entry.name.begin(), entry.name.end());
@@ -297,6 +369,7 @@ void ShaderCache::Pack::flush(const bool everything) {
     file.write(reinterpret_cast<const char *>(records.data()), records.size());
     file.flush();
     if (!file) {
+        LOG_WARN("Failed to write {} shaders ({} bytes) to the shader pack", added.size(), records.size());
         file.clear();
         return;
     }
@@ -304,7 +377,7 @@ void ShaderCache::Pack::flush(const bool everything) {
 
     const std::lock_guard<std::mutex> lock(mutex);
     for (size_t i = 0; i < added.size(); i++)
-        entries[std::move(added[i].name)] = { offsets[i], static_cast<uint32_t>(added[i].dksh.size()), added[i].clip_distances };
+        entries[added[i].name] = { offsets[i], static_cast<uint32_t>(added[i].dksh.size()), added[i].info };
 }
 
 ShaderCache::ShaderCache(DKState &state)
@@ -380,6 +453,24 @@ void main() {
         source.replace(source.find("WORD"), 4, i == 0 ? "x" : "y");
         loaded &= load_builtin(word_copy_fragment[i], fmt::format("word_copy_{}.frag", i), source, DkStage_Fragment);
     }
+    // Square swizzled P8 images store the y bits in the even positions and x in the odd ones.
+    static const char *const p8_source = R"(#version 460
+layout(std430, binding = 0) readonly buffer Palette { uint colors[256]; };
+layout(std430, binding = 1) readonly buffer Indices { uint indices[]; };
+layout(location = 0) out uint color;
+void main() {
+    uvec2 p = uvec2(gl_FragCoord.xy);
+    p = (p | (p << 8u)) & 0x00ff00ffu;
+    p = (p | (p << 4u)) & 0x0f0f0f0fu;
+    p = (p | (p << 2u)) & 0x33333333u;
+    p = (p | (p << 1u)) & 0x55555555u;
+    uint address = (p.x << 1u) | p.y;
+    uint index = (indices[address >> 2u] >> ((address & 3u) * 8u)) & 255u;
+    color = colors[index];
+}
+)";
+    // The CPU conversion remains available if this optional shader fails to compile.
+    load_builtin(p8_fragment, "p8.frag", p8_source, DkStage_Fragment);
     return load_builtin(mask_test_shader, "mask_test.frag", mask_test_source, DkStage_Fragment) && loaded;
 }
 
@@ -400,6 +491,7 @@ void ShaderCache::cleanup() {
     compiler_threads_started = 0;
     jobs.clear();
     pending = 0;
+    remember_seen_programs();
 
     builtin_pack.close();
     game_pack.close();
@@ -422,13 +514,13 @@ void ShaderCache::set_async_compilation(bool enable) {
     use_async_compilation = enable;
 }
 
-bool ShaderCache::create_shader(Shader &shader, const uint8_t *dksh, size_t size, uint32_t clip_distances) {
-    DkshHeader header;
-    if (size < sizeof(header))
+static bool validate_shader_binary(const uint8_t *dksh, size_t size, DkshHeader &header) {
+    if (!dksh || size < sizeof(header) || size > MAX_SHADER_SIZE)
         return false;
     memcpy(&header, dksh, sizeof(header));
     if (header.magic != DKSH_MAGIC || header.control_size > size || header.code_size > size - header.control_size
-        || header.program_count == 0 || header.programs_offset + sizeof(DkshProgram) > header.control_size) {
+        || header.program_count == 0 || header.programs_offset > header.control_size
+        || sizeof(DkshProgram) > header.control_size - header.programs_offset) {
         LOG_ERROR("Invalid shader binary");
         return false;
     }
@@ -438,12 +530,19 @@ bool ShaderCache::create_shader(Shader &shader, const uint8_t *dksh, size_t size
         LOG_ERROR("A shader needs {} bytes of scratch memory, the queue has {}", program.scratch_size, PER_WARP_SCRATCH_SIZE);
         return false;
     }
+    const uint32_t code_size = align(header.code_size, static_cast<uint32_t>(DK_SHADER_CODE_ALIGNMENT));
+    const uint32_t usable = CODE_BLOCK_SIZE - DK_SHADER_CODE_UNUSABLE_SIZE;
+    return code_size <= usable;
+}
+
+bool ShaderCache::create_shader(Shader &shader, const uint8_t *dksh, size_t size, uint32_t clip_distances) {
+    DkshHeader header;
+    if (!validate_shader_binary(dksh, size, header))
+        return false;
 
     const std::lock_guard<std::mutex> lock(code_mutex);
     const uint32_t code_size = align(header.code_size, static_cast<uint32_t>(DK_SHADER_CODE_ALIGNMENT));
     const uint32_t usable = CODE_BLOCK_SIZE - DK_SHADER_CODE_UNUSABLE_SIZE;
-    if (code_size > usable)
-        return false;
     if (code_blocks.empty() || code_offset + code_size > usable) {
         Block block;
         if (!block.create(state.device, CODE_BLOCK_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code))
@@ -474,7 +573,7 @@ constexpr std::array<CompileFunction, COMPILER_THREADS> compilers = { UamCompile
 constexpr std::array<CompileFunction, COMPILER_THREADS> compilers = { UamCompileGlslDistances, UamCompileGlslDistances2, UamCompileGlslDistances3 };
 #endif
 
-bool ShaderCache::compile_glsl(Shader &shader, Pack &pack, const std::string &name, const std::string &glsl, DkStage stage, size_t compiler) {
+bool ShaderCache::compile_glsl(Shader *shader, Pack &pack, const std::string &name, const std::string &glsl, DkStage stage, size_t compiler, uint32_t prepared_for) {
     size_t size = 0;
     char *log = nullptr;
     unsigned clip_distances = 0;
@@ -483,7 +582,7 @@ bool ShaderCache::compile_glsl(Shader &shader, Pack &pack, const std::string &na
     if (log && log[0] != '\0' && (!dksh || state.shader_debug_dump))
         LOG_ERROR("Shader compiler output for {}:\n{}", name, log);
     free(log);
-    if ((!dksh || state.shader_debug_dump) && !state.shaders_log_path.empty()) {
+    if (((!dksh && shader) || state.shader_debug_dump) && !state.shaders_log_path.empty()) {
         std::error_code error;
         fs::create_directories(state.shaders_log_path, error);
         std::ofstream(state.shaders_log_path / (name + ".glsl"), std::ios::binary) << glsl;
@@ -493,54 +592,138 @@ bool ShaderCache::compile_glsl(Shader &shader, Pack &pack, const std::string &na
         return false;
     }
 
-    const bool created = create_shader(shader, static_cast<const uint8_t *>(dksh), size, clip_distances);
+    DkshHeader header;
+    const bool created = shader ? create_shader(*shader, static_cast<const uint8_t *>(dksh), size, clip_distances)
+                                : validate_shader_binary(static_cast<const uint8_t *>(dksh), size, header);
     if (created)
-        pack.write(name, static_cast<const uint8_t *>(dksh), size, clip_distances);
+        pack.write(name, static_cast<const uint8_t *>(dksh), size, clip_distances | prepared_for);
     free(dksh);
     return created;
 }
 
+bool ShaderCache::load_shader(Shader &shader, Pack &pack, const std::string &name) {
+    const auto entry = pack.find(name);
+    std::vector<uint8_t> dksh;
+    return entry && pack.read(*entry, dksh) && create_shader(shader, dksh.data(), dksh.size(), entry->info);
+}
+
+bool ShaderCache::load_prepared_shader(Shader &shader, const SceGxmProgram &program, const shader::Hints &hints) {
+    const auto entry = game_pack.find(get_prepared_name(program));
+    if (!entry)
+        return false;
+
+    if (program.is_fragment() && is_translated_for_target(hints))
+        return false;
+    if (!(entry->info & PREPARED_ANY_OUTPUT) && shader::get_native_output_type(program, hints.output_register_format) != program.get_fragment_output_type())
+        return false;
+    if (!(entry->info & PREPARED_ANY_TEXTURE)) {
+        const auto textures_used = gxp::get_textures_used(program);
+        for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+            const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[i] : hints.vertex_textures[i];
+            if (textures_used[i]
+                && (shader::get_texture_component_type(format) != shader::get_texture_component_type(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)
+                    || shader::get_texture_component_count(format) != shader::get_texture_component_count(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)))
+                return false;
+        }
+    }
+
+    std::vector<uint8_t> dksh;
+    return game_pack.read(*entry, dksh) && create_shader(shader, dksh.data(), dksh.size(), entry->info & PREPARED_CLIP_DISTANCES);
+}
+
 bool ShaderCache::load_builtin(Shader &shader, const std::string &name, const std::string &glsl, DkStage stage) {
     const std::string keyed_name = fmt::format("{}-{:016x}", name, XXH3_64bits(glsl.data(), glsl.size()));
-    std::vector<uint8_t> dksh;
-    uint32_t clip_distances = 0;
-    const bool loaded = (builtin_pack.read(keyed_name, dksh, clip_distances) && create_shader(shader, dksh.data(), dksh.size(), clip_distances))
-        || compile_glsl(shader, builtin_pack, keyed_name, glsl, stage, 0);
+    const bool loaded = load_shader(shader, builtin_pack, keyed_name) || compile_glsl(&shader, builtin_pack, keyed_name, glsl, stage, 0);
     builtin_pack.flush(true);
     shader.status.store(loaded ? ShaderStatus::Ready : ShaderStatus::Failed, std::memory_order_release);
     return loaded;
 }
 
-void ShaderCache::compile(Job &job, const size_t compiler) {
+std::string ShaderCache::translate(const Job &job, const shader::Hints &hints) const {
     const SceGxmProgram &program = *reinterpret_cast<const SceGxmProgram *>(job.program.data());
-    job.hints.attributes = &job.attributes;
     const bool maskupdate = (job.key.variant & FRAG_SPEC_MASKUPDATE) != 0;
-    const std::string hash_text = hex_string(job.key.hash);
+    FeatureState features = state.features;
+    features.preserve_f16_nan_as_u16 = (job.key.variant & FRAG_SPEC_RAW_COLOR) != 0;
+    std::string glsl = shader::convert_gxp(program, hex_string(job.key.hash), features, shader::Target::GLSLDeko3D, hints, maskupdate).glsl;
+    if (!job.is_vertex) {
+        // specialization constants are macros here, which compiles the unused paths out
+        std::string defines;
+        for (const uint32_t id : { shader::SURFACE_CAST_SPECIALIZATION_ID, shader::SURFACE_FILTER_SPECIALIZATION_ID, shader::MASK_TEST_SPECIALIZATION_ID })
+            defines += fmt::format("#define SPIRV_CROSS_CONSTANT_ID_{} {}\n", id, (job.key.variant & (1U << id)) ? "true" : "false");
+        const size_t version_end = glsl.find('\n');
+        if (version_end != std::string::npos)
+            glsl.insert(version_end + 1, defines);
+    }
+    return glsl;
+}
+
+void ShaderCache::compile(Job &job, const size_t compiler) {
+    job.hints.attributes = &job.attributes;
+    shader::usse::set_translation_deadline(job.deadline);
 
     bool compiled = false;
     try {
-        FeatureState features = state.features;
-        features.preserve_f16_nan_as_u16 = (job.key.variant & FRAG_SPEC_RAW_COLOR) != 0;
-        shader::GeneratedShader generated = shader::convert_gxp(program, hash_text, features, shader::Target::GLSLDeko3D, job.hints, maskupdate);
-        std::string &glsl = generated.glsl;
-        if (!job.is_vertex) {
-            // specialization constants are macros here, which compiles the unused paths out
-            std::string defines;
-            for (const uint32_t id : { shader::SURFACE_CAST_SPECIALIZATION_ID, shader::SURFACE_FILTER_SPECIALIZATION_ID, shader::MASK_TEST_SPECIALIZATION_ID })
-                defines += fmt::format("#define SPIRV_CROSS_CONSTANT_ID_{} {}\n", id, (job.key.variant & (1U << id)) ? "true" : "false");
-            const size_t version_end = glsl.find('\n');
-            if (version_end != std::string::npos)
-                glsl.insert(version_end + 1, defines);
+        if (!job.shader) {
+            job.prepared.set_value(compile_prepared(job, compiler));
+            return;
         }
-        const std::string name = fmt::format("{}{}-{:x}", job.is_vertex ? 'v' : 'f', hash_text, job.key.variant);
-        compiled = !glsl.empty() && compile_glsl(*job.shader, game_pack, name, glsl, job.is_vertex ? DkStage_Vertex : DkStage_Fragment, compiler);
+        const std::string glsl = translate(job, job.hints);
+        compiled = !glsl.empty() && compile_glsl(job.shader, game_pack, get_shader_name(job.is_vertex, job.key), glsl, job.is_vertex ? DkStage_Vertex : DkStage_Fragment, compiler);
     } catch (const std::exception &error) {
-        LOG_ERROR("Could not translate the shader {}: {}", hash_text, error.what());
+        if (!job.shader) {
+            job.prepared.set_exception(std::current_exception());
+            return;
+        }
+        LOG_ERROR("Could not translate the shader {}: {}", hex_string(job.key.hash), error.what());
     }
 
-    if (compiled)
+    if (compiled) {
         state.shaders_count_compiled.fetch_add(1, std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lock(seen_mutex);
+        seen_programs.push_back(std::move(job.program));
+    }
     job.shader->status.store(compiled ? ShaderStatus::Ready : ShaderStatus::Failed, std::memory_order_release);
+}
+
+bool ShaderCache::compile_prepared(const Job &job, const size_t compiler) {
+    const SceGxmProgram &program = *reinterpret_cast<const SceGxmProgram *>(job.program.data());
+    const std::string glsl = translate(job, job.hints);
+    if (glsl.empty())
+        return false;
+
+    // most programs are translated the same for every texture and output format
+    const auto is_same_for = [&](uint32_t others) {
+        shader::Hints hints = job.hints;
+        if (others & PREPARED_ANY_TEXTURE) {
+            std::ranges::fill(hints.vertex_textures, SCE_GXM_TEXTURE_FORMAT_F32_R);
+            std::ranges::fill(hints.fragment_textures, SCE_GXM_TEXTURE_FORMAT_F32_R);
+        }
+        if (others & PREPARED_ANY_OUTPUT)
+            hints.output_register_format = program.get_fragment_output_type() == SCE_GXM_PARAMETER_TYPE_U8 ? SCE_GXM_OUTPUT_REGISTER_FORMAT_FLOAT2 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4;
+        return translate(job, hints) == glsl;
+    };
+    const uint32_t to_check = (gxp::get_textures_used(program).any() ? PREPARED_ANY_TEXTURE : 0)
+        | (program.is_fragment() && program.is_native_color() ? PREPARED_ANY_OUTPUT : 0);
+    uint32_t prepared_for = PREPARED_ANY_TEXTURE | PREPARED_ANY_OUTPUT;
+    if (to_check && !is_same_for(to_check)) {
+        prepared_for &= ~to_check;
+        if (to_check == (PREPARED_ANY_TEXTURE | PREPARED_ANY_OUTPUT))
+            prepared_for |= is_same_for(PREPARED_ANY_TEXTURE) ? PREPARED_ANY_TEXTURE : is_same_for(PREPARED_ANY_OUTPUT) ? PREPARED_ANY_OUTPUT : 0;
+    }
+    return compile_glsl(nullptr, game_pack, get_prepared_name(program), glsl, job.is_vertex ? DkStage_Vertex : DkStage_Fragment, compiler, prepared_for);
+}
+
+void ShaderCache::remember_seen_programs() {
+    std::vector<std::vector<uint32_t>> seen;
+    {
+        const std::lock_guard<std::mutex> lock(seen_mutex);
+        seen.swap(seen_programs);
+    }
+    std::vector<const SceGxmProgram *> programs;
+    for (const std::vector<uint32_t> &program : seen)
+        programs.push_back(reinterpret_cast<const SceGxmProgram *>(program.data()));
+    if (!programs.empty())
+        renderer::remember_programs(state.shaders_path, programs);
 }
 
 void ShaderCache::compiler_loop(const size_t compiler) {
@@ -575,15 +758,72 @@ void ShaderCache::compiler_loop(const size_t compiler) {
             if (stop_compiler)
                 return;
             // what the current frame needs goes first
-            const auto next = std::ranges::max_element(jobs, {}, [](const std::unique_ptr<Job> &queued) { return queued->shader->wanted.load(std::memory_order_relaxed); });
+            const auto next = std::ranges::max_element(jobs, {}, [](const std::unique_ptr<Job> &queued) { return queued->shader ? queued->shader->wanted.load(std::memory_order_relaxed) : 0; });
             job = std::move(*next);
             jobs.erase(next);
         }
         compile(*job, compiler);
         job.reset();
-        game_pack.flush(pending.fetch_sub(1, std::memory_order_relaxed) == 1);
+        {
+            // the lists outlive the heap
+            private_heap::Heap *const compiler_heap = private_heap::use(nullptr);
+            const bool is_last = pending.fetch_sub(1, std::memory_order_relaxed) == 1;
+            game_pack.flush(is_last);
+            if (is_last)
+                remember_seen_programs();
+            private_heap::use(compiler_heap);
+        }
         heap.trim(false);
     }
+}
+
+void ShaderCache::queue_job(std::unique_ptr<Job> job) {
+    pending.fetch_add(1, std::memory_order_relaxed);
+    {
+        const std::lock_guard<std::mutex> lock(jobs_mutex);
+        jobs.push_back(std::move(job));
+    }
+    jobs_ready.notify_one();
+}
+
+bool ShaderCache::prepare_shader(const SceGxmProgram &program) {
+    if (program.is_vertex()) {
+        // stripped, so that its translation depends on the attributes
+        shader::usse::AttributeInformationMap attributes;
+        shader::usse::get_attribute_informations(program, attributes);
+        if (attributes.empty() && program.primary_reg_count != 0)
+            return false;
+    } else if (program.has_no_effect()) {
+        return false;
+    }
+    if (game_pack.find(get_prepared_name(program)))
+        return true;
+
+    auto job = std::make_unique<Job>();
+    job->key = { sha256(&program, program.size), 0 };
+    job->is_vertex = program.is_vertex();
+    job->program = copy_program(program);
+    job->hints = {};
+    job->hints.color_format = SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+    std::ranges::fill(job->hints.vertex_textures, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    std::ranges::fill(job->hints.fragment_textures, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    std::future<bool> prepared = job->prepared.get_future();
+    queue_job(std::move(job));
+
+    // uam does not stop, but who waits for it can
+    while (prepared.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+        shader::usse::check_translation_deadline();
+    return prepared.get();
+}
+
+bool ShaderCache::is_prepared(const std::string &signature) {
+    return game_pack.find("prepared " + signature).has_value();
+}
+
+void ShaderCache::set_prepared(const std::string &signature) {
+    const uint8_t done = 1;
+    game_pack.write("prepared " + signature, &done, sizeof(done), 0);
+    game_pack.flush(true);
 }
 
 Shader *ShaderCache::retrieve_shader(const ShaderKey &key, bool is_vertex, const SceGxmProgram *program, const shader::Hints &hints, bool allow_async, bool urgent) {
@@ -598,11 +838,9 @@ Shader *ShaderCache::retrieve_shader(const ShaderKey &key, bool is_vertex, const
     shader.wanted.store(state.frame_timestamp | ((urgent || !async) ? SHADER_URGENT : (shader.wanted.load(std::memory_order_relaxed) & SHADER_URGENT)), std::memory_order_relaxed);
 
     if (status == ShaderStatus::Unknown) {
-        // compiled in an earlier session
-        const std::string name = fmt::format("{}{}-{:x}", is_vertex ? 'v' : 'f', hex_string(key.hash), key.variant);
-        std::vector<uint8_t> dksh;
-        uint32_t clip_distances = 0;
-        if (game_pack.read(name, dksh, clip_distances) && create_shader(shader, dksh.data(), dksh.size(), clip_distances)) {
+        // compiled in an earlier session, or before the game started
+        if (load_shader(shader, game_pack, get_shader_name(is_vertex, key))
+            || (use_prepared_shaders && key.variant == 0 && load_prepared_shader(shader, *program, hints))) {
             shader.status.store(ShaderStatus::Ready, std::memory_order_release);
             return &shader;
         }
@@ -617,12 +855,7 @@ Shader *ShaderCache::retrieve_shader(const ShaderKey &key, bool is_vertex, const
             job->attributes = *hints.attributes;
 
         shader.status.store(ShaderStatus::Queued, std::memory_order_release);
-        pending.fetch_add(1, std::memory_order_relaxed);
-        {
-            const std::lock_guard<std::mutex> lock(jobs_mutex);
-            jobs.push_back(std::move(job));
-        }
-        jobs_ready.notify_one();
+        queue_job(std::move(job));
     }
 
     if (async)
@@ -771,7 +1004,7 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     // the Vita has no near and far planes: depth is clamped, and the shader clips with its own distances
     rasterizer.depthClampEnable = state.features.support_clip_distance;
     rasterizer.polygonModeFront = rasterizer.polygonModeBack = translate_polygon_mode(record.front_polygon_mode);
-    rasterizer.cullMode = translate_cull_mode(record.cull_mode);
+    rasterizer.cullMode = translate_cull_mode(record.viewport_flat ? SCE_GXM_CULL_NONE : record.cull_mode);
     // front face is always counter clockwise
     rasterizer.frontFace = DkFrontFace_CCW;
     rasterizer.provokingVertex = DkProvokingVertex_First;

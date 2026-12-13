@@ -15,6 +15,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <net/socket.h>
 
@@ -143,27 +145,111 @@ static void convertPosixSockaddrToSce(sockaddr *src, SceNetSockaddr *dst) {
     memcpy(&dst_in->sin_addr, &src_in->sin_addr, sizeof(dst_in->sin_addr));
 }
 
-static bool abort_pending(bool &is_aborded) {
-    if (is_aborded) {
-        is_aborded = false; // Reset the flag for the next operation
-        return true;
-    }
-
-    return false;
+static bool abort_pending(std::atomic<bool> &is_aborted) {
+    return is_aborted.exchange(false, std::memory_order_acq_rel);
 }
 
 static bool should_abort(int abort_flags, int flags) {
     return (abort_flags & flags) != 0;
 }
 
+struct InFlightGuard {
+    PosixSocket &owner;
+    bool active = false;
+
+    explicit InFlightGuard(PosixSocket &owner)
+        : owner(owner) {
+        owner.in_flight.fetch_add(1, std::memory_order_seq_cst);
+        if (owner.is_closed.load(std::memory_order_seq_cst)) {
+            release();
+            return;
+        }
+        active = true;
+    }
+
+    ~InFlightGuard() {
+        if (active)
+            release();
+    }
+
+    void release() {
+        active = false;
+        if (owner.in_flight.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+            std::lock_guard<std::mutex> lock(owner.close_mutex);
+            owner.close_cv.notify_all();
+        }
+    }
+};
+
+int PosixSocket::wait_ready(bool for_read, int timeout_us, int abort_mask) {
+    constexpr int slice_ms = 25;
+    const bool has_timeout = timeout_us > 0;
+    const auto deadline = has_timeout
+        ? (std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us))
+        : std::chrono::steady_clock::time_point{};
+
+    for (;;) {
+        if (is_closed.load(std::memory_order_seq_cst))
+            return SCE_NET_ERROR_EBADF;
+        if (should_abort(abort_flags.load(std::memory_order_acquire), abort_mask) || abort_pending(is_aborted))
+            return SCE_NET_ERROR_EINTR;
+
+        int wait_ms = slice_ms;
+        if (has_timeout) {
+            const auto remaining_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (remaining_us <= 0)
+                return SCE_NET_ERROR_EWOULDBLOCK;
+            wait_ms = std::min(slice_ms, static_cast<int>((remaining_us + 999) / 1000));
+        }
+
+#ifdef _WIN32
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        fd_set except_fds;
+        FD_ZERO(&except_fds);
+        FD_SET(sock, &except_fds);
+        timeval tv{};
+        tv.tv_sec = wait_ms / 1000;
+        tv.tv_usec = (wait_ms % 1000) * 1000;
+        const int res = ::select(0, for_read ? &fds : nullptr, for_read ? nullptr : &fds, &except_fds, &tv);
+        if (res > 0)
+            return 1;
+        if (res < 0)
+            return translate_return_value(res);
+#else
+        pollfd pfd{};
+        pfd.fd = sock;
+        pfd.events = for_read ? POLLIN : POLLOUT;
+        const int res = ::poll(&pfd, 1, wait_ms);
+        if (res > 0) {
+            if (pfd.revents & POLLNVAL)
+                return SCE_NET_ERROR_EBADF;
+            return 1;
+        }
+        if (res < 0) {
+            if (errno == EINTR)
+                continue;
+            return translate_return_value(res);
+        }
+#endif
+    }
+}
+
 int PosixSocket::connect(const SceNetSockaddr *addr, unsigned int addrlen) {
-    if (should_abort(abort_flags, SCE_NET_SOCKET_ABORT_FLAG_SND_PRESERVATION))
+    if (should_abort(abort_flags.load(std::memory_order_acquire), SCE_NET_SOCKET_ABORT_FLAG_SND_PRESERVATION))
         return SCE_NET_ERROR_EINTR;
+
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
 
     sockaddr addr2{};
     convertSceSockaddrToPosix(addr, &addr2);
     const auto res = ::connect(sock, &addr2, sizeof(sockaddr_in));
 
+    if (is_closed.load(std::memory_order_acquire))
+        return SCE_NET_ERROR_EBADF;
     if (abort_pending(is_aborted))
         return SCE_NET_ERROR_EINTR;
 
@@ -171,12 +257,20 @@ int PosixSocket::connect(const SceNetSockaddr *addr, unsigned int addrlen) {
 }
 
 int PosixSocket::bind(const SceNetSockaddr *addr, unsigned int addrlen) {
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     sockaddr addr2;
     convertSceSockaddrToPosix(addr, &addr2);
     return translate_return_value(::bind(sock, &addr2, sizeof(sockaddr_in)));
 }
 
 int PosixSocket::listen(int backlog) {
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     return translate_return_value(::listen(sock, backlog));
 }
 
@@ -184,8 +278,13 @@ int PosixSocket::get_peer_address(SceNetSockaddr *addr, unsigned int *addrlen) {
     if (!addr || !addrlen)
         return SCE_NET_EINVAL;
 
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     sockaddr addr2{};
-    const auto res = ::getpeername(sock, &addr2, (socklen_t *)addrlen);
+    socklen_t posix_addrlen = sizeof(addr2);
+    const auto res = ::getpeername(sock, &addr2, &posix_addrlen);
     if (res >= 0) {
         convertPosixSockaddrToSce(&addr2, addr);
         *addrlen = sizeof(SceNetSockaddrIn);
@@ -198,8 +297,13 @@ int PosixSocket::get_socket_address(SceNetSockaddr *addr, unsigned int *addrlen)
     if (!addr || !addrlen)
         return SCE_NET_EINVAL;
 
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     sockaddr addr2{};
-    const auto res = ::getsockname(sock, &addr2, (socklen_t *)addrlen);
+    socklen_t posix_addrlen = sizeof(addr2);
+    const auto res = ::getsockname(sock, &addr2, &posix_addrlen);
     if (res >= 0) {
         convertPosixSockaddrToSce(&addr2, addr);
         *addrlen = sizeof(SceNetSockaddrIn);
@@ -208,8 +312,12 @@ int PosixSocket::get_socket_address(SceNetSockaddr *addr, unsigned int *addrlen)
 }
 
 int PosixSocket::abort(int flags) {
-    abort_flags |= flags;
-    is_aborted = true;
+    abort_flags.fetch_or(flags, std::memory_order_acq_rel);
+    is_aborted.store(true, std::memory_order_seq_cst);
+
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
 
 #ifdef _WIN32
     auto res = CancelIoEx((HANDLE)sock, nullptr);
@@ -223,31 +331,94 @@ int PosixSocket::abort(int flags) {
 
     return 0;
 #else
-    return translate_return_value(shutdown(sock, SHUT_RDWR));
+    const int res = ::shutdown(sock, SHUT_RDWR);
+    // Unconnected datagram/raw sockets return ENOTCONN on shutdown();
+    // blocked wait_ready() calls still wake on is_aborted.
+    if (res < 0 && errno == ENOTCONN)
+        return 0;
+    return translate_return_value(res);
 #endif
 }
 
 int PosixSocket::close() {
+    if (is_closed.exchange(true, std::memory_order_seq_cst))
+        return SCE_NET_ERROR_EBADF;
+
+    const abs_socket fd = sock;
+    if (fd != invalid_socket) {
 #ifdef _WIN32
-    auto out = closesocket(sock);
+        ::shutdown(fd, SD_BOTH);
 #else
-    auto out = ::close(sock);
+        ::shutdown(fd, SHUT_RDWR);
+#endif
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(close_mutex);
+        close_cv.wait_for(lock, std::chrono::milliseconds(200), [this]() {
+            return in_flight.load(std::memory_order_seq_cst) == 0;
+        });
+    }
+
+    sock = invalid_socket;
+    if (fd == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
+#ifdef _WIN32
+    auto out = closesocket(fd);
+#else
+    auto out = ::close(fd);
 #endif
     return translate_return_value(out);
 }
 
 int PosixSocket::shutdown_socket(int how) {
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     return translate_return_value(shutdown(sock, how));
 }
 
 SocketPtr PosixSocket::accept(SceNetSockaddr *addr, unsigned int *addrlen, int &err) {
-    if (should_abort(abort_flags, SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION)) {
+    if (should_abort(abort_flags.load(std::memory_order_acquire), SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION)) {
         err = SCE_NET_ERROR_EINTR;
         return nullptr;
     }
+
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket) {
+        err = SCE_NET_ERROR_EBADF;
+        return nullptr;
+    }
+
+    if (sockopt_so_nbio.load(std::memory_order_acquire) == 0) {
+        const int ready = wait_ready(true, sockopt_so_rcvtimeo_us.load(std::memory_order_acquire), SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION);
+        if (ready <= 0) {
+            err = ready;
+            return nullptr;
+        }
+    }
+
     sockaddr addr2{};
-    const abs_socket new_socket = ::accept(sock, &addr2, (socklen_t *)addrlen);
+    socklen_t posix_addrlen = sizeof(addr2);
+    const abs_socket new_socket = ::accept(sock, &addr2, &posix_addrlen);
+    const auto close_accepted = [new_socket]() {
+#ifdef _WIN32
+        if (new_socket != INVALID_SOCKET)
+            closesocket(new_socket);
+#else
+        if (new_socket >= 0)
+            ::close(new_socket);
+#endif
+    };
+    if (is_closed.load(std::memory_order_acquire)) {
+        close_accepted();
+        err = SCE_NET_ERROR_EBADF;
+        return nullptr;
+    }
     if (abort_pending(is_aborted)) {
+        close_accepted();
         err = SCE_NET_ERROR_EINTR;
         return nullptr;
     }
@@ -257,7 +428,8 @@ SocketPtr PosixSocket::accept(SceNetSockaddr *addr, unsigned int *addrlen, int &
     if (new_socket >= 0) {
 #endif
         convertPosixSockaddrToSce(&addr2, addr);
-        *addrlen = sizeof(SceNetSockaddrIn);
+        if (addrlen)
+            *addrlen = sizeof(SceNetSockaddrIn);
         return std::make_shared<PosixSocket>(new_socket, sce_type);
     }
     err = translate_return_value(new_socket);
@@ -286,6 +458,10 @@ static int translate_sockopt_level(int level) {
         return 0
 
 int PosixSocket::set_socket_options(int level, int optname, const void *optval, unsigned int optlen) {
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     level = translate_sockopt_level(level);
     if (level == SOL_SOCKET) {
         switch (optname) {
@@ -331,19 +507,28 @@ int PosixSocket::set_socket_options(int level, int optname, const void *optval, 
             val.insert(val.end(), reinterpret_cast<char *>(&timeout), reinterpret_cast<char *>(&timeout) + sizeof(timeout));
             optlen = sizeof(timeout);
 #endif
-            return translate_return_value(setsockopt(sock, level, optname_nat, val.data(), optlen));
+            const int res = translate_return_value(setsockopt(sock, level, optname_nat, val.data(), optlen));
+            if (res >= 0) {
+                if (optname == SCE_NET_SO_RCVTIMEO)
+                    sockopt_so_rcvtimeo_us.store(timeout_us, std::memory_order_release);
+                else
+                    sockopt_so_sndtimeo_us.store(timeout_us, std::memory_order_release);
+            }
+            return res;
         }
         case SCE_NET_SO_NAME:
             return SCE_NET_ERROR_EINVAL; // don't support set for name
         case SCE_NET_SO_NBIO: {
-            if (optlen != sizeof(sockopt_so_nbio))
+            if (optlen != sizeof(int))
                 return SCE_NET_ERROR_EFAULT;
-            memcpy(&sockopt_so_nbio, optval, optlen);
+            int nbio = 0;
+            memcpy(&nbio, optval, optlen);
+            sockopt_so_nbio.store(nbio, std::memory_order_release);
 #ifdef _WIN32
-            static_assert(sizeof(u_long) == sizeof(sockopt_so_nbio), "type used for ioctlsocket value does not have the expected size");
-            return translate_return_value(ioctlsocket(sock, FIONBIO, (u_long *)&sockopt_so_nbio));
+            u_long mode = static_cast<u_long>(nbio);
+            return translate_return_value(ioctlsocket(sock, FIONBIO, &mode));
 #else
-            return translate_return_value(ioctl(sock, FIONBIO, &sockopt_so_nbio));
+            return translate_return_value(ioctl(sock, FIONBIO, &nbio));
 #endif
         }
         }
@@ -389,6 +574,10 @@ int PosixSocket::set_socket_options(int level, int optname, const void *optval, 
         return 0;
 
 int PosixSocket::get_socket_options(int level, int optname, void *optval, unsigned int *optlen) {
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
     level = translate_sockopt_level(level);
     if (level == SOL_SOCKET) {
         switch (optname) {
@@ -405,7 +594,16 @@ int PosixSocket::get_socket_options(int level, int optname, void *optval, unsign
             CASE_GETSOCKOPT(SO_RCVTIMEO);
             CASE_GETSOCKOPT(SO_ERROR);
             CASE_GETSOCKOPT(SO_TYPE);
-            CASE_GETSOCKOPT_VALUE(SCE_NET_SO_NBIO, sockopt_so_nbio);
+        case SCE_NET_SO_NBIO: {
+            const int nbio = sockopt_so_nbio.load(std::memory_order_acquire);
+            if (*optlen < sizeof(nbio)) {
+                *optlen = sizeof(nbio);
+                return SCE_NET_ERROR_EFAULT;
+            }
+            *optlen = sizeof(nbio);
+            memcpy(optval, &nbio, sizeof(nbio));
+            return 0;
+        }
             CASE_GETSOCKOPT_VALUE(SCE_NET_SO_REUSEPORT, sockopt_so_reuseport);
             CASE_GETSOCKOPT_VALUE(SCE_NET_SO_ONESBCAST, sockopt_so_onesbcast);
             CASE_GETSOCKOPT_VALUE(SCE_NET_SO_USECRYPTO, sockopt_so_usecrypto);
@@ -469,57 +667,212 @@ static int socket_is_ready(int sock, bool is_read = true) {
 }
 
 int PosixSocket::recv_packet(void *buf, unsigned int len, int flags, SceNetSockaddr *from, unsigned int *fromlen) {
-    if (should_abort(abort_flags, SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION))
+    if (should_abort(abort_flags.load(std::memory_order_acquire), SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION))
         return SCE_NET_ERROR_EINTR;
 
-    int res = 0;
-#ifdef _WIN32
-    if (flags & SCE_NET_MSG_DONTWAIT) {
-        res = socket_is_ready(sock);
-        if (res <= 0)
-            return res;
-    }
-#endif
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
+    const bool nonblocking = (sockopt_so_nbio.load(std::memory_order_acquire) != 0) || ((flags & SCE_NET_MSG_DONTWAIT) != 0);
     const auto posix_flags = convertSceFlagsToPosix(sce_type, flags);
-    if (from == nullptr) {
-        res = recv(sock, reinterpret_cast<char *>(buf), len, posix_flags);
-    } else {
-        sockaddr addr{};
-        socklen_t addrlen = sizeof(addr);
-        res = recvfrom(sock, reinterpret_cast<char *>(buf), len, posix_flags, &addr, (fromlen && *fromlen <= sizeof(addr) ? reinterpret_cast<socklen_t *>(fromlen) : &addrlen));
-        if (res > 0)
-            convertPosixSockaddrToSce(&addr, from);
+
+    if (nonblocking) {
+        int res = 0;
+#ifdef _WIN32
+        if (flags & SCE_NET_MSG_DONTWAIT) {
+            res = socket_is_ready(sock);
+            if (res <= 0)
+                return res;
+        }
+#endif
+        if (from == nullptr) {
+            res = recv(sock, reinterpret_cast<char *>(buf), len, posix_flags);
+        } else {
+            sockaddr addr{};
+            socklen_t addrlen = (fromlen && *fromlen <= sizeof(addr)) ? static_cast<socklen_t>(*fromlen) : sizeof(addr);
+            res = recvfrom(sock, reinterpret_cast<char *>(buf), len, posix_flags, &addr, &addrlen);
+            if (res >= 0 && fromlen && *fromlen <= sizeof(addr))
+                *fromlen = static_cast<unsigned int>(addrlen);
+            if (res > 0)
+                convertPosixSockaddrToSce(&addr, from);
+        }
+
+        if (is_closed.load(std::memory_order_acquire))
+            return SCE_NET_ERROR_EBADF;
+        if (abort_pending(is_aborted))
+            return SCE_NET_ERROR_EINTR;
+
+        return translate_return_value(res);
     }
 
-    if (abort_pending(is_aborted))
-        return SCE_NET_ERROR_EINTR;
+    const bool is_stream = (sce_type == SCE_NET_SOCK_STREAM) || (sce_type == SCE_NET_SOCK_STREAM_P2P);
+    const bool waitall = is_stream && ((flags & SCE_NET_MSG_WAITALL) != 0) && ((flags & SCE_NET_MSG_PEEK) == 0);
+    const int timeout_us = sockopt_so_rcvtimeo_us.load(std::memory_order_acquire);
+    const bool has_timeout = timeout_us > 0;
+    const auto deadline = has_timeout
+        ? (std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us))
+        : std::chrono::steady_clock::time_point{};
 
-    return translate_return_value(res);
+    unsigned int total_read = 0;
+    for (;;) {
+        int remaining_us = 0;
+        if (has_timeout) {
+            const auto rem = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (rem <= 0)
+                return total_read > 0 ? static_cast<int>(total_read) : SCE_NET_ERROR_EWOULDBLOCK;
+            remaining_us = static_cast<int>(rem);
+        }
+
+        const int ready = wait_ready(true, remaining_us, SCE_NET_SOCKET_ABORT_FLAG_RCV_PRESERVATION);
+        if (ready <= 0)
+            return total_read > 0 ? static_cast<int>(total_read) : ready;
+
+        int call_flags = posix_flags;
+#ifndef _WIN32
+        call_flags = (call_flags & ~MSG_WAITALL) | MSG_DONTWAIT;
+#endif
+        char *dst = reinterpret_cast<char *>(buf) + total_read;
+        const unsigned int rem_len = len - total_read;
+        int res = 0;
+        if (from == nullptr) {
+            res = recv(sock, dst, rem_len, call_flags);
+        } else {
+            sockaddr addr{};
+            socklen_t addrlen = (fromlen && *fromlen <= sizeof(addr)) ? static_cast<socklen_t>(*fromlen) : sizeof(addr);
+            res = recvfrom(sock, dst, rem_len, call_flags, &addr, &addrlen);
+            if (res >= 0 && fromlen && *fromlen <= sizeof(addr))
+                *fromlen = static_cast<unsigned int>(addrlen);
+            if (res > 0)
+                convertPosixSockaddrToSce(&addr, from);
+        }
+
+        if (res < 0) {
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            const bool would_block = (err == WSAEWOULDBLOCK);
+            const bool intr = (err == WSAEINTR);
+#else
+            const int err = errno;
+            const bool would_block = (err == EAGAIN || err == EWOULDBLOCK);
+            const bool intr = (err == EINTR);
+#endif
+            if (is_closed.load(std::memory_order_acquire))
+                return SCE_NET_ERROR_EBADF;
+            if (abort_pending(is_aborted))
+                return SCE_NET_ERROR_EINTR;
+            if (would_block || intr)
+                continue;
+            return total_read > 0 ? static_cast<int>(total_read) : translate_return_value(res);
+        }
+
+        if (waitall && res > 0) {
+            total_read += static_cast<unsigned int>(res);
+            if (total_read < len)
+                continue;
+            return static_cast<int>(total_read);
+        }
+
+        return total_read > 0 ? static_cast<int>(total_read + res) : res;
+    }
 }
 
 int PosixSocket::send_packet(const void *msg, unsigned int len, int flags, const SceNetSockaddr *to, unsigned int tolen) {
-    if (should_abort(abort_flags, SCE_NET_SOCKET_ABORT_FLAG_SND_PRESERVATION))
+    if (should_abort(abort_flags.load(std::memory_order_acquire), SCE_NET_SOCKET_ABORT_FLAG_SND_PRESERVATION))
         return SCE_NET_ERROR_EINTR;
 
-    int res = 0;
-#ifdef _WIN32
-    if (flags & SCE_NET_MSG_DONTWAIT) {
-        res = socket_is_ready(sock, false);
-        if (res <= 0)
-            return res;
-    }
-#endif
+    InFlightGuard guard(*this);
+    if (!guard.active || sock == invalid_socket)
+        return SCE_NET_ERROR_EBADF;
+
+    const bool nonblocking = (sockopt_so_nbio.load(std::memory_order_acquire) != 0) || ((flags & SCE_NET_MSG_DONTWAIT) != 0);
     const auto posix_flags = convertSceFlagsToPosix(sce_type, flags);
-    if (to == nullptr) {
-        res = send(sock, reinterpret_cast<const char *>(msg), len, posix_flags);
-    } else {
-        sockaddr addr{};
-        convertSceSockaddrToPosix(to, &addr);
-        res = sendto(sock, reinterpret_cast<const char *>(msg), len, posix_flags, &addr, tolen);
+
+    if (nonblocking) {
+        int res = 0;
+#ifdef _WIN32
+        if (flags & SCE_NET_MSG_DONTWAIT) {
+            res = socket_is_ready(sock, false);
+            if (res <= 0)
+                return res;
+        }
+#endif
+        if (to == nullptr) {
+            res = send(sock, reinterpret_cast<const char *>(msg), len, posix_flags);
+        } else {
+            sockaddr addr{};
+            convertSceSockaddrToPosix(to, &addr);
+            res = sendto(sock, reinterpret_cast<const char *>(msg), len, posix_flags, &addr, tolen);
+        }
+
+        if (is_closed.load(std::memory_order_acquire))
+            return SCE_NET_ERROR_EBADF;
+        if (abort_pending(is_aborted))
+            return SCE_NET_ERROR_EINTR;
+
+        return translate_return_value(res);
     }
 
-    if (abort_pending(is_aborted))
-        return SCE_NET_ERROR_EINTR;
+    // A blocking stream send returns once everything is sent, but the host call
+    // below doesn't block: it takes what fits in the socket's buffer.
+    const bool is_stream = (sce_type == SCE_NET_SOCK_STREAM) || (sce_type == SCE_NET_SOCK_STREAM_P2P);
+    const int timeout_us = sockopt_so_sndtimeo_us.load(std::memory_order_acquire);
+    const bool has_timeout = timeout_us > 0;
+    const auto deadline = has_timeout
+        ? (std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us))
+        : std::chrono::steady_clock::time_point{};
 
-    return translate_return_value(res);
+    unsigned int total_sent = 0;
+    for (;;) {
+        int remaining_us = 0;
+        if (has_timeout) {
+            const auto rem = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (rem <= 0)
+                return total_sent > 0 ? static_cast<int>(total_sent) : SCE_NET_ERROR_EWOULDBLOCK;
+            remaining_us = static_cast<int>(rem);
+        }
+
+        const int ready = wait_ready(false, remaining_us, SCE_NET_SOCKET_ABORT_FLAG_SND_PRESERVATION);
+        if (ready <= 0)
+            return total_sent > 0 ? static_cast<int>(total_sent) : ready;
+
+        int call_flags = posix_flags;
+#ifndef _WIN32
+        call_flags |= MSG_DONTWAIT;
+#endif
+        const char *src = reinterpret_cast<const char *>(msg) + total_sent;
+        const unsigned int rem_len = len - total_sent;
+        int res = 0;
+        if (to == nullptr) {
+            res = send(sock, src, rem_len, call_flags);
+        } else {
+            sockaddr addr{};
+            convertSceSockaddrToPosix(to, &addr);
+            res = sendto(sock, src, rem_len, call_flags, &addr, tolen);
+        }
+
+        if (res < 0) {
+#ifdef _WIN32
+            const int err = WSAGetLastError();
+            const bool would_block = (err == WSAEWOULDBLOCK);
+            const bool intr = (err == WSAEINTR);
+#else
+            const int err = errno;
+            const bool would_block = (err == EAGAIN || err == EWOULDBLOCK);
+            const bool intr = (err == EINTR);
+#endif
+            if (is_closed.load(std::memory_order_acquire))
+                return SCE_NET_ERROR_EBADF;
+            if (abort_pending(is_aborted))
+                return SCE_NET_ERROR_EINTR;
+            if (would_block || intr)
+                continue;
+            return total_sent > 0 ? static_cast<int>(total_sent) : translate_return_value(res);
+        }
+
+        total_sent += static_cast<unsigned int>(res);
+        if (is_stream && res > 0 && total_sent < len)
+            continue;
+        return static_cast<int>(total_sent);
+    }
 }

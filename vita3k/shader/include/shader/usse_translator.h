@@ -180,6 +180,9 @@ private:
                 return repeat_index * 4;
             }
         }
+        // EXTERNAL repeat steps every regular (non-GPI) operand, one that maps to an
+        // internal register by one register, as BOTH does (Silent Hill: Book of
+        // Memories). From Vita3K-Plus (nckstwrt).
         if (repeat_mode == RepeatMode::EXTERNAL) {
             if (bank == RegisterBank::FPINTERNAL) {
                 return repeat_index;

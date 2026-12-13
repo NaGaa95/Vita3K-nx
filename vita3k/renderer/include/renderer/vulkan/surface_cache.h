@@ -23,6 +23,8 @@
 #include <util/containers.h>
 #include <vkutil/objects.h>
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -88,6 +90,14 @@ struct CastedTexture {
     vk::ImageView mip_view = nullptr;
 };
 
+#ifdef VITA3K_IDENTITY_MEMORY
+struct SurfaceWriteWatch {
+    std::atomic<uint64_t> active_generation{ 0 };
+    std::atomic<uint64_t> lifted_generation{ 0 };
+    std::atomic<uint64_t> written_generation{ 0 };
+};
+#endif
+
 struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     uint16_t width;
     uint16_t height;
@@ -107,6 +117,9 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     vk::Rect2D synced_rect;
     // Raised when the surface is destroyed, which drops the conversions still queued for it.
     uint32_t generation = 0;
+    // Raised each time the surface is bound for rendering, so an older readback cannot
+    // stamp its hash over a newer render.
+    uint32_t sync_generation = 0;
     int32_t written_x0 = INT32_MAX;
     int32_t written_y0 = INT32_MAX;
     int32_t written_x1 = 0;
@@ -172,6 +185,19 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     bool gpu_read_sync_only = false;
     bool gpu_read_needs_barrier = false;
 
+    // surface-sync-max-pixels: a GXM transfer or a GPU buffer read used this
+    // surface's memory, so each scene end writes it back whole from now on.
+    bool memory_read_seen = false;
+    // A scene end wrote back only part of it, or none: its guest memory is
+    // behind the GPU copy.
+    bool writeback_partial = false;
+    // The last perform_surface_sync copied only what small draws covered (a
+    // surface-sync-max-pixels scene end).
+    bool sync_rect_only = false;
+    // surface-sync-max-pixels: the frame before which a scene end does not
+    // write it back again (the game reads it now and then, not every frame).
+    uint64_t next_partial_sync_frame = 0;
+
     std::shared_ptr<bool> dirty = std::make_shared<bool>(false);
 
 #ifdef __SWITCH__
@@ -181,11 +207,21 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     uint64_t hash_checked_scene = 0;
     bool synced_hash_valid = false;
 #endif
+#ifdef VITA3K_IDENTITY_MEMORY
+    std::shared_ptr<SurfaceWriteWatch> write_watch;
+    uint64_t write_watch_gen = 0;
+    uint64_t write_watch_id = 0;
+    Address write_watch_start = 0;
+    Address write_watch_end = 0;
+    uint64_t last_write_watch_frame = 0;
+    uint8_t consecutive_write_watch_hits = 0;
+    bool write_watch_armed = false;
+#endif
 
     ColorSurfaceCacheInfo() = default;
     ~ColorSurfaceCacheInfo();
 
-    std::optional<BufferSyncRequest> get_synced_range() const;
+    std::optional<BufferSyncRequest> get_synced_range();
 };
 
 struct DepthSurfaceView {
@@ -234,6 +270,22 @@ struct TextureLookupResult {
     bool is_cast_phase_view = false;
 };
 
+// a cubemap assembled from rendered color surfaces (and static guest faces where unrendered)
+struct CubeSurfaceCacheInfo {
+    vkutil::Image texture;
+    Address base_address = 0;
+    uint32_t original_width = 0;
+    uint32_t original_height = 0;
+    vk::Format storage_format = vk::Format::eUndefined;
+    vk::Format sampled_format = vk::Format::eUndefined;
+    vk::ComponentMapping swizzle = vkutil::default_comp_mapping;
+    uint64_t last_used_scene = 0;
+    std::array<ColorSurfaceCacheInfo *, 6> face_surface{};
+    std::array<uint32_t, 6> face_generation{};
+    std::array<uint64_t, 6> face_written_scene{};
+    std::array<bool, 6> static_loaded{};
+};
+
 // result when trying to retrieve a surface from the surface cache
 struct SurfaceRetrieveResult {
     vk::ImageView view;
@@ -258,6 +310,9 @@ private:
 
     // only have 64 color surfaces and 64 depth surfaces allocated at most at a given time
     static constexpr uint32_t max_surfaces_allowed = 64;
+    static constexpr uint32_t max_cube_surfaces = 8;
+
+    std::vector<CubeSurfaceCacheInfo> cube_surfaces;
 
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
     // last frame the surface of an address was drawn in, as games use the same memory for several surfaces
@@ -265,6 +320,15 @@ private:
 
     // Fills a new image, in the transfer layout, with what the game wrote itself to the memory of the surface
     bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, vk::CommandBuffer cmd_buffer);
+#ifdef __SWITCH__
+    bool check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, uint64_t scene_timestamp);
+#endif
+#ifdef VITA3K_IDENTITY_MEMORY
+    bool write_watch_enabled = false;
+    void arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info);
+    bool consume_write_watch(ColorSurfaceCacheInfo &info);
+    void disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem = nullptr);
+#endif
 
     std::map<Address, DepthStencilSurfaceCacheInfo *> depth_address_lookup;
     std::map<Address, DepthStencilSurfaceCacheInfo *> stencil_address_lookup;
@@ -341,6 +405,7 @@ public:
 
     SurfaceRetrieveResult retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color);
     std::optional<TextureLookupResult> retrieve_color_surface_as_texture(const SceGxmTexture &texture, const SceGxmColorBaseFormat base_format, TextureViewport *texture_viewport, bool base_level_only, bool allow_raw_bits = false);
+    std::optional<TextureLookupResult> retrieve_color_surface_as_cube_texture(const SceGxmTexture &texture, SceGxmColorBaseFormat base_format);
 
     SurfaceRetrieveResult retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height);
     bool begin_ds_scene_depth_check(const SceGxmDepthStencilSurface &depth_stencil, bool this_scene_stores, Address scene_color_addr);
@@ -387,12 +452,25 @@ public:
     // way into a render target rather than at its base.
     std::map<Address, ColorSurfaceCacheInfo *>::iterator find_color_surface_containing(Address address, uint32_t size);
     bool sync_surface_for_gpu_read(Address address, uint32_t size);
+    bool last_written_surface_read_by_gpu() const {
+        return last_written_surface && last_written_surface->gpu_read_needs_barrier;
+    }
+    // surface-sync-max-pixels diagnostics: a texture about to be uploaded from
+    // guest memory; logs it once if it lies in a target scene ends leave partly
+    // on the GPU.
+    void note_texture_memory_read(const SceGxmTexture &texture);
 
-    // If non-null, the return value must be sent as a PostSurfaceSyncRequest
-    ColorSurfaceCacheInfo *perform_surface_sync();
+    // If non-null, the return value must be sent as a PostSurfaceSyncRequest.
+    // scene_end: the scene that drew the current color surface is ending
+    // (surface-sync-max-pixels applies).
+    ColorSurfaceCacheInfo *perform_surface_sync(bool scene_end = false);
 
     // Called after the render has been done
     void perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request);
+#ifdef __SWITCH__
+    void perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request, const uint8_t *source);
+    void record_buffer_sync_hash(const MemState &mem, const BufferSyncRequest &request);
+#endif
 
     // destroy all framebuffers associated with render_target
     // (meaning their color or depth-stencil surface is not backed by memory)
@@ -401,6 +479,8 @@ public:
     // Return the image along with the viewport to be displayed on the screen
     // Viewport should already have its fields width and height filled
     vk::ImageView sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t pitch, Viewport &viewport);
+    // For the log: why a displayed frame is not one of the color surfaces (the nearest ones).
+    std::string describe_presentation_miss(Ptr<const void> address, uint32_t pitch) const;
 
     // Dump an rgba8 frame with the given properties to the returned vector
     // if this function fails, the vector will be empty
@@ -413,5 +493,11 @@ public:
     void clear_surfaces_changed() {
         cpu_surfaces_changed.clear();
     }
+
+#ifdef VITA3K_IDENTITY_MEMORY
+    void set_write_watch_enabled(bool enabled) {
+        write_watch_enabled = enabled;
+    }
+#endif
 };
 } // namespace renderer::vulkan

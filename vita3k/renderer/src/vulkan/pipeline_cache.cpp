@@ -25,6 +25,7 @@
 #include <gxm/functions.h>
 #include <gxm/types.h>
 #include <renderer/shaders.h>
+#include <shader/gxp_parser.h>
 #include <shader/spirv_recompiler.h>
 
 #include <util/fs.h>
@@ -60,6 +61,7 @@ constexpr size_t record_pipeline_len = offsetof(GxmRecordState, vertex_streams);
 
 // The pipeline's key: the record without the fields its creation never reads, so
 // draws that differ only there share one pipeline instead of compiling another.
+// From Vita3K-Plus (nckstwrt).
 static uint64_t hash_pipeline_record(const GxmRecordState &record) {
     alignas(8) uint8_t block[record_pipeline_len];
     memcpy(block, &record, record_pipeline_len);
@@ -74,6 +76,9 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
     zero(record.back_side_fragment_program_mode);
     if (record.two_sided != SCE_GXM_TWO_SIDED_ENABLED)
         zero(record.back_stencil_state_op);
+    zero(record.viewport_flat);
+    if (record.viewport_flat)
+        zero(record.cull_mode);
     return XXH3_64bits(block, record_pipeline_len);
 }
 
@@ -438,7 +443,7 @@ constexpr uint32_t pipeline_cache_magic = 0xBEEF4321;
 
 void PipelineCache::read_pipeline_cache() {
     const std::string pipeline_cache_name = fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
-    const fs::path path = state.shaders_path / pipeline_cache_name;
+    const fs::path path = renderer::list_to_read(state.shaders_path / pipeline_cache_name);
 
     std::ifstream pipeline_cache_file(path, std::ios::in | std::ios::binary);
     if (!pipeline_cache_file.is_open())
@@ -523,11 +528,13 @@ void PipelineCache::start_background_save() {
         save_thread = std::thread([this] { saver_thread(); });
 }
 
-void PipelineCache::queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv) {
+void PipelineCache::queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv, const SceGxmProgram &program) {
+    std::vector<uint32_t> program_copy((program.size + sizeof(uint32_t) - 1) / sizeof(uint32_t));
+    memcpy(program_copy.data(), &program, program.size);
     {
         const std::lock_guard<std::mutex> lock(save_mutex);
         pending_spirv_size += spirv.size() * sizeof(uint32_t);
-        pending_shaders.emplace_back(std::move(path), std::move(spirv));
+        pending_shaders.emplace_back(std::move(path), std::move(spirv), std::move(program_copy));
         start_background_save();
         if (pending_spirv_size < max_pending_spirv_size)
             return;
@@ -551,8 +558,8 @@ void PipelineCache::saver_thread() {
         pending_spirv_size = 0;
         const auto keys = std::exchange(save_request, std::nullopt);
         lock.unlock();
-        for (const auto &[path, spirv] : shaders_to_write)
-            renderer::save_shader_spirv(path, spirv);
+        for (const PendingShader &shader : shaders_to_write)
+            renderer::save_shader_spirv(shader.path, shader.spirv, *reinterpret_cast<const SceGxmProgram *>(shader.program.data()));
         if (keys)
             write_pipeline_cache(*keys);
         else
@@ -585,6 +592,13 @@ void PipelineCache::write_pipeline_cache(const std::vector<uint64_t> &keys) {
             hashes = state.shaders_cache_hashs;
         }
         renderer::save_shaders_cache_hashs(state, hashes);
+        if (state.prepared_shaders_changed.exchange(false, std::memory_order_acq_rel) && !state.prepare_signature.empty()) {
+            std::lock_guard lock(shaders_mutex);
+            if (state.prepare_cut_short)
+                renderer::save_prepared_checkpoint(state, state.prepare_signature, { state.prepared_shaders.begin(), state.prepared_shaders.end() });
+            else
+                renderer::save_prepared_shaders(state, state.prepare_signature);
+        }
 
         const auto data = state.device.getPipelineCacheData(pipeline_cache);
         if (!data.empty()) {
@@ -600,11 +614,7 @@ void PipelineCache::write_pipeline_cache(const std::vector<uint64_t> &keys) {
             for (const uint64_t hash : keys)
                 append(hash);
 
-            std::ofstream file(path, std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char *>(header.data()), header.size());
-            file.write(reinterpret_cast<const char *>(data.data()), data.size());
-            file.close();
-            if (file.fail())
+            if (!renderer::replace_file(path, { { header.data(), header.size() }, { data.data(), data.size() } }))
                 LOG_WARN("Failed to write pipeline cache {}", path);
             else
                 LOG_INFO("Pipeline cache saved");
@@ -743,6 +753,56 @@ static const vk::SpecializationMapEntry vert_spec_entry{ .constantID = shader::R
 static constexpr uint32_t vert_spec_data = 1;
 static const vk::SpecializationInfo vert_register_block_info{ .mapEntryCount = 1, .pMapEntries = &vert_spec_entry, .dataSize = sizeof(vert_spec_data), .pData = &vert_spec_data };
 
+// prepare_shader translates a program before any draw, taking every texture as 8-bit
+// colour, the target as 8-bit colour and no mask update. Where a draw differs in what
+// the translation depends on (the component type and count of each texture it
+// samples, the mask update, the target's format where storage images need one), the
+// prepared translation is not that draw's: it gets its own.
+static bool prepared_translation_fits(const SceGxmProgram &program, const shader::Hints &hints, bool maskupdate,
+    const FeatureState &features, std::string &why) {
+    if (maskupdate) {
+        why = "a mask update";
+        return false;
+    }
+    if (!features.support_unknown_format
+        && gxm::get_base_format(hints.color_format) != gxm::get_base_format(SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR)) {
+        why = fmt::format("colour format 0x{:X}", static_cast<uint32_t>(hints.color_format));
+        return false;
+    }
+    const auto assumed_type = shader::get_texture_component_type(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    const auto assumed_count = shader::get_texture_component_count(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    for (const auto &sampler : shader::get_program_input(program).samplers) {
+        if (sampler.index >= SCE_GXM_MAX_TEXTURE_UNITS)
+            continue;
+        const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[sampler.index] : hints.vertex_textures[sampler.index];
+        if (shader::get_texture_component_type(format) != assumed_type || shader::get_texture_component_count(format) != assumed_count) {
+            why = fmt::format("texture {} in format 0x{:X}", sampler.index, static_cast<uint32_t>(format));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Starts the names of the translations: the shader version and how halves are translated.
+static std::string get_shader_version(const FeatureState &features) {
+    return fmt::format("vk{}-{}", shader::CURRENT_VERSION, features.keep_unrounded_halves ? "unrounded" : features.force_full_precision ? "fp1" : "fp0");
+}
+
+bool PipelineCache::is_listed(const Sha256Hash &hash) {
+    const auto &list = state.shaders_cache_hashs;
+    // Made again when the list was replaced or moved, else brought up to its end.
+    if (listed_from != static_cast<const void *>(list.data()) || listed_count > list.size()) {
+        listed_hashes.clear();
+        listed_count = 0;
+        listed_from = list.data();
+    }
+    for (; listed_count < list.size(); ++listed_count) {
+        listed_hashes.insert(list[listed_count].frag);
+        listed_hashes.insert(list[listed_count].vert);
+    }
+    return listed_hashes.contains(hash);
+}
+
 vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints *hints, bool maskupdate) {
     const bool masked_fetch = program && program->get_type() == SceGxmProgramType::Fragment
         && hints && hints->masked_framebuffer_fetch;
@@ -760,12 +820,28 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
 
     vk::ShaderModule module;
     try {
-        const std::string shader_version = fmt::format("vk{}-{}", shader::CURRENT_VERSION, state.features.keep_unrounded_halves ? "unrounded" : state.features.force_full_precision ? "fp1" : "fp0");
+        const std::string shader_version = get_shader_version(state.features);
         const auto shader_path = state.shaders_path / fmt::format("{}-{}.spv", shader_version, hex_string(hash));
-        bool listed;
+        bool listed, prepared;
         {
             std::lock_guard lock(shaders_mutex);
-            listed = std::ranges::any_of(state.shaders_cache_hashs, [&](const ShadersHash &cached) { return cached.frag == hash || cached.vert == hash; });
+            prepared = state.prepared_shaders.contains(hash);
+            listed = prepared || is_listed(hash);
+        }
+        std::string why;
+        if (prepared && !masked_fetch && program && hints && !prepared_translation_fits(*program, *hints, maskupdate, state.features, why)) {
+            // Translated again below from this draw's own hints, over the prepared file,
+            // and no longer counted as prepared, so the next run reads this translation.
+            listed = false;
+            {
+                std::lock_guard lock(shaders_mutex);
+                state.prepared_shaders.erase(hash);
+            }
+            state.prepared_shaders_changed.store(true, std::memory_order_release);
+            static std::atomic<int> logged{ 0 };
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+                LOG_INFO("Shader preparation: {} {} is used with {}, so it is translated for that draw", program->is_fragment() ? "fragment shader" : "vertex shader",
+                    hex_string(hash).substr(0, 16), why);
         }
         auto source = !masked_fetch && listed ? renderer::pre_load_shader_spirv(shader_path) : shader::usse::SpirvCode{};
         const bool needs_translation = source.empty() && program;
@@ -788,13 +864,11 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
             throw std::runtime_error("Shader translation produced no module");
         // the next run then reads it instead of translating it again
         if (needs_translation && !masked_fetch)
-            queue_shader_write(shader_path, std::move(source));
+            queue_shader_write(shader_path, std::move(source), *program);
 
         {
             std::lock_guard lock(shaders_mutex);
-            if (!masked_fetch && program && module && std::none_of(state.shaders_cache_hashs.begin(), state.shaders_cache_hashs.end(), [&](const ShadersHash &cached) {
-                    return cached.frag == hash || cached.vert == hash;
-                })) {
+            if (!masked_fetch && program && module && !is_listed(hash)) {
                 const Sha256Hash empty_hash{};
                 if (program->get_type() == SceGxmProgramType::Vertex)
                     state.shaders_cache_hashs.push_back({ hash, empty_hash });
@@ -1056,7 +1130,7 @@ static std::shared_ptr<const VertexInputLayout> make_vertex_input_layout(const P
         SceGxmAttributeFormat attribute_format = attribute.format;
         shader::usse::AttributeInformation info = vkvert->attribute_infos.at(attribute.regIndex);
 
-        uint8_t component_count = attribute.componentCount;
+        uint32_t component_count = attribute.componentCount;
         uint32_t source_size = component_count * gxm::attribute_format_size(attribute_format);
         // these 2 values are only used when a matrix is used as a vertex attribute
         // this is only supported for regformated attribute for now
@@ -1253,7 +1327,6 @@ void PipelineCache::compiler_thread(MemState &mem, [[maybe_unused]] const size_t
         if (pipeline) {
             const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             next_pipeline_cache_save.store(time_s + pipeline_cache_save_delay, std::memory_order_relaxed);
-            state.shaders_count_compiled.fetch_add(1, std::memory_order_relaxed);
         }
 #ifdef __SWITCH__
         heap.trim(pipeline_compile_queue.size_approx() == 0);
@@ -1316,7 +1389,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     const vk::PipelineRasterizationStateCreateInfo rasterizer{
         .depthClampEnable = state.features.support_clip_distance ? VK_TRUE : VK_FALSE,
         .polygonMode = translate_polygon_mode(record.front_polygon_mode),
-        .cullMode = translate_cull_mode(record.cull_mode),
+        .cullMode = translate_cull_mode(record.viewport_flat ? SCE_GXM_CULL_NONE : record.cull_mode),
         // front face is always counter clockwise
         .frontFace = vk::FrontFace::eCounterClockwise,
         .depthBiasEnable = !maskupdate,
@@ -1335,6 +1408,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
         .stencilTestEnable = !maskupdate,
         // GXM gives its front two-sided state to clockwise triangles, which are
         // Vulkan's back faces here (frontFace is counter-clockwise).
+        // From Vita3K-Plus (nckstwrt), for God of War's shadows.
         .front = convert_op_state(two_sided ? record.back_stencil_state_op : record.front_stencil_state_op),
         .back = convert_op_state(record.front_stencil_state_op)
     };
@@ -1412,6 +1486,11 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
         .subpass = 0
     };
 
+    vk::PipelineCreationFeedback feedback{};
+    vk::PipelineCreationFeedbackCreateInfo feedback_info{ .pPipelineCreationFeedback = &feedback };
+    if (state.support_pipeline_creation_feedback)
+        pipeline_info.pNext = &feedback_info;
+
     const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
     if (cache_only && result.result == vk::Result::ePipelineCompileRequiredEXT)
         return nullptr;
@@ -1419,6 +1498,14 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
         LOG_ERROR("Failed to create pipeline: {}", vk::to_string(result.result));
         return nullptr;
     }
+
+    // The "pipelines compiled" count: only what the pipeline cache did not have
+    // (without the feedback, every pipeline made in this run).
+    const bool from_cache = state.support_pipeline_creation_feedback
+        && (feedback.flags & vk::PipelineCreationFeedbackFlagBits::eValid)
+        && (feedback.flags & vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit);
+    if (!cache_only && !from_cache)
+        state.shaders_count_compiled.fetch_add(1, std::memory_order_relaxed);
 
     return result.value;
 } catch (const std::exception &error) {
@@ -1572,8 +1659,6 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         if (result) {
             const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             next_pipeline_cache_save.store(time_s + pipeline_cache_save_delay, std::memory_order_relaxed);
-            if (!already_in_cache)
-                state.shaders_count_compiled.fetch_add(1, std::memory_order_relaxed);
         }
 
         entry.pipeline.store(result, std::memory_order_release);
@@ -1585,5 +1670,52 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
 
 vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash) {
     return load_shader_module(hash);
+}
+
+bool PipelineCache::prepare_shader(const SceGxmProgram &program) {
+    // Only programs whose translation the GXP alone decides (see fragment_shader_key and
+    // vertex_shader_key); a draw's own key would differ for the rest.
+    if (program.is_fragment() && program.is_native_color())
+        return false;
+    if (program.is_vertex()) {
+        shader::usse::AttributeInformationMap attributes;
+        shader::usse::get_attribute_informations(program, attributes);
+        if ((attributes.empty() && program.primary_reg_count != 0)
+            || (gxp::get_vertex_outputs(program) & SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE)
+            || !state.features.support_scaled_attribute_formats || !state.features.support_rgb_attributes)
+            return false;
+    }
+
+    const Sha256Hash hash = sha256(&program, program.size);
+    const std::string shader_version = get_shader_version(state.features);
+    {
+        std::lock_guard lock(shaders_mutex);
+        if (state.prepared_shaders.contains(hash))
+            return true;
+    }
+    const bool listed = [&] {
+        std::lock_guard lock(shaders_mutex);
+        return is_listed(hash);
+    }();
+    if (!listed || !renderer::shader_cache_has(state.shaders_path / fmt::format("{}-{}.spv", shader_version, hex_string(hash)))) {
+        static const std::vector<SceGxmVertexAttribute> no_attributes;
+        shader::Hints hints{};
+        hints.attributes = &no_attributes;
+        hints.color_format = SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+        std::fill_n(hints.vertex_textures, SCE_GXM_MAX_TEXTURE_UNITS, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+        std::fill_n(hints.fragment_textures, SCE_GXM_MAX_TEXTURE_UNITS, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+        const auto spirv = load_spirv_shader(program, hash, state.features, true, hints, false, state.shaders_path, state.shaders_log_path,
+            shader_version, true, false, false);
+        if (spirv.empty())
+            return false;
+    }
+    std::lock_guard lock(shaders_mutex);
+    state.prepared_shaders.insert(hash);
+    return true;
+}
+
+std::vector<Sha256Hash> PipelineCache::prepared_shaders_copy() {
+    std::lock_guard lock(shaders_mutex);
+    return { state.prepared_shaders.begin(), state.prepared_shaders.end() };
 }
 } // namespace renderer::vulkan

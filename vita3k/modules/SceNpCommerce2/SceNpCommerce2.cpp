@@ -48,7 +48,8 @@ EXPORT(int, sceNpCommerce2CreateSessionCreateReq) {
 }
 
 EXPORT(int, sceNpCommerce2CreateSessionGetResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2CreateSessionStart) {
@@ -81,55 +82,68 @@ EXPORT(int, sceNpCommerce2GetCategoryContentsCreateReq) {
 }
 
 EXPORT(int, sceNpCommerce2GetCategoryContentsGetResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetCategoryContentsStart) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetCategoryInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetCategoryInfoFromContentInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetContentInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetContentRatingDescriptor) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetContentRatingInfoFromCategoryInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetContentRatingInfoFromGameProductInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetGameProductInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetGameProductInfoFromContentInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetGameProductInfoFromGetProductInfoListResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetGameSkuInfoFromGameProductInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetPrice) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoCreateReq) {
@@ -137,7 +151,8 @@ EXPORT(int, sceNpCommerce2GetProductInfoCreateReq) {
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoGetResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoListCreateReq) {
@@ -145,19 +160,23 @@ EXPORT(int, sceNpCommerce2GetProductInfoListCreateReq) {
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoListGetResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoListStart) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetProductInfoStart) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetSessionInfo) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2GetShortfallOfLibhttpPool) {
@@ -177,15 +196,18 @@ EXPORT(int, sceNpCommerce2Init) {
 }
 
 EXPORT(int, sceNpCommerce2InitGetCategoryContentsResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2InitGetProductInfoListResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2InitGetProductInfoResult) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2ShowPsStoreIcon) {
@@ -193,7 +215,8 @@ EXPORT(int, sceNpCommerce2ShowPsStoreIcon) {
 }
 
 EXPORT(int, sceNpCommerce2StartEmptyStoreCheck) {
-    return UNIMPLEMENTED();
+    STUBBED("No PSN store available");
+    return RET_ERROR(SCE_NP_ERROR_SIGNED_OUT);
 }
 
 EXPORT(int, sceNpCommerce2StopEmptyStoreCheck) {

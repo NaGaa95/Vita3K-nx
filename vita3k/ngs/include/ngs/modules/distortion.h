@@ -41,6 +41,7 @@ struct DistortionLogicalState : public ModuleLogicalState {
 
 struct DistortionModule : public Module {
 public:
+    static bool is_active(const MemState &mem, ModuleData &data);
     bool process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) override;
     uint32_t module_id() const override { return 0x5CE2; }
     std::unique_ptr<ModuleLogicalState> create_logical_state() const override { return std::make_unique<DistortionLogicalState>(); }

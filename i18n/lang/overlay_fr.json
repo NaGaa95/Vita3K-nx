@@ -97,5 +97,11 @@
   },
   "overlay.trophy_earned": {
     "message": "Vous avez obtenu un trophée !"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Maintenir pour jouer maintenant"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Maintenir pour revenir"
   }
 }

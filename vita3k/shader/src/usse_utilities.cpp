@@ -500,7 +500,7 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
 
     if (features.saturate_f16) {
         // Saturate rather than overflow to Inf (the Vita's F16 stores do; MotoGP 14's
-        // bike was black). NaN stays NaN.
+        // bike was black). NaN stays NaN. From Vita3K-Plus (nckstwrt).
         const spv::Id half_max = b.makeFloatConstant(65504.0f);
         const spv::Id half_min = b.makeFloatConstant(-65504.0f);
         const spv::Id saturated = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450FClamp,

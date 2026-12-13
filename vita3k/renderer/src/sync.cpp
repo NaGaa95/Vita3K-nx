@@ -32,6 +32,7 @@
 #endif
 
 #include <renderer/functions.h>
+#include <util/switch_thread.h>
 #include <util/tracy.h>
 
 namespace renderer {
@@ -159,19 +160,28 @@ COMMAND(handle_set_screen_filter) {
 
 COMMAND(new_frame) {
     TRACY_FUNC_COMMANDS(new_frame);
+    renderer::Context *active_context = helper.pop<renderer::Context *>();
+    const uint64_t frame_id = helper.pop<uint64_t>();
     if (renderer.current_backend == Backend::Vulkan) {
-        renderer::Context *active_context = helper.pop<renderer::Context *>();
+        auto &vk_state = static_cast<vulkan::VKState &>(renderer);
+        if (features.enable_memory_mapping)
+            vk_state.request_queue.push(vulkan::DisplayFrameDoneRequest{ frame_id });
+        else
+            renderer.mark_display_frame_done(frame_id);
         if (active_context) {
             vulkan::new_frame(*reinterpret_cast<vulkan::VKContext *>(active_context));
         }
-    }
 #ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D) {
-        renderer::Context *active_context = helper.pop<renderer::Context *>();
+    } else if (renderer.current_backend == Backend::Deko3D) {
+        auto &dk_state = static_cast<deko3d::DKState &>(renderer);
+        dk_state.request_queue.push(deko3d::DisplayFrameDoneRequest{ frame_id });
         if (active_context)
             deko3d::new_frame(*static_cast<deko3d::DKContext *>(active_context));
-    }
 #endif
+    } else {
+        renderer.mark_display_frame_done(frame_id);
+    }
+    renderer.mark_consumed_display_frame(frame_id);
 }
 
 // Client side function
@@ -255,12 +265,49 @@ uint64_t wait_gpu_event(const uint64_t seen, const std::chrono::milliseconds tim
     return gpu_event_count;
 }
 
+#ifdef __SWITCH__
+// For the performance log (take_present_stats): command lists submitted, how
+// long submitters waited for room, and the most that were queued at once.
+std::atomic<uint32_t> g_command_lists{ 0 };
+std::atomic<uint64_t> g_submit_wait_us{ 0 };
+std::atomic<uint32_t> g_max_queued{ 0 };
+#endif
+
 void submit_command_list(State &state, renderer::Context *context, CommandList &command_list) {
 #ifdef __SWITCH__
     if (context)
         context->clear_emission_dedup();
 #endif
+    if (context && &command_list == &context->command_list) {
+        for (UniformRing &ring : context->uniform_rings)
+            ring.submitted = ring.marked;
+    }
     command_list.context = context;
+#ifdef VITA3K_SWITCH32
+    // Room for one and a half frames (half of that with switch-low-latency). Jak 2 has over 40 scenes a frame: with room
+    // for 16, the game and the render thread worked in turns.
+    const uint32_t lists = ++state.frame_command_lists;
+    if (command_list.first && command_list.first->opcode == CommandOpcode::NewFrame) {
+        state.frame_command_lists = 0;
+        state.command_buffer_queue.set_max_pending(std::max(state.min_pending_lists, lists * state.min_pending_lists * 3 / 32));
+    }
+#endif
+#ifdef __SWITCH__
+    const auto start = std::chrono::steady_clock::now();
+    switch_trace(SwitchTrace::GameQueueFullBegin);
     state.command_buffer_queue.push(std::move(command_list));
+    switch_trace(SwitchTrace::GameQueueFullEnd);
+    g_submit_wait_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                                         .count()),
+        std::memory_order_relaxed);
+    g_command_lists.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t queued = static_cast<uint32_t>(state.command_buffer_queue.size());
+    uint32_t most = g_max_queued.load(std::memory_order_relaxed);
+    while (queued > most && !g_max_queued.compare_exchange_weak(most, queued, std::memory_order_relaxed)) {
+    }
+#else
+    state.command_buffer_queue.push(std::move(command_list));
+#endif
 }
 } // namespace renderer

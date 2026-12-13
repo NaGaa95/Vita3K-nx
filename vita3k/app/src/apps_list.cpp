@@ -645,6 +645,11 @@ void delete_app(EmuEnvState &emuenv, const std::string &app_path) {
         const auto shader_cache{ emuenv.cache_path / "shaders" / title_id };
         if (fs::exists(shader_cache))
             fs::remove_all(shader_cache);
+#ifdef VITA3K_SWITCH32
+        const auto shader_cache_deko3d{ emuenv.cache_path / "shaders-deko3d" / title_id };
+        if (fs::exists(shader_cache_deko3d))
+            fs::remove_all(shader_cache_deko3d);
+#endif
 #ifdef __SWITCH2__
         const auto shader_cache_nx2{ emuenv.cache_path / "shaders-nx2" / app_entry.title_id };
         if (fs::exists(shader_cache_nx2))

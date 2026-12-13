@@ -131,12 +131,8 @@ static int one_channel_color_source(const TranslationState &state) {
     return gxm::one_channel_source_component(state.hints->color_format);
 }
 
-// Framebuffer reads and final color writes can use different register encodings.
-static SceGxmParameterType get_fragment_output_type(const SceGxmProgram &program, const TranslationState &state, const bool output) {
-    if (!program.is_native_color() || (output ? state.native_output_declared : state.native_input_declared))
-        return program.get_fragment_output_type();
-
-    switch (state.hints->output_register_format) {
+SceGxmParameterType get_native_output_type(const SceGxmProgram &program, const SceGxmOutputRegisterFormat format) {
+    switch (format) {
     case SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4:
         return SCE_GXM_PARAMETER_TYPE_U8;
     case SCE_GXM_OUTPUT_REGISTER_FORMAT_CHAR4:
@@ -154,6 +150,13 @@ static SceGxmParameterType get_fragment_output_type(const SceGxmProgram &program
     default:
         return program.get_fragment_output_type();
     }
+}
+
+// Framebuffer reads and final color writes can use different register encodings.
+static SceGxmParameterType get_fragment_output_type(const SceGxmProgram &program, const TranslationState &state, const bool output) {
+    if (!program.is_native_color() || (output ? state.native_output_declared : state.native_input_declared))
+        return program.get_fragment_output_type();
+    return get_native_output_type(program, state.hints->output_register_format);
 }
 
 static spv::Id one_channel_surface_to_shader_color(spv::Builder &b, const spv::Id color, const int component) {
@@ -1352,7 +1355,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
     if (program_type == SceGxmProgramType::Vertex) {
         // Create the default reg uniform buffer
-        std::vector<spv::Id> uniform_composition = { v4, f32, f32, f32, f32, f32, f32 };
+        std::vector<spv::Id> uniform_composition(VERT_UNIFORM_far_clip + 1, f32);
+        uniform_composition[VERT_UNIFORM_viewport_flip] = v4;
         if (uniform_buffer_count > 0) {
             uniform_composition.push_back(buffer_addresses_type);
             uniform_composition.push_back(buffer_bounds_type);
@@ -1379,6 +1383,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_VERT_UNIFORM_MEMBER(z_offset);
         ADD_VERT_UNIFORM_MEMBER(z_scale);
         ADD_VERT_UNIFORM_MEMBER(point_scale);
+        ADD_VERT_UNIFORM_MEMBER(far_clip);
 
 #undef ADD_VERT_UNIFORM_MEMBER
 #define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                                             \
@@ -2131,7 +2136,12 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         translate_state.interfaces.push_back(out);
         b.addDecoration(out, spv::DecorationLocation, 0);
 
-        if (registers_are_raw_f16(program, color_val_operand.type)) {
+        // One Piece writes two packed words to a native half4 target with a UCHAR4
+        // register format. Expanding the first word to four halves loses the second
+        // word and corrupts the alpha byte when the game samples the words as RGBA8.
+        const bool packed_words = color_val_operand.type == DataType::UINT8 && program.is_native_color()
+            && program.get_fragment_output_type() == SCE_GXM_PARAMETER_TYPE_F16 && program.get_fragment_output_component_count() == 4;
+        if (packed_words || registers_are_raw_f16(program, color_val_operand.type)) {
             color_val_operand.type = DataType::UINT16;
             color = utils::load(b, parameters, utils, features, color_val_operand, 0xF, reg_off);
         } else {
@@ -2239,18 +2249,19 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
     o_op.num = 0;
     o_op.swizzle = SWIZZLE_CHANNEL_4_DEFAULT;
 
-    // gl_ClipDistance holds the two eye-plane guards first, then the planes the program declares.
+    // gl_ClipDistance holds the two eye-plane guards and the far-plane guard first, then the
+    // planes the program declares.
     // The guards come from the position output, so without one there is nothing to guard.
     const bool emit_eye_clip = translation_state.is_vulkan && features.support_clip_distance
         && (vertex_outputs & SCE_GXM_VERTEX_PROGRAM_OUTPUT_POSITION);
-    const uint32_t eye_clip_count = emit_eye_clip ? 2 : 0;
+    const uint32_t eye_clip_count = emit_eye_clip ? 3 : 0;
     uint32_t gxm_clip_count = 0;
     if (translation_state.is_vulkan && features.support_gxm_clip_planes) {
         for (uint32_t i = 0; i < 8; i++) {
             if (vertex_outputs & (SCE_GXM_VERTEX_PROGRAM_OUTPUT_CLIP0 << i))
                 gxm_clip_count++;
         }
-        // Vulkan guarantees eight clip distances and the guards already claim two of them.
+        // Vulkan guarantees eight clip distances and the guards already claim three of them.
         if (eye_clip_count + gxm_clip_count > 8) {
             LOG_WARN("Vertex program declares {} clip planes, only {} can be translated", gxm_clip_count, 8 - eye_clip_count);
             gxm_clip_count = 8 - eye_clip_count;
@@ -2304,6 +2315,7 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                 b.addDecoration(out_var, spv::DecorationBuiltIn, spv::BuiltInPosition);
                 // Every pipeline must compute the same position from the same inputs
                 // (passes that redraw geometry with depth EQUAL, decals).
+                // From Vita3K-Plus (nckstwrt).
                 b.addDecoration(out_var, spv::DecorationInvariant);
 
                 // Transform screen space coordinate to ndc when viewport is disabled.
@@ -2421,6 +2433,23 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                     const spv::Id on_eye_plane = b.createBinOp(spv::OpLogicalAnd, bool_type, b.createBinOp(spv::OpFOrdEqual, bool_type, clip_w, zero), b.createUnaryOp(spv::OpLogicalNot, bool_type, pred));
                     b.createStore(b.createTriOp(spv::OpSelect, f32, on_eye_plane, b.makeFloatConstant(-std::numeric_limits<float>::min()), clip_w), clip_dist0_ref);
                     b.createStore(b.createBinOp(spv::OpFAdd, f32, clip_z, clip_w), clip_dist1_ref);
+
+                    // [2] beyond the far plane, only for draws whose depth test would fail it
+                    // on a Vita (Vulkan's depth clamp lets them tie at 1.0 and pass: Gundam
+                    // Breaker 3's tunnel). Host rounding can push geometry placed exactly on
+                    // the far plane a ULP or two past it, hence the tolerance.
+                    // From Vita3K-Plus (nckstwrt).
+                    constexpr float far_plane_tolerance = 1e-5f;
+                    const spv::Id clip_dist2_ref = utils::create_access_chain(b, spv::StorageClassOutput, clip_var, { b.makeIntConstant(2) });
+                    spv::Id far_distance = b.makeFloatConstant(1.0f);
+                    if (translation_state.render_info_id != spv::NoResult) {
+                        const spv::Id far_clip_ref = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(VERT_UNIFORM_far_clip) });
+                        const spv::Id far_clip = b.createLoad(far_clip_ref, spv::NoPrecision);
+                        const spv::Id tolerant_w = b.createBinOp(spv::OpFMul, f32, clip_w, b.makeFloatConstant(1.0f + far_plane_tolerance));
+                        const spv::Id beyond_far = b.createBinOp(spv::OpFSub, f32, tolerant_w, clip_z);
+                        far_distance = b.createBuiltinCall(f32, utils.std_builtins, GLSLstd450FMix, { far_distance, beyond_far, far_clip });
+                    }
+                    b.createStore(far_distance, clip_dist2_ref);
                 }
             } else if (vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE) {
                 b.addDecoration(out_var, spv::DecorationBuiltIn, spv::BuiltInPointSize);
@@ -2865,6 +2894,17 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
 
     Deko3DBufferLayout layout;
     uint32_t total_size = 0;
+    bool has_memory_buffer = false;
+    const bool has_buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
+    uint16_t memory_buffer_mask = 0;
+    if (program.uniform_buffer_count > 0) {
+        const SceGxmUniformBufferInfo *buffer_infos = program.uniform_buffer();
+        for (uint32_t i = 0; i < program.uniform_buffer_count; i++) {
+            const uint16_t reside = buffer_infos[i].reside_buffer;
+            if (reside < SCE_GXM_REAL_MAX_UNIFORM_BUFFER)
+                memory_buffer_mask |= static_cast<uint16_t>(1u << get_host_buffer_index(reside));
+        }
+    }
     const auto program_input = get_program_input(program);
     for (const auto &buffer : program_input.uniform_buffers) {
         if (buffer.index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER || buffer.size == 0)
@@ -2873,15 +2913,28 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
         const uint32_t host_index = get_host_buffer_index(buffer.index);
         layout.storage_count = std::max(layout.storage_count, host_index + 1);
         total_size += (buffer.size + 3) / 4 * 16;
-        if (buffer.reg_block_size > 0 && buffer.reg_start_offset < REG_SA_COUNT)
-            layout.block_sizes[host_index] = std::min<uint32_t>(buffer.reg_block_size, REG_SA_COUNT - buffer.reg_start_offset) * 4;
+        uint32_t in_registers = 0;
+        if (buffer.reg_block_size > 0 && buffer.reg_start_offset < REG_SA_COUNT) {
+            in_registers = std::min<uint32_t>(buffer.reg_block_size, REG_SA_COUNT - buffer.reg_start_offset);
+            layout.block_sizes[host_index] = in_registers * 4;
+        }
+        // Uniform buffers read from memory can be dynamically indexed past their declared size,
+        // so back them with storage buffers rather than a fixed-size UBO slice.
+        if (buffer.size > in_registers) {
+            has_memory_buffer = true;
+            memory_buffer_mask |= static_cast<uint16_t>(1u << host_index);
+        } else if (has_buffer_store) {
+            memory_buffer_mask |= static_cast<uint16_t>(1u << host_index);
+        }
     }
     for (size_t i = 0; i < layout.block_sizes.size(); i++) {
         layout.block_offsets[i] = layout.block_size;
         layout.block_size += (layout.block_sizes[i] + 15) / 16 * 16;
     }
 
-    layout.storage = layout.storage_count > 0 && (total_size > max_block_size || (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE));
+    layout.storage = layout.storage_count > 0
+        && (total_size > max_block_size || has_memory_buffer || has_buffer_store);
+    layout.storage_mask = layout.storage ? memory_buffer_mask : 0;
     return layout;
 }
 

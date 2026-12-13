@@ -51,6 +51,10 @@ set(SOURCE_LIST
 	SceGameUpdate/SceGameUpdate.cpp
 	SceGps/SceGps.cpp
 	SceGpuEs4/SceGpuEs4ForUser.cpp
+	PvrPsp2/PvrEgl.cpp
+	PvrPsp2/PvrGles.cpp
+	PvrPsp2/PvrGlSpecial.cpp
+	PvrPsp2/PvrStubs.cpp
 	SceGxm/SceGxm.cpp
 	SceGxm/SceGxmInternal.cpp
 	SceGxm/SceGxmInternalForGles.cpp
@@ -229,6 +233,10 @@ target_include_directories(modules PUBLIC include)
 target_include_directories(modules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/taiHEN)
 target_link_libraries(modules PRIVATE app audio camera cheat codec ctrl dialog lang display dlmalloc gxm ime kernel mem motion net ngs np patch regmgr ssl packages printf renderer rtc SDL3::SDL3 substitute touch xxHash::xxhash)
 target_link_libraries(modules PUBLIC module)
+if(SWITCH32)
+	# PowerVR driver ports (PvrPsp2): Mesa's EGL and OpenGL ES headers.
+	target_include_directories(modules PRIVATE "${SWITCH32_MESA}/include")
+endif()
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
 
 if(APPLE)

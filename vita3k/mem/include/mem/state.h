@@ -44,6 +44,7 @@ using PageNameMap = std::map<int, std::string>;
 struct ProtectBlockInfo {
     uint32_t size = 0;
     ProtectCallback callback;
+    uint64_t id = 0;
 };
 
 struct ProtectSegmentInfo {
@@ -85,6 +86,7 @@ struct MemState {
     AllocPageTable alloc_table;
     BitmapAllocator allocator;
     ProtectSegmentTrees protect_tree;
+    uint64_t next_protect_id = 1;
     std::mutex protected_pages_mutex;
     std::set<Address> protected_pages;
 

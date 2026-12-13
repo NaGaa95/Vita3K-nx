@@ -65,7 +65,7 @@ int Epoll::wait(SceNetEpollEvent *events, int maxevents, int timeout_microsecond
             return std::nullopt;
 
         const auto posixSocket = std::dynamic_pointer_cast<PosixSocket>(sock);
-        if (!posixSocket)
+        if (!posixSocket || posixSocket->is_closed.load(std::memory_order_acquire) || posixSocket->sock == PosixSocket::invalid_socket)
             return std::nullopt;
 
         return posixSocket->sock;

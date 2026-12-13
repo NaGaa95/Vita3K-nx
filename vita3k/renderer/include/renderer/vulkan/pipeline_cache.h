@@ -116,6 +116,14 @@ private:
     unordered_map_stable<Sha256Hash, ShaderEntry> masked_fetch_shaders;
     unordered_map_stable<uint64_t, PipelineEntry> pipelines;
 
+    // The hashes in state.shaders_cache_hashs, kept beside it (with shaders_mutex held):
+    // asking the list itself went through all of it, for every shader a game or its
+    // preparation loaded (tens of thousands times tens of thousands).
+    std::set<Sha256Hash> listed_hashes;
+    const void *listed_from = nullptr;
+    size_t listed_count = 0;
+    bool is_listed(const Sha256Hash &hash);
+
     vk::ShaderModule load_shader_module(const Sha256Hash &hash, const SceGxmProgram *program = nullptr, const shader::Hints *hints = nullptr, bool maskupdate = false);
     vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, uint32_t specialization = 0);
     vk::PipelineVertexInputStateCreateInfo get_vertex_input_state(const PipelineVertexProgram &vertex_program, MemState &mem);
@@ -144,8 +152,14 @@ private:
     // Translations to write along with the pipeline cache, once the compiling calms down: writing
     // each from its compile thread slowed the compiling and the game's own reads from the SD card.
     static constexpr size_t max_pending_spirv_size = 8 * 1024 * 1024;
-    void queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv);
-    std::vector<std::pair<fs::path, std::vector<uint32_t>>> pending_shaders;
+    void queue_shader_write(fs::path path, std::vector<uint32_t> &&spirv, const SceGxmProgram &program);
+    struct PendingShader {
+        fs::path path;
+        std::vector<uint32_t> spirv;
+        // a copy, the game can free its own
+        std::vector<uint32_t> program;
+    };
+    std::vector<PendingShader> pending_shaders;
     size_t pending_spirv_size = 0;
 
     vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const PipelineVertexProgram &vertex_program_gxm, const PipelineFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, uint32_t specialization, bool with_raw_attachment, MemState &mem, bool cache_only = false);
@@ -176,7 +190,7 @@ public:
     void read_pipeline_cache();
     void save_pipeline_cache();
     // The same, written by a background thread: an SD card write on the render
-    // thread showed up as a stutter.
+    // thread showed up as a stutter. From Vita3K-Plus (nckstwrt).
     void save_pipeline_cache_async();
 
     vk::RenderPass retrieve_render_pass(vk::Format format, bool depth_load, bool stencil_load, bool force_store, bool is_color_transient, bool no_color = false, bool has_raw_attachment = false);
@@ -188,6 +202,8 @@ public:
     const VertexInputLayout &vertex_input_layout(const SceGxmVertexProgram &vertex_program) const;
 
     vk::ShaderModule precompile_shader(const Sha256Hash &hash);
+    bool prepare_shader(const SceGxmProgram &program);
+    std::vector<Sha256Hash> prepared_shaders_copy();
 
     void set_async_compilation(bool enable);
 };

@@ -88,6 +88,7 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
 
     emuenv.ime.edit_text.str = emuenv.ime.param.inputTextBuffer;
     // In UTF-16 characters, not bytes: half the size overflowed the guest heap.
+    // From Vita3K-Plus (nckstwrt).
     emuenv.ime.param.inputTextBuffer = Ptr<SceWChar16>(alloc(emuenv.mem, (SCE_IME_MAX_PREEDIT_LENGTH + emuenv.ime.param.maxTextLength + 1) * sizeof(SceWChar16), "ime_str"));
     emuenv.ime.str = emuenv.ime.param.initialText ? reinterpret_cast<char16_t *>(emuenv.ime.param.initialText.get(emuenv.mem)) : u"";
     if (!emuenv.ime.str.empty())
@@ -112,7 +113,7 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
 // The setters store what they are given and queue the event; sceImeUpdate
 // delivers it, with only that event's member of the union filled. Calling the
 // game's handler from inside a setter (with an event id never set) and writing
-// the caret over the text are gone.
+// the caret over the text are gone. From Vita3K-Plus (nckstwrt).
 EXPORT(SceInt32, sceImeSetCaret, const SceImeCaret *caret) {
     TRACY_FUNC(sceImeSetCaret, caret);
     if (!caret)

@@ -194,6 +194,10 @@ struct KernelState {
     bool accurate_thread_scheduling = false;
     bool preempt_on_wake = false;
     int preempt_on_wake_us = 1000;
+    // The host stack of each game thread (0: the system's, 128 KiB on the
+    // Switch). Raised for a port whose GPU calls Mesa runs on the game's
+    // threads (PowerVR driver ports: modules/PvrPsp2).
+    uint32_t host_thread_stack_size = 0;
     CodecEngineBlocks codec_blocks;
 
     Ptr<const void> tls_address = Ptr<const void>(0);
@@ -222,6 +226,10 @@ struct KernelState {
     ExportNidOwners export_nid_owners;
     // The stub word of each imported variable that no library exports
     ExportNids var_stubs;
+#ifdef VITA3K_NATIVE_CPU
+    // The guest code that calls the HLE function of each imported NID, where unlinked stubs branch to
+    ExportNids import_veneers;
+#endif
     // The export libraries an import can link to, the newest first
     ExportLibrary *libraries = nullptr;
     FuncBindingInfos func_binding_infos;
@@ -307,6 +315,11 @@ struct KernelState {
 
     // Kill all guest threads and block until they have exited. Must only be called from a host thread.
     void process_exit();
+#ifdef __SWITCH__
+    // Called by process_exit when some of the game's threads have not stopped after a few
+    // seconds, with their names; it does not return (the menu again). Unset: it waits.
+    std::function<void(const std::string &)> threads_stuck;
+#endif
     std::function<void(int, std::optional<AppLaunchRequest>)> process_exit_callback;
     // Ends the app from any thread without waiting, with no thread mutex or object lock held
     void request_process_exit(int res, std::optional<AppLaunchRequest> relaunch = std::nullopt);

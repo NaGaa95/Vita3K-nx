@@ -165,10 +165,13 @@ struct Atrac9DecoderSavedState {
     double prev_values[2][256]{};
 };
 
+struct Atrac9FastState;
+
 struct Atrac9DecoderState : public DecoderState {
     uint32_t config_data;
     void *decoder_handle;
     void *atrac9_info;
+    Atrac9FastState *fast_state = nullptr;
     uint32_t es_size_used;
     std::vector<uint8_t> result;
     int superframe_frame_idx;
@@ -211,6 +214,7 @@ struct ADPCMHistory {
 struct PCMDecoderState : public DecoderState {
 private:
     std::vector<std::uint8_t> final_result;
+    std::vector<std::int16_t> adpcm_scratch;
     float dest_frequency;
     SwrContext *swr_mono_to_stereo = nullptr;
     SwrContext *swr_stereo = nullptr;
@@ -231,6 +235,8 @@ public:
      */
     bool he_adpcm;
 
+    bool decode_he_adpcm(const uint8_t *data, uint32_t size, int16_t *out, uint32_t *out_frames = nullptr);
+
     bool send(const uint8_t *data, uint32_t size) override;
     bool receive(uint8_t *data, DecoderSize *size) override;
 
@@ -245,7 +251,7 @@ struct AacDecoderState : public DecoderState {
     uint32_t es_size_used;
     // What the game gets: its own rate (doubled for SBR) and channel count. The
     // converter follows what FFmpeg actually decodes (SBR doubles the rate, and
-    // implicit SBR in mono comes out stereo).
+    // implicit SBR in mono comes out stereo). From Vita3K-Plus (nckstwrt).
     uint32_t output_sample_rate = 0;
     uint32_t output_channels = 0;
     bool is_sbr = false;

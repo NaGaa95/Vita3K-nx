@@ -103,5 +103,11 @@
   },
   "message.load_app_failed": {
     "message": "无法读取“{}”，\n请检查vita3k.log查看控制台输出的详细信息。\n1、您是否安装了固件？\n2、重新提取您已拥有的PS Vita应用程序/游戏，并在Vita3K中安装。\n3、如果您想要安装/运行Vitamin是不支持的。"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "长按立即开始游戏"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "长按返回"
   }
 }

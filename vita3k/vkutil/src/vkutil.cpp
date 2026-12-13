@@ -18,6 +18,10 @@
 #include "vkutil/vkutil.h"
 
 #include "util/fs.h"
+#include "util/log.h"
+
+#include <chrono>
+#include <thread>
 
 namespace vkutil {
 
@@ -51,9 +55,20 @@ void end_single_time_command(vk::Device device, vk::Queue queue, vk::CommandPool
 
 vk::ShaderModule load_shader(vk::Device device, const fs::path &shader_path) {
     std::vector<uint8_t> shader_code(0);
-    auto res = fs_utils::read_data(shader_path, shader_code);
-    if (!res)
+    // A read from the SD card can fail for a moment (as the console wakes from sleep):
+    // a few tries before giving up. A null module built into a pipeline crashes the
+    // Vulkan driver itself, far from here, so the file that failed is logged (errors
+    // are flushed at once, before any such crash).
+    bool res = false;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if ((res = fs_utils::read_data(shader_path, shader_code) && !shader_code.empty()))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!res) {
+        LOG_ERROR("Built-in shader {} could not be read; the pipeline that uses it cannot be made", shader_path);
         return {};
+    }
     return load_shader(device, shader_code.data(), shader_code.size());
 }
 

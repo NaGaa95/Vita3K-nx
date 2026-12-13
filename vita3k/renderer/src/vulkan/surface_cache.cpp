@@ -21,10 +21,12 @@
 #include <bit>
 #include <cmath>
 
+#include <renderer/functions.h>
 #include <renderer/texture/guest_surface.h>
 #include <renderer/texture/packed.h>
 #include <renderer/texture/readback.h>
 #include <mem/functions.h>
+#include <mem/state.h>
 
 #include <gxm/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
@@ -35,9 +37,11 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 #include <array>
+#include <tuple>
 #include <util/align.h>
 #include <util/change_hash.h>
 #include <util/log.h>
+#include <util/switch_thread.h>
 #include <util/vector_utils.h>
 
 extern "C" {
@@ -155,6 +159,35 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
     return change_hash(bytes, info.total_bytes);
 }
 #endif
+
+// One log line per render target and outcome of its write-back, for finding
+// what a game needs in guest memory. Render thread only.
+enum class SyncOutcome : uint8_t {
+    Whole,
+    SmallDraws,
+    Skipped,
+    ReadByTransfer,
+    ReadByGpu,
+};
+
+static void log_sync_outcome(const ColorSurfaceCacheInfo &surface, SyncOutcome outcome, const char *what,
+    int32_t x0 = 0, int32_t y0 = 0, int32_t x1 = 0, int32_t y1 = 0) {
+    static std::vector<std::tuple<Address, uint32_t, uint32_t, SyncOutcome>> logged;
+    const auto key = std::make_tuple(surface.data.address(),
+        (uint32_t(surface.original_width) << 16) | surface.original_height, static_cast<uint32_t>(surface.format), outcome);
+    if (logged.size() >= 256 || std::find(logged.begin(), logged.end(), key) != logged.end())
+        return;
+    logged.push_back(key);
+    if (x1 > x0 && y1 > y0)
+        LOG_INFO("Surface sync: 0x{:08X} {}x{} (stride {} bytes, guest format 0x{:08X} as {}): {} (first {}x{} at {},{})",
+            surface.data.address(), surface.original_width, surface.original_height, surface.stride_bytes,
+            static_cast<uint32_t>(surface.format), vk::to_string(surface.texture.format), what, x1 - x0, y1 - y0, x0, y0);
+    else
+        LOG_INFO("Surface sync: 0x{:08X} {}x{} (stride {} bytes, guest format 0x{:08X} as {}): {}",
+            surface.data.address(), surface.original_width, surface.original_height, surface.stride_bytes,
+            static_cast<uint32_t>(surface.format), vk::to_string(surface.texture.format), what);
+}
+
 static vk::ImageView retrieve_surface_gamma_view(vk::Device device, ColorSurfaceCacheInfo &surface) {
     if (!surface.gamma_view) {
         const vk::ImageViewUsageCreateInfo usage_info{
@@ -221,19 +254,32 @@ ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
     sws_freeContext(sws_context);
 }
 
-std::optional<BufferSyncRequest> ColorSurfaceCacheInfo::get_synced_range() const {
+std::optional<BufferSyncRequest> ColorSurfaceCacheInfo::get_synced_range() {
     const uint32_t bytes_per_pixel = gxm::bits_per_pixel(format) / 8;
     const renderer::texture::ReadbackRows rows{ stride_bytes, synced_rect.extent.width * bytes_per_pixel, synced_rect.extent.height };
     const auto size = rows.span_size();
     if (!size)
         return std::nullopt;
-    return BufferSyncRequest{ data.address() + synced_rect.offset.y * stride_bytes + synced_rect.offset.x * bytes_per_pixel, *size, rows };
+    // Surfaces that also queue a PostSurfaceSyncRequest record their hash after
+    // that conversion completes rather than on the raw buffer copy.
+    ColorSurfaceCacheInfo *const tracked = need_post_surface_sync ? nullptr : this;
+    return BufferSyncRequest{
+        data.address() + synced_rect.offset.y * stride_bytes + synced_rect.offset.x * bytes_per_pixel,
+        *size,
+        rows,
+        tracked,
+        generation,
+        sync_generation,
+        sync_rect_only && writeback_partial
+    };
 }
 
 PostSurfaceSyncRequest::PostSurfaceSyncRequest(ColorSurfaceCacheInfo &surface)
     : cache_info(&surface)
     , generation(surface.generation)
-    , rect(surface.synced_rect) {
+    , sync_generation(surface.sync_generation)
+    , rect(surface.synced_rect)
+    , partial(surface.sync_rect_only && surface.writeback_partial) {
 }
 
 void VKSurfaceCache::destroy_framebuffers(vk::ImageView view) {
@@ -261,10 +307,24 @@ static vk::Image typeless_read_source(const ColorSurfaceCacheInfo &info) {
 void VKSurfaceCache::destroy_surface(ColorSurfaceCacheInfo &info) {
     vkutil::DestroyQueue &destroy_queue = state.frame().destroy_queue;
 
+#ifdef VITA3K_IDENTITY_MEMORY
+    disarm_write_watch(info);
+    info.last_write_watch_frame = 0;
+    info.consecutive_write_watch_hits = 0;
+#endif
     {
         const std::lock_guard<std::mutex> lock(post_sync_mutex);
         info.generation++;
+        info.sync_generation++;
+#ifdef __SWITCH__
+        info.synced_hash_valid = false;
+#endif
     }
+#ifdef __SWITCH__
+    info.hash_checked_scene = 0;
+#endif
+    if (transfer_source_image == info.texture.image)
+        transfer_source_image = nullptr;
 
     // don't forget to destroy in the right order
     for (auto &casted : info.casted_textures) {
@@ -456,6 +516,11 @@ void VKSurfaceCache::cleanup() {
 
     for (auto &item : color_surface_queue.items) {
         auto &info = item.content;
+#ifdef VITA3K_IDENTITY_MEMORY
+        disarm_write_watch(info);
+        info.last_write_watch_frame = 0;
+        info.consecutive_write_watch_hits = 0;
+#endif
         for (auto &casted : info.casted_textures) {
             if (casted.reinterpret_view) {
                 state.device.destroy(casted.reinterpret_view);
@@ -530,6 +595,10 @@ void VKSurfaceCache::cleanup() {
         info.texture.destroy();
     }
 
+    for (auto &cube : cube_surfaces)
+        cube.texture.destroy();
+    cube_surfaces.clear();
+
     color_address_lookup.clear();
     depth_address_lookup.clear();
     stencil_address_lookup.clear();
@@ -584,7 +653,7 @@ void VKSurfaceCache::note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, in
 }
 
 uint32_t VKSurfaceCache::get_surface_mip_levels(vk::Format format, uint32_t width, uint32_t height) {
-    if (state.res_multiplier <= 1.0f)
+    if (state.res_multiplier <= 1.0f || !state.texture_cache.format_supports_linear_filter(format))
         return 1;
 
     auto it = mipmappable_formats.find(format);
@@ -725,6 +794,115 @@ bool VKSurfaceCache::load_guest_content(const MemState &mem, ColorSurfaceCacheIn
     return true;
 }
 
+#ifdef __SWITCH__
+bool VKSurfaceCache::check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, const uint64_t scene_timestamp) {
+    if (*info.dirty)
+        return true;
+
+    bool hash_valid = false;
+    uint64_t expected_hash = 0;
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        hash_valid = info.synced_hash_valid;
+        expected_hash = info.synced_hash;
+    }
+    if (hash_valid && info.hash_checked_scene != scene_timestamp) {
+        info.hash_checked_scene = scene_timestamp;
+        if (hash_synced_surface(mem, info) != expected_hash)
+            *info.dirty = true;
+    }
+    return *info.dirty;
+}
+#endif
+
+#ifdef VITA3K_IDENTITY_MEMORY
+void VKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info) {
+    if (!write_watch_enabled || can_mprotect_mapped_memory || info.write_watch_armed || !info.data)
+        return;
+    // Active full surface sync writes back on the wait thread and tracks CPU writes via synced_hash.
+    if (!state.disable_surface_sync && info.need_surface_sync && *info.need_surface_sync && !info.writeback_partial)
+        return;
+    constexpr uint64_t frames_between_draws = 4;
+    if (info.consecutive_write_watch_hits >= 3 && info.last_write_watch_frame + frames_between_draws >= state.frame_timestamp)
+        return;
+    if (info.format != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 || info.tiling == SurfaceTiling::Swizzled)
+        return;
+    const uint32_t rows = info.tiling == SurfaceTiling::Tiled ? align<uint32_t>(info.original_height, renderer::texture::SURFACE_TILE_SIZE) : info.original_height;
+    const uint32_t size = info.stride_bytes * rows;
+    constexpr uint32_t MAX_COMPARED_SIZE = MiB(1);
+    if (size == 0 || size > MAX_COMPARED_SIZE || !is_valid_addr_range_size(mem, info.data.address(), size))
+        return;
+    const Address surf_start = info.data.address();
+    const Address surf_end = surf_start + size;
+    const Address addr_start = align(surf_start, mem.host_page_size);
+    const Address addr_end = align_down(surf_end, mem.host_page_size);
+    if (addr_end <= addr_start)
+        return;
+
+    if (!info.write_watch)
+        info.write_watch = std::make_shared<SurfaceWriteWatch>();
+    const uint64_t gen = ++info.write_watch_gen;
+    info.write_watch->active_generation.store(gen, std::memory_order_release);
+    info.write_watch_start = addr_start;
+    info.write_watch_end = addr_end;
+    info.write_watch_armed = true;
+
+    add_protect(mem, addr_start, addr_end - addr_start, MemPerm::ReadOnly,
+        [watch = info.write_watch, gen, addr_start, addr_end](Address vaddr, bool write) {
+            if (watch->active_generation.load(std::memory_order_acquire) == gen) {
+                watch->lifted_generation.store(gen, std::memory_order_release);
+                if (write && vaddr >= addr_start && vaddr < addr_end)
+                    watch->written_generation.store(gen, std::memory_order_release);
+            }
+            return true;
+        },
+        &info.write_watch_id);
+}
+
+bool VKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
+    if (!info.write_watch_armed || !info.write_watch)
+        return false;
+    if (info.write_watch->written_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+        info.write_watch_armed = false;
+        info.write_watch_id = 0;
+        if (info.last_write_watch_frame != 0 && state.frame_timestamp <= info.last_write_watch_frame + 1) {
+            if (info.consecutive_write_watch_hits < 255)
+                info.consecutive_write_watch_hits++;
+        } else {
+            info.consecutive_write_watch_hits = 1;
+        }
+        info.last_write_watch_frame = state.frame_timestamp;
+        return true;
+    }
+    if (info.write_watch->lifted_generation.load(std::memory_order_acquire) == info.write_watch_gen) {
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+        info.write_watch_armed = false;
+        info.write_watch_id = 0;
+    }
+    return false;
+}
+
+void VKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem) {
+    if (info.write_watch)
+        info.write_watch->active_generation.store(0, std::memory_order_release);
+    const bool was_armed = info.write_watch_armed;
+    const Address start = info.write_watch_start;
+    const Address end = info.write_watch_end;
+    const uint64_t id = info.write_watch_id;
+    info.write_watch_armed = false;
+    info.write_watch_start = 0;
+    info.write_watch_end = 0;
+    info.write_watch_id = 0;
+    if (was_armed && end > start) {
+        if (mem)
+            prepare_guest_write(*mem, start, end - start);
+        else if (state.mem && id != 0)
+            remove_protect(*state.mem, start, id);
+    }
+}
+#endif
+
 SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(MemState &mem, SceGxmColorSurface *color) {
     // Create the key to access the cache struct
     const uint32_t address = color->data.address();
@@ -804,6 +982,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         const bool invalidated = cache_probably_freed || surface_stat_changed || !addr_in_range_of_cache;
         if (invalidated) {
             destroy_surface(info);
+            info.data = Ptr<void>(0);
             color_address_lookup.erase(ite);
             color_surface_queue.set_as_lru(&info);
         } else {
@@ -812,11 +991,43 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             info.bound_height = static_cast<uint16_t>(std::min<uint32_t>(original_height, info.original_height));
             update_rendered_extent(info);
 
-            if (info.data && *info.dirty)
+            bool guest_modified = *info.dirty;
+#ifdef VITA3K_IDENTITY_MEMORY
+            const bool watch_hit = consume_write_watch(info);
+            if (watch_hit)
+                guest_modified = true;
+#endif
+#ifdef __SWITCH__
+            constexpr uint32_t MAX_COMPARED_SIZE = MiB(1);
+            if (!guest_modified && (!drawn_recently || info.total_bytes <= MAX_COMPARED_SIZE))
+                guest_modified = check_synced_surface_dirty(mem, info, context->scene_timestamp);
+#endif
+
+            if (info.data && *info.dirty && can_mprotect_mapped_memory)
                 protect_surface(mem, info);
             *info.dirty = false;
+            {
+                const std::lock_guard<std::mutex> lock(post_sync_mutex);
+                info.sync_generation++;
 #ifdef __SWITCH__
-            info.synced_hash_valid = false;
+                info.synced_hash_valid = false;
+#endif
+            }
+
+            if (guest_modified) {
+                if (std::ranges::find(cpu_surfaces_changed, info.data.address()) != cpu_surfaces_changed.end())
+                    state.drain_request_queue(true);
+                info.texture.transition_to(context->prerender_cmd, vkutil::ImageLayout::TransferDst);
+                load_guest_content(mem, info, context->prerender_cmd);
+                info.texture.transition_to(context->prerender_cmd, vkutil::ImageLayout::ColorAttachmentReadWrite);
+                for (auto &casted : info.casted_textures)
+                    casted.scene_timestamp = 0;
+                info.raw_image_filled = false;
+                info.mipmap_scene = 0;
+            }
+#ifdef VITA3K_IDENTITY_MEMORY
+            if (!info.write_watch_armed && (!drawn_recently || watch_hit))
+                arm_write_watch(mem, info);
 #endif
 
             last_written_surface = &info;
@@ -849,6 +1060,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
 
     color_surface_queue.set_as_mru(&info_added);
     info_added.last_frame_rendered = state.frame_timestamp;
+    info_added.last_frame_cpu_written = 0;
 
     color_address_lookup[address] = &info_added;
 
@@ -937,14 +1149,32 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     info_added.need_surface_sync.reset();
     info_added.need_surface_sync = std::make_shared<bool>(false);
     info_added.dirty = std::make_shared<bool>(false);
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        info_added.sync_generation++;
+#ifdef __SWITCH__
+        info_added.synced_hash_valid = false;
+#endif
+    }
+#ifdef __SWITCH__
+    info_added.hash_checked_scene = 0;
+#endif
     info_added.gpu_read_sync_only = false;
     info_added.gpu_read_needs_barrier = false;
+    info_added.memory_read_seen = false;
+    info_added.writeback_partial = false;
+    info_added.sync_rect_only = false;
+    info_added.next_partial_sync_frame = 0;
 
     // we only support surface sync of linear surfaces for now
     if (!can_mprotect_mapped_memory) {
         // perform surface sync on everything
         // it is slow but well... we can't mprotect the buffer
         *info_added.need_surface_sync = color->surfaceType == SCE_GXM_COLOR_SURFACE_LINEAR;
+#ifdef VITA3K_IDENTITY_MEMORY
+        if (!drawn_recently)
+            arm_write_watch(mem, info_added);
+#endif
     } else {
         protect_surface(mem, info_added);
     }
@@ -1016,16 +1246,13 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
     if (!found)
         return std::nullopt;
 
+#ifdef VITA3K_IDENTITY_MEMORY
+    if (consume_write_watch(*ite->second))
+        *ite->second->dirty = true;
+#endif
 #ifdef __SWITCH__
-    {
-        ColorSurfaceCacheInfo &cached = *ite->second;
-        const uint64_t scene = reinterpret_cast<VKContext *>(state.context)->scene_timestamp;
-        if (cached.synced_hash_valid && !*cached.dirty && cached.hash_checked_scene != scene && state.mem) {
-            cached.hash_checked_scene = scene;
-            if (hash_synced_surface(*state.mem, cached) != cached.synced_hash)
-                *cached.dirty = true;
-        }
-    }
+    if (state.mem && check_synced_surface_dirty(*state.mem, *ite->second, reinterpret_cast<VKContext *>(state.context)->scene_timestamp))
+        return std::nullopt;
 #endif
     if (*ite->second->dirty)
         // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
@@ -1206,7 +1433,7 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
         return { info.mip_view, info.texture.layout, info.texture.format, true };
     };
 
-    if (state.features.use_texture_viewport && base_format == info.format) {
+    if (!is_same_image && state.features.use_texture_viewport && base_format == info.format) {
         // use a texture viewport
         *texture_viewport = {
             .ratio = {
@@ -1422,9 +1649,12 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
                     .dstSubresource = vkutil::color_subresource_layer,
                     .dstOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ 0, 0, 0 }, vk::Offset3D{ dst_w, dst_h, 1 } }
                 };
-                // Packed data requires nearest filtering.
+                // Packed data and 32-bit float color formats require nearest filtering.
+                const bool force_nearest_blit = is_reinterpretation
+                    || !state.texture_cache.format_supports_linear_filter(info.texture.format)
+                    || !state.texture_cache.format_supports_linear_filter(casted->texture.format);
                 cmd_buffer.blitImage(info.texture.image, vk::ImageLayout::eGeneral, casted->texture.image, vk::ImageLayout::eTransferDstOptimal,
-                    blit, is_reinterpretation ? vk::Filter::eNearest : vk::Filter::eLinear);
+                    blit, force_nearest_blit ? vk::Filter::eNearest : vk::Filter::eLinear);
             }
         } else if (use_compute_deinterleave) {
             LOG_INFO_ONCE("Game is doing typeless copies, regrouped by the reinterpret compute pass");
@@ -1563,6 +1793,262 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
             result.layout = vkutil::ImageLayout::ColorAttachmentReadWrite;
         return result;
     }
+}
+
+std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_cube_texture(const SceGxmTexture &texture, SceGxmColorBaseFormat base_format) {
+    const Address base_address = texture.data_addr << 2;
+    const uint32_t face_stride = renderer::texture::cube_face_stride(texture);
+    if (!base_address || face_stride == 0)
+        return std::nullopt;
+
+    const uint32_t original_width = gxm::get_width(texture);
+    const uint32_t original_height = gxm::get_height(texture);
+    if (original_width == 0 || original_width != original_height)
+        return std::nullopt;
+
+    VKContext *context = reinterpret_cast<VKContext *>(state.context);
+    const uint64_t scene_timestamp = context->scene_timestamp;
+
+    // Fast path: static cubemaps have no face in color_address_lookup and return immediately.
+    std::array<ColorSurfaceCacheInfo *, 6> faces{};
+    ColorSurfaceCacheInfo *ref = nullptr;
+    for (uint32_t f = 0; f < 6; f++) {
+        const auto it = color_address_lookup.find(base_address + f * face_stride);
+        if (it == color_address_lookup.end())
+            continue;
+        ColorSurfaceCacheInfo &info = *it->second;
+#ifdef __SWITCH__
+        if (state.mem && check_synced_surface_dirty(*state.mem, info, scene_timestamp))
+            continue;
+#endif
+        if (*info.dirty)
+            continue;
+        if (info.format != base_format || info.original_width != original_width || info.original_height != original_height)
+            continue;
+        if (!ref)
+            ref = &info;
+        else if (info.width != ref->width || info.height != ref->height || info.texture.format != ref->texture.format || info.swizzle != ref->swizzle)
+            continue;
+        faces[f] = &info;
+    }
+    if (!ref)
+        return std::nullopt;
+
+    for (ColorSurfaceCacheInfo *face : faces) {
+        if (face)
+            color_surface_queue.set_as_mru(face);
+    }
+
+    const vk::ComponentMapping requested_swizzle = texture::translate_swizzle(gxm::get_format(texture));
+    const vk::ComponentMapping resulting_swizzle = vkutil::color_to_texture_swizzle(ref->swizzle, requested_swizzle);
+    const vk::Format storage_format = ref->texture.format;
+    vk::Format sampled_format = storage_format;
+    const bool storage_is_rgba8 = storage_format == vk::Format::eR8G8B8A8Unorm || storage_format == vk::Format::eR8G8B8A8Srgb;
+    if (storage_is_rgba8)
+        sampled_format = texture.gamma_mode ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
+
+    CubeSurfaceCacheInfo *cube = nullptr;
+    for (CubeSurfaceCacheInfo &entry : cube_surfaces) {
+        if (entry.texture.image && entry.base_address == base_address
+            && entry.original_width == original_width && entry.original_height == original_height
+            && entry.texture.width == ref->width && entry.texture.height == ref->height
+            && entry.storage_format == storage_format && entry.sampled_format == sampled_format
+            && entry.swizzle == resulting_swizzle) {
+            cube = &entry;
+            break;
+        }
+    }
+
+    vkutil::DestroyQueue &destroy_queue = state.frame().destroy_queue;
+    if (!cube) {
+        if (cube_surfaces.size() >= max_cube_surfaces) {
+            auto victim = std::min_element(cube_surfaces.begin(), cube_surfaces.end(),
+                [](const CubeSurfaceCacheInfo &a, const CubeSurfaceCacheInfo &b) { return a.last_used_scene < b.last_used_scene; });
+            destroy_queue.add_image(victim->texture);
+            *victim = CubeSurfaceCacheInfo{};
+            cube = &(*victim);
+        } else {
+            cube_surfaces.emplace_back();
+            cube = &cube_surfaces.back();
+        }
+
+        const bool need_mutable = sampled_format != storage_format;
+        const void *cube_pNext = nullptr;
+        if (need_mutable && support_image_format_specifier) {
+            static const vk::Format cube_view_formats[] = { vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Srgb };
+            static const vk::ImageFormatListCreateInfoKHR cube_info_formats{
+                .viewFormatCount = 2,
+                .pViewFormats = cube_view_formats
+            };
+            cube_pNext = &cube_info_formats;
+        }
+
+        vkutil::Image &image = cube->texture;
+        image.width = ref->width;
+        image.height = ref->height;
+        image.format = storage_format;
+        image.layout = vkutil::ImageLayout::Undefined;
+
+        const vk::ImageCreateInfo image_info{
+            .pNext = cube_pNext,
+            .flags = vk::ImageCreateFlagBits::eCubeCompatible | (need_mutable ? vk::ImageCreateFlagBits::eMutableFormat : vk::ImageCreateFlags()),
+            .imageType = vk::ImageType::e2D,
+            .format = storage_format,
+            .extent = vk::Extent3D{ ref->width, ref->height, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 6,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        };
+        std::tie(image.image, image.allocation) = state.allocator.createImage(image_info, vkutil::vma_auto_alloc);
+#ifdef __SWITCH__
+        vkutil::track_allocation(image.allocation, vkutil::MemoryKind::RenderTarget, storage_format);
+#endif
+        const vk::ImageViewCreateInfo view_info{
+            .image = image.image,
+            .viewType = vk::ImageViewType::eCube,
+            .format = sampled_format,
+            .components = resulting_swizzle,
+            .subresourceRange = { vk::ImageAspectFlagBits::eColor, 0, 1, 0, 6 }
+        };
+        image.view = state.device.createImageView(view_info);
+
+        cube->base_address = base_address;
+        cube->original_width = original_width;
+        cube->original_height = original_height;
+        cube->storage_format = storage_format;
+        cube->sampled_format = sampled_format;
+        cube->swizzle = resulting_swizzle;
+    }
+
+    cube->last_used_scene = scene_timestamp;
+
+    std::array<bool, 6> face_dirty{};
+    bool any_dirty = false;
+    for (uint32_t f = 0; f < 6; f++) {
+        ColorSurfaceCacheInfo *const face = faces[f];
+        if (face)
+            face_dirty[f] = cube->face_surface[f] != face || cube->face_generation[f] != face->generation || cube->face_written_scene[f] != face->written_scene;
+        else
+            face_dirty[f] = !cube->static_loaded[f] || cube->face_surface[f] != nullptr;
+        any_dirty |= face_dirty[f];
+    }
+
+    if (!any_dirty)
+        return TextureLookupResult{ cube->texture.view, cube->texture.layout, sampled_format };
+
+    vk::CommandBuffer cmd_buffer = context->prerender_cmd;
+    const vk::ImageSubresourceRange cube_range{ vk::ImageAspectFlagBits::eColor, 0, 1, 0, 6 };
+    if (cube->texture.layout == vkutil::ImageLayout::Undefined)
+        cube->texture.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst, cube_range);
+    else
+        cube->texture.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst, cube_range);
+
+    const uint32_t cube_w = cube->texture.width;
+    const uint32_t cube_h = cube->texture.height;
+
+    for (uint32_t f = 0; f < 6; f++) {
+        if (!face_dirty[f])
+            continue;
+
+        ColorSurfaceCacheInfo *const face = faces[f];
+        if (face) {
+            barrier_render_to_transfer_read(cmd_buffer, face->texture.image);
+            const vk::ImageCopy image_copy{
+                .srcSubresource = vkutil::color_subresource_layer,
+                .srcOffset = { 0, 0, 0 },
+                .dstSubresource = { vk::ImageAspectFlagBits::eColor, 0, f, 1 },
+                .dstOffset = { 0, 0, 0 },
+                .extent = { cube_w, cube_h, 1 }
+            };
+            cmd_buffer.copyImage(face->texture.image, vk::ImageLayout::eGeneral, cube->texture.image, vk::ImageLayout::eTransferDstOptimal, image_copy);
+            cube->face_surface[f] = face;
+            cube->face_generation[f] = face->generation;
+            cube->face_written_scene[f] = face->written_scene;
+            cube->static_loaded[f] = false;
+        } else {
+            const Address face_addr = base_address + f * face_stride;
+            const uint32_t layout_w = next_power_of_two(original_width);
+            const uint32_t layout_h = next_power_of_two(original_height);
+            const uint32_t bpp = gxm::bits_per_pixel(base_format);
+            const uint32_t src_bytes = (layout_w * layout_h * bpp) / 8;
+            bool uploaded = false;
+
+            if (state.mem && base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && storage_is_rgba8
+                && is_valid_addr_range_size(*state.mem, face_addr, src_bytes)) {
+                std::vector<uint8_t> linear(size_t(layout_w) * layout_h * 4);
+                renderer::texture::swizzled_texture_to_linear_texture(linear.data(), Ptr<const uint8_t>(face_addr).get(*state.mem),
+                    static_cast<uint16_t>(layout_w), static_cast<uint16_t>(layout_h), 32);
+
+                using renderer::texture::PackedColorOrder;
+                PackedColorOrder order = PackedColorOrder::ABGR;
+                switch (ref->swizzle.r) {
+                case vk::ComponentSwizzle::eB: order = PackedColorOrder::ARGB; break;
+                case vk::ComponentSwizzle::eA: order = PackedColorOrder::RGBA; break;
+                case vk::ComponentSwizzle::eG: order = PackedColorOrder::BGRA; break;
+                default: break;
+                }
+
+                vkutil::Buffer staging(vk::DeviceSize(original_width) * original_height * sizeof(uint32_t));
+                staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+                auto *const dst_bytes = static_cast<uint8_t *>(staging.mapped_data);
+                for (uint32_t y = 0; y < original_height; y++) {
+                    renderer::texture::copy_rgba8_to_shader_order(
+                        dst_bytes + size_t(y) * original_width * 4, linear.data() + size_t(y) * layout_w * 4, original_width, order);
+                }
+                if (!staging.is_host_coherent())
+                    staging.flush(0, staging.size);
+
+                if (cube_w == original_width && cube_h == original_height) {
+                    const vk::BufferImageCopy region{
+                        .imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, f, 1 },
+                        .imageExtent = { original_width, original_height, 1 }
+                    };
+                    cmd_buffer.copyBufferToImage(staging.buffer, cube->texture.image, vk::ImageLayout::eTransferDstOptimal, region);
+                } else {
+                    vkutil::Image native;
+                    native.width = original_width;
+                    native.height = original_height;
+                    native.format = storage_format;
+                    native.init_image(vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc);
+                    native.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst);
+                    const vk::BufferImageCopy region{
+                        .imageSubresource = vkutil::color_subresource_layer,
+                        .imageExtent = { original_width, original_height, 1 }
+                    };
+                    cmd_buffer.copyBufferToImage(staging.buffer, native.image, vk::ImageLayout::eTransferDstOptimal, region);
+                    native.transition_to(cmd_buffer, vkutil::ImageLayout::TransferSrc);
+                    const vk::ImageBlit blit{
+                        .srcSubresource = vkutil::color_subresource_layer,
+                        .srcOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ 0, 0, 0 }, vk::Offset3D{ static_cast<int32_t>(original_width), static_cast<int32_t>(original_height), 1 } },
+                        .dstSubresource = { vk::ImageAspectFlagBits::eColor, 0, f, 1 },
+                        .dstOffsets = std::array<vk::Offset3D, 2>{ vk::Offset3D{ 0, 0, 0 }, vk::Offset3D{ static_cast<int32_t>(cube_w), static_cast<int32_t>(cube_h), 1 } }
+                    };
+                    cmd_buffer.blitImage(native.image, vk::ImageLayout::eTransferSrcOptimal, cube->texture.image,
+                        vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+                    destroy_queue.add_image(native);
+                }
+                destroy_queue.add_buffer(staging);
+                uploaded = true;
+            }
+            if (!uploaded) {
+                vk::ClearColorValue clear_color{};
+                clear_color.setUint32({ 0, 0, 0, 0 });
+                const vk::ImageSubresourceRange face_range{ vk::ImageAspectFlagBits::eColor, 0, 1, f, 1 };
+                cmd_buffer.clearColorImage(cube->texture.image, vk::ImageLayout::eTransferDstOptimal, clear_color, face_range);
+            }
+            cube->face_surface[f] = nullptr;
+            cube->face_generation[f] = 0;
+            cube->face_written_scene[f] = 0;
+            cube->static_loaded[f] = true;
+        }
+    }
+
+    cube->texture.transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage, cube_range);
+    return TextureLookupResult{ cube->texture.view, cube->texture.layout, sampled_format };
 }
 
 // Tiled depth-stencil allocations include the full final 32-row tile.
@@ -1989,7 +2475,10 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
         && delta_col_samples == 0
         && delta_row_samples == 0;
 
-    if (!reading_ds_attachment && (state.features.use_texture_viewport || same_dimension)) {
+    // Sub-regions of a depth/stencil surface (e.g. cascaded shadow map atlases)
+    // cannot use texture viewports: hardware edge clamping would clamp to the
+    // whole surface instead of the sub-region and bleed across cascades.
+    if (!reading_ds_attachment && same_dimension) {
         // we can just sample from the surface itself
 
         // we must create a new read-only view if it is not already present
@@ -2005,19 +2494,6 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_depth_stencil_as_tex
                 .subresourceRange = range
             };
             img_view = state.device.createImageView(view_info);
-        }
-
-        const float inv_surface_width = 1 / static_cast<float>(cached_info.memory_width);
-        const float inv_surface_height = 1 / static_cast<float>(cached_info.memory_height);
-        if (state.features.use_texture_viewport) {
-            texture_viewport->offset = {
-                delta_col_samples * inv_surface_width,
-                delta_row_samples * inv_surface_height
-            };
-            texture_viewport->ratio = {
-                memory_width * inv_surface_width,
-                memory_height * inv_surface_height
-            };
         }
 
         return TextureLookupResult{
@@ -2258,8 +2734,18 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         }
     }
 
+    // surface-sync-max-pixels: a transfer reads this target's memory, so its
+    // scene ends write it back whole from now on, and it is written back now
+    // if a scene end left part of it on the GPU.
+    const bool writeback_partial = surface.writeback_partial;
+    if (!surface.memory_read_seen) {
+        surface.memory_read_seen = true;
+        if (state.surface_sync_max_pixels.load(std::memory_order_relaxed))
+            log_sync_outcome(surface, SyncOutcome::ReadByTransfer, "read by a GXM transfer, written back whole from now on");
+    }
+
     // we found something
-    if (!*surface.need_surface_sync) {
+    if (!*surface.need_surface_sync || writeback_partial) {
         // first send the command to sync the surface with the GPU
         *surface.need_surface_sync = true;
 
@@ -2311,6 +2797,19 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
                 LOG_ERROR("Could not wait for fences.");
         };
         push_callback(state, std::move(vk_callback));
+
+        // Double Buffer: the copy lands in the Vulkan buffer, and guest memory
+        // gets it once the fence has signalled (the callback above waits for it).
+        if (writeback_partial && returned_info && returned_info->need_buffer_sync && state.need_cpu_buffer_sync()) {
+            const uint32_t guest_bpp = gxm::bits_per_pixel(returned_info->format) / 8;
+            const renderer::texture::ReadbackRows rows{
+                returned_info->stride_bytes,
+                uint32_t(returned_info->original_width) * guest_bpp,
+                returned_info->original_height
+            };
+            if (const auto span_size = rows.span_size())
+                state.request_queue.push(BufferSyncRequest{ returned_info->data.address(), *span_size, rows });
+        }
 
         if (returned_info)
             state.request_queue.push(PostSurfaceSyncRequest{ *returned_info });
@@ -2386,7 +2885,7 @@ bool VKSurfaceCache::submit_immediate_surface_sync(ColorSurfaceCacheInfo &surfac
 }
 
 bool VKSurfaceCache::sync_surface_for_gpu_read(Address address, uint32_t size) {
-    if (!state.features.enable_memory_mapping || state.disable_surface_sync)
+    if (!state.features.enable_memory_mapping)
         return false;
 
     auto it = color_address_lookup.upper_bound(address);
@@ -2394,20 +2893,19 @@ bool VKSurfaceCache::sync_surface_for_gpu_read(Address address, uint32_t size) {
         return false;
     --it;
 
-    if (it->first != address) {
-        const bool contained = address >= it->first
-            && static_cast<uint64_t>(address) + size <= static_cast<uint64_t>(it->first) + it->second->total_bytes;
-        if (!contained && it != color_address_lookup.begin())
-            --it;
-    }
+    const auto contains_start = [&](const auto &candidate) {
+        return address >= candidate->first
+            && static_cast<uint64_t>(address) < static_cast<uint64_t>(candidate->first) + candidate->second->total_bytes;
+    };
+
+    if (!contains_start(it) && it != color_address_lookup.begin())
+        --it;
 
     ColorSurfaceCacheInfo &surface = *it->second;
-    const bool contained = address >= it->first
-        && static_cast<uint64_t>(address) + size <= static_cast<uint64_t>(it->first) + surface.total_bytes;
-    if (!contained)
+    if (!contains_start(it) || surface.tiling != SurfaceTiling::Linear || surface.stride_bytes == 0)
         return false;
 
-    constexpr uint32_t minimum_read_size = KiB(16);
+    const uint32_t minimum_read_size = std::min<uint32_t>(KiB(16), surface.stride_bytes);
     if (it->first != address && size != 0 && size < minimum_read_size)
         return false;
 
@@ -2425,7 +2923,13 @@ bool VKSurfaceCache::sync_surface_for_gpu_read(Address address, uint32_t size) {
     const bool needed_before = *surface.need_surface_sync;
     const bool gpu_only_before = surface.gpu_read_sync_only;
     const bool barrier_before = surface.gpu_read_needs_barrier;
-    if (!needed_before)
+    // surface-sync-max-pixels: the GPU reads this target's memory, so its
+    // scene ends write it back whole from now on, and it is written back now
+    // if a scene end left part of it behind.
+    const bool partial_before = surface.writeback_partial;
+    const bool read_seen_before = surface.memory_read_seen;
+    surface.memory_read_seen = true;
+    if (!needed_before || state.disable_surface_sync)
         surface.gpu_read_sync_only = true;
     surface.gpu_read_needs_barrier = true;
 
@@ -2458,25 +2962,54 @@ bool VKSurfaceCache::sync_surface_for_gpu_read(Address address, uint32_t size) {
             surface.gpu_read_needs_barrier = barrier_before;
             surface.need_buffer_sync = buffer_sync_before;
             surface.need_post_surface_sync = post_sync_before;
+            surface.memory_read_seen = read_seen_before;
             return false;
         }
 
         context.scene_has_unsynced_color_draw = false;
+        if (!read_seen_before && state.surface_sync_max_pixels.load(std::memory_order_relaxed))
+            log_sync_outcome(surface, SyncOutcome::ReadByGpu, "read by the GPU as a buffer, written back whole from now on");
         return true;
     }
 
-    if (!needed_before || !barrier_before) {
+    if (!needed_before || !barrier_before || partial_before) {
         if (!submit_immediate_surface_sync(surface)) {
             surface.gpu_read_sync_only = gpu_only_before;
             surface.gpu_read_needs_barrier = barrier_before;
+            surface.memory_read_seen = read_seen_before;
             return false;
         }
     }
 
+    if (!read_seen_before && state.surface_sync_max_pixels.load(std::memory_order_relaxed))
+        log_sync_outcome(surface, SyncOutcome::ReadByGpu, "read by the GPU as a buffer, written back whole from now on");
     return true;
 }
 
-ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
+void VKSurfaceCache::note_texture_memory_read(const SceGxmTexture &texture) {
+    if (!state.surface_sync_max_pixels.load(std::memory_order_relaxed) || state.disable_surface_sync)
+        return;
+    const Address address = texture.data_addr << 2;
+    auto it = color_address_lookup.upper_bound(address);
+    if (it == color_address_lookup.begin())
+        return;
+    --it;
+    const ColorSurfaceCacheInfo &surface = *it->second;
+    if (static_cast<uint64_t>(address) >= static_cast<uint64_t>(it->first) + surface.total_bytes || !surface.writeback_partial
+        || surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
+        return;
+    static std::vector<std::pair<Address, Address>> logged;
+    const std::pair<Address, Address> key{ it->first, address };
+    if (logged.size() >= 64 || std::find(logged.begin(), logged.end(), key) != logged.end())
+        return;
+    logged.push_back(key);
+    LOG_INFO("Surface sync: a {}x{} texture (format 0x{:08X}, layout 0x{:08X}) at 0x{:08X} is read from guest memory "
+             "inside 0x{:08X} {}x{}, which scene ends leave partly on the GPU (surface-sync-max-pixels)",
+        gxm::get_width(texture), gxm::get_height(texture), static_cast<uint32_t>(gxm::get_format(texture)),
+        static_cast<uint32_t>(texture.texture_type()), address, it->first, surface.original_width, surface.original_height);
+}
+
+ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync(bool scene_end) {
     // surface sync is supported only if memory mapping is enabled
     if (!state.features.enable_memory_mapping)
         return nullptr;
@@ -2526,11 +3059,67 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
     const bool can_clamp = state.surface_sync_clamp_rt && !sync_from_raw
         && !needs_copy_buffer && is_swizzle_identity;
 
+    // surface-sync-max-pixels, where guest reads cannot be trapped: a scene end
+    // writes back only what this scene's small draws covered (a luminance or
+    // mip chain level), in 32-pixel tiles, and nothing when it had none, until
+    // something is seen reading this target's memory. Formats other than the
+    // float repack that are converted whole on the CPU go back whole.
+    const uint32_t max_pixels = state.surface_sync_max_pixels.load(std::memory_order_relaxed);
+    const bool small_draws_only = scene_end && max_pixels != 0 && !can_mprotect_mapped_memory
+        && !last_written_surface->memory_read_seen
+        && context->record.color_surface.data.address() == last_written_surface->data.address();
+    bool rect_only = false;
+    int32_t small_x0 = 0;
+    int32_t small_y0 = 0;
+    int32_t small_x1 = 0;
+    int32_t small_y1 = 0;
+    if (small_draws_only) {
+        if (context->small_draw_x1 > context->small_draw_x0 && context->small_draw_y1 > context->small_draw_y0) {
+            constexpr int32_t tile = 32;
+            const float scale = (state.res_multiplier > 0.0f ? state.res_multiplier : 1.0f) * tile;
+            small_x0 = std::clamp(static_cast<int32_t>(std::floor(context->small_draw_x0 / scale)) * tile,
+                0, static_cast<int32_t>(last_written_surface->original_width));
+            small_y0 = std::clamp(static_cast<int32_t>(std::floor(context->small_draw_y0 / scale)) * tile,
+                0, static_cast<int32_t>(last_written_surface->original_height));
+            small_x1 = std::clamp(static_cast<int32_t>(std::ceil(context->small_draw_x1 / scale)) * tile,
+                0, static_cast<int32_t>(last_written_surface->original_width));
+            small_y1 = std::clamp(static_cast<int32_t>(std::ceil(context->small_draw_y1 / scale)) * tile,
+                0, static_cast<int32_t>(last_written_surface->original_height));
+        }
+        // Written back at most every few frames: converting even the small
+        // passes' corner of a big float target cost a race 8 ms a frame
+        // (Sonic & All-Stars Racing Transformed), and its colours stay right
+        // with memory a few frames behind.
+        constexpr uint64_t SMALL_SYNC_INTERVAL = 8;
+        const bool too_soon = state.frame_timestamp < last_written_surface->next_partial_sync_frame;
+        if (!too_soon && small_x1 > small_x0 && small_y1 > small_y0)
+            last_written_surface->next_partial_sync_frame = state.frame_timestamp + SMALL_SYNC_INTERVAL;
+        if (too_soon || small_x1 <= small_x0 || small_y1 <= small_y0) {
+            // Only big draws: the target stays on the GPU, as with sync off.
+            last_written_surface->writeback_partial = true;
+#ifdef VITA3K_IDENTITY_MEMORY
+            arm_write_watch(context->mem, *last_written_surface);
+#endif
+            switch_trace(SwitchTrace::SurfaceSyncSkip,
+                (uint32_t(last_written_surface->original_width) << 16) | last_written_surface->original_height);
+            log_sync_outcome(*last_written_surface, SyncOutcome::Skipped,
+                "left on the GPU at a scene end (no draw within surface-sync-max-pixels)");
+            return nullptr;
+        }
+        rect_only = !sync_from_raw && is_swizzle_identity
+            && (!needs_copy_buffer || surface_is_repacked_float(*last_written_surface));
+    }
+
     int32_t sync_x0 = 0;
     int32_t sync_y0 = 0;
     int32_t sync_x1 = last_written_surface->original_width;
     int32_t sync_y1 = last_written_surface->original_height;
-    if (can_clamp) {
+    if (rect_only) {
+        sync_x0 = small_x0;
+        sync_y0 = small_y0;
+        sync_x1 = small_x1;
+        sync_y1 = small_y1;
+    } else if (can_clamp) {
         if (last_written_surface->rendered_w > 0)
             sync_x1 = std::min(sync_x1, static_cast<int32_t>(last_written_surface->rendered_w));
         if (last_written_surface->rendered_h > 0)
@@ -2544,7 +3133,7 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
             return nullptr;
     }
     // Never past the size the game last bound (Madden NFL 13 crashed when a
-    // smaller re-bind was written back at the old size).
+    // smaller re-bind was written back at the old size). From Vita3K-Plus (nckstwrt).
     if (last_written_surface->bound_width > 0 && last_written_surface->bound_height > 0) {
         sync_x1 = std::min(sync_x1, static_cast<int32_t>(last_written_surface->bound_width));
         sync_y1 = std::min(sync_y1, static_cast<int32_t>(last_written_surface->bound_height));
@@ -2647,12 +3236,32 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
         .imageExtent = { last_written_surface->original_width, last_written_surface->original_height, 1 }
     };
     if (clamp_sync) {
-        copy.bufferOffset += static_cast<uint32_t>(sync_y0) * last_written_surface->stride_bytes
-            + static_cast<uint32_t>(sync_x0) * guest_bpp;
+        if (needs_copy_buffer)
+            // The float repack's buffer holds host texels at the guest pitch.
+            copy.bufferOffset += (static_cast<uint32_t>(sync_y0) * pixel_stride + static_cast<uint32_t>(sync_x0))
+                * static_cast<uint32_t>(vk::blockSize(last_written_surface->texture.format));
+        else
+            copy.bufferOffset += static_cast<uint32_t>(sync_y0) * last_written_surface->stride_bytes
+                + static_cast<uint32_t>(sync_x0) * guest_bpp;
         copy.imageOffset = vk::Offset3D{ sync_x0, sync_y0, 0 };
         copy.imageExtent = vk::Extent3D{ sync_width, sync_height, 1 };
     }
     cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, buffer, copy);
+
+    last_written_surface->sync_rect_only = rect_only;
+    last_written_surface->writeback_partial = rect_only && clamp_sync;
+#ifdef VITA3K_IDENTITY_MEMORY
+    disarm_write_watch(*last_written_surface, &context->mem);
+#endif
+    switch_trace(SwitchTrace::SurfaceSync, (sync_width << 16) | sync_height);
+    if (scene_end) {
+        if (rect_only)
+            log_sync_outcome(*last_written_surface, SyncOutcome::SmallDraws,
+                "only what draws within surface-sync-max-pixels covered is written back at scene ends",
+                sync_x0, sync_y0, sync_x1, sync_y1);
+        else
+            log_sync_outcome(*last_written_surface, SyncOutcome::Whole, "written back whole at scene ends");
+    }
 
     if (last_written_surface->gpu_read_needs_barrier) {
         const vk::BufferMemoryBarrier barrier{
@@ -2876,21 +3485,28 @@ const uint8_t *VKSurfaceCache::prepare_color_transfer(const SceGxmTransferImage 
 static void convert_synced_surface(const MemState &mem, ColorSurfaceCacheInfo *surface, const vk::Rect2D &region) {
     const uint32_t pixel_stride = (surface->stride_bytes * 8) / gxm::bits_per_pixel(surface->format);
     uint8_t *pixels = surface->data.cast<uint8_t>().get(mem);
+    // Only the rows the GPU copied leave the CPU cache
+    const auto invalidate_copy = [&]() {
+        const vk::DeviceSize texel = vk::blockSize(surface->texture.format);
+        const vk::DeviceSize first = (vk::DeviceSize(region.offset.y) * pixel_stride + region.offset.x) * texel;
+        const vk::DeviceSize last = (vk::DeviceSize(region.offset.y + region.extent.height - 1) * pixel_stride + region.offset.x + region.extent.width) * texel;
+        surface->copy_buffer->invalidate(first, last - first);
+    };
 
     if (surface_is_repacked_float(*surface)) {
-        surface->copy_buffer->invalidate(0, VK_WHOLE_SIZE);
+        invalidate_copy();
         pack_float_surface(pixels, static_cast<const uint8_t *>(surface->copy_buffer->mapped_data), *surface, region);
         return;
     }
 
     if (surface_is_repacked_u4u4u4u4(*surface)) {
-        surface->copy_buffer->invalidate(0, VK_WHOLE_SIZE);
+        invalidate_copy();
         pack_rgba8_to_u4u4u4u4(pixels, static_cast<const uint8_t *>(surface->copy_buffer->mapped_data), pixel_stride, region, surface->swizzle);
         return;
     }
 
     if (format_need_additional_memory(surface->format)) {
-        surface->copy_buffer->invalidate(0, VK_WHOLE_SIZE);
+        invalidate_copy();
 
         // special case, use a custom function (the context of another size or format is replaced)
         const bool is_swizzle_identity = surface->swizzle.r == vk::ComponentSwizzle::eR;
@@ -2928,6 +3544,57 @@ static void convert_synced_surface(const MemState &mem, ColorSurfaceCacheInfo *s
     }
 }
 
+#ifdef __SWITCH__
+static void copy_readback_to_guest(const MemState &mem, Address address, const uint8_t *source,
+    uint32_t size, const renderer::texture::ReadbackRows &rows) {
+    const uint32_t row_count = rows.count ? rows.count : 1;
+    const uint32_t row_stride = rows.count ? rows.stride : size;
+    const uint32_t row_bytes = rows.count ? rows.row_bytes : size;
+    for (uint32_t row = 0; row < row_count; ++row) {
+        const uint32_t row_offset = row * row_stride;
+        uint32_t copied = 0;
+        while (copied < row_bytes) {
+            const Address destination = address + row_offset + copied;
+            const uint32_t bytes = std::min<uint32_t>(row_bytes - copied, KiB(4) - destination % KiB(4));
+            memcpy(Ptr<uint8_t>(destination).get(mem), source + row_offset + copied, bytes);
+            copied += bytes;
+        }
+    }
+}
+
+void VKSurfaceCache::perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request, const uint8_t *source) {
+    if (!request.cache_info) {
+        copy_readback_to_guest(mem, request.location, source, request.size, request.rows);
+        return;
+    }
+
+    const std::lock_guard<std::mutex> lock(post_sync_mutex);
+    ColorSurfaceCacheInfo &surface = *request.cache_info;
+    if (surface.generation != request.generation)
+        return;
+
+    copy_readback_to_guest(mem, request.location, source, request.size, request.rows);
+
+    if (surface.sync_generation == request.sync_generation) {
+        surface.synced_hash_valid = !request.partial;
+        if (surface.synced_hash_valid)
+            surface.synced_hash = hash_synced_surface(mem, surface);
+    }
+}
+
+void VKSurfaceCache::record_buffer_sync_hash(const MemState &mem, const BufferSyncRequest &request) {
+    if (!request.cache_info)
+        return;
+    const std::lock_guard<std::mutex> lock(post_sync_mutex);
+    ColorSurfaceCacheInfo &surface = *request.cache_info;
+    if (surface.generation != request.generation || surface.sync_generation != request.sync_generation)
+        return;
+    surface.synced_hash_valid = !request.partial;
+    if (surface.synced_hash_valid)
+        surface.synced_hash = hash_synced_surface(mem, surface);
+}
+#endif
+
 void VKSurfaceCache::perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request) {
     const std::lock_guard<std::mutex> lock(post_sync_mutex);
     ColorSurfaceCacheInfo &surface = *request.cache_info;
@@ -2936,8 +3603,14 @@ void VKSurfaceCache::perform_post_surface_sync(const MemState &mem, const PostSu
 
     convert_synced_surface(mem, &surface, request.rect);
 #ifdef __SWITCH__
-    surface.synced_hash = hash_synced_surface(mem, surface);
-    surface.synced_hash_valid = true;
+    // Part of the target written back leaves the rest of guest memory behind
+    // the GPU copy: there is nothing to compare CPU writes against, as with
+    // sync off.
+    if (surface.sync_generation == request.sync_generation) {
+        surface.synced_hash_valid = !request.partial;
+        if (surface.synced_hash_valid)
+            surface.synced_hash = hash_synced_surface(mem, surface);
+    }
 #endif
 }
 
@@ -2954,8 +3627,11 @@ void VKSurfaceCache::note_cpu_write(const Address address) {
     if (it == color_address_lookup.begin())
         return;
     --it;
-    if (it->first + it->second->total_bytes > address)
+    if (static_cast<uint64_t>(it->first) + it->second->total_bytes > address) {
         it->second->last_frame_cpu_written = state.frame_timestamp;
+        if (it->second->dirty)
+            *it->second->dirty = true;
+    }
 }
 
 vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const void> address, uint32_t pitch, Viewport &viewport) {
@@ -3009,6 +3685,30 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
     }
 
     return nullptr;
+}
+
+std::string VKSurfaceCache::describe_presentation_miss(Ptr<const void> address, uint32_t pitch) const {
+    const auto describe = [](Address at, const ColorSurfaceCacheInfo &info) {
+        return fmt::format("0x{:X} {}x{} (drawn {}x{}), stride {} bytes, format 0x{:X}, {} bytes", at, info.width, info.height,
+            info.rendered_w, info.rendered_h, info.stride_bytes, static_cast<uint32_t>(info.format), info.total_bytes);
+    };
+    std::string text = fmt::format("{} color surfaces", color_address_lookup.size());
+    const auto above = color_address_lookup.lower_bound(address.address());
+    if (above != color_address_lookup.end() && above->first != address.address())
+        text += fmt::format("; next above: {}", describe(above->first, *above->second));
+    auto below = color_address_lookup.upper_bound(address.address());
+    if (below == color_address_lookup.begin())
+        return text + "; none at or below the frame";
+    --below;
+    const ColorSurfaceCacheInfo &info = *below->second;
+    text += fmt::format("; at or below: {}", describe(below->first, info));
+    if (info.data.address() + info.total_bytes <= address.address())
+        return text + ": it ends before the frame";
+    if (info.stride_bytes != pitch * 4)
+        return text + fmt::format(": its stride is not the frame's ({} bytes)", pitch * 4);
+    if ((address.address() - below->first) % (pitch * 4) != 0)
+        return text + ": the frame does not start on one of its lines";
+    return text + ": the frame's lines are past its end";
 }
 
 std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch) {

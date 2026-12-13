@@ -118,7 +118,7 @@ Result show_picker(fs::path &resulting_path, const std::vector<FileFilter> &filt
     resulting_path.clear();
 
     if (default_path.empty() || !fs::exists(default_path))
-        default_path = fs::path("sdmc:/switch/vita3k/");
+        default_path = fs::path(VITA3K_SWITCH_SD_DIR);
     if (fs::exists(default_path) && !fs::is_directory(default_path))
         default_path = parent_path(default_path);
     if (!fs::exists(default_path))

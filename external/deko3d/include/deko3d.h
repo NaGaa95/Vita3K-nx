@@ -1225,6 +1225,8 @@ extern "C" {
 
 DkDevice dkDeviceCreate(DkDeviceMaker const* maker);
 void dkDeviceDestroy(DkDevice obj);
+// libnx's, to map memory at chosen addresses
+struct NvAddressSpace* dkDeviceGetAddrSpace(DkDevice obj);
 uint64_t dkDeviceGetCurrentTimestamp(DkDevice obj);
 uint64_t dkDeviceGetCurrentTimestampInNs(DkDevice obj);
 DK_CONSTEXPR uint64_t dkTimestampToNs(uint64_t ts);

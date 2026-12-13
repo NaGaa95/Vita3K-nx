@@ -61,7 +61,7 @@ void yuv420_texture_to_rgb(YUVConversionCache &cache, uint8_t *dst, const uint8_
         src + layout_width * layout_height + layout_width * layout_height / 4, // V Slice (for P3)
     };
     // YVU textures store the V plane first (Uncharted's camera pictures were
-    // green).
+    // green). From Vita3K-Plus (nckstwrt).
     if (v_plane_first)
         std::swap(slices[1], slices[2]);
 

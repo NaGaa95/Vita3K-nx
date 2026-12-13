@@ -29,7 +29,10 @@
 #include <self.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <fstream>
+#include <new>
 #include <span>
 
 // Credits to TeamMolecule for their original work on this https://github.com/TeamMolecule/sceutils
@@ -654,25 +657,88 @@ static void traverse_directory(Fat16::Image &img, Fat16::Entry mee, const fs::pa
     }
 }
 
+// The partition image libfat16 reads. libfat16 follows a file's cluster chain
+// from its first cluster for every chunk it reads, one seek and a two-byte read
+// per cluster; from a file each of those is a storage round trip, which on the
+// Switch's SD card kept the firmware install on vs0 for minutes. So the image
+// is read into memory when it fits, and otherwise read from the file through a
+// large buffer.
+struct FatImageSource {
+    FILE *file = nullptr;
+    std::vector<std::uint8_t> data;
+    std::uint64_t pos = 0;
+};
+
+static bool load_fat_image(FatImageSource &source) {
+    if (fseek(source.file, 0, SEEK_END) != 0)
+        return false;
+    const long size = ftell(source.file);
+    fseek(source.file, 0, SEEK_SET);
+    if (size <= 0)
+        return false;
+    try {
+        source.data.resize(static_cast<size_t>(size));
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    if (fread(source.data.data(), 1, source.data.size(), source.file) != source.data.size()) {
+        source.data.clear();
+        source.data.shrink_to_fit();
+        fseek(source.file, 0, SEEK_SET);
+        return false;
+    }
+    return true;
+}
+
 void extract_fat(const fs::path &partition_path, const std::string &partition, const fs::path &vita_fs_path) {
-    FILE *f = FOPEN((partition_path / partition).native().c_str(), "rb");
+    const auto start = std::chrono::steady_clock::now();
+    FatImageSource source;
+    source.file = FOPEN((partition_path / partition).native().c_str(), "rb");
+    if (!source.file) {
+        LOG_ERROR("Cannot open the firmware partition image {}", partition);
+        return;
+    }
+    std::vector<char> file_buffer;
+    const bool in_memory = load_fat_image(source);
+    if (!in_memory) {
+        file_buffer.resize(1024 * 1024);
+        setvbuf(source.file, file_buffer.data(), _IOFBF, file_buffer.size());
+    }
+
     Fat16::Image img(
-        f,
+        &source,
         // Read hook
         [](void *userdata, void *buffer, std::uint32_t size) -> std::uint32_t {
-            return static_cast<std::uint32_t>(fread(buffer, 1, size, (FILE *)userdata));
+            FatImageSource &src = *static_cast<FatImageSource *>(userdata);
+            if (src.data.empty())
+                return static_cast<std::uint32_t>(fread(buffer, 1, size, src.file));
+            const std::uint64_t left = src.pos < src.data.size() ? src.data.size() - src.pos : 0;
+            const std::uint32_t count = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, left));
+            std::memcpy(buffer, src.data.data() + src.pos, count);
+            src.pos += count;
+            return count;
         },
-        // Seek hook
+        // Seek hook (the offset is signed for the relative modes, as fseek's)
         [](void *userdata, std::uint32_t offset, int mode) -> std::uint32_t {
-            fseek((FILE *)userdata, offset, (mode == Fat16::IMAGE_SEEK_MODE_BEG ? SEEK_SET : (mode == Fat16::IMAGE_SEEK_MODE_CUR ? SEEK_CUR : SEEK_END)));
-
-            return ftell((FILE *)userdata);
+            FatImageSource &src = *static_cast<FatImageSource *>(userdata);
+            if (src.data.empty()) {
+                fseek(src.file, static_cast<std::int32_t>(offset), (mode == Fat16::IMAGE_SEEK_MODE_BEG ? SEEK_SET : (mode == Fat16::IMAGE_SEEK_MODE_CUR ? SEEK_CUR : SEEK_END)));
+                return ftell(src.file);
+            }
+            const std::int64_t base = mode == Fat16::IMAGE_SEEK_MODE_BEG ? 0
+                : mode == Fat16::IMAGE_SEEK_MODE_CUR                     ? static_cast<std::int64_t>(src.pos)
+                                                                         : static_cast<std::int64_t>(src.data.size());
+            const std::int64_t target = base + (mode == Fat16::IMAGE_SEEK_MODE_BEG ? static_cast<std::int64_t>(offset) : static_cast<std::int32_t>(offset));
+            src.pos = static_cast<std::uint64_t>(std::clamp<std::int64_t>(target, 0, static_cast<std::int64_t>(src.data.size())));
+            return static_cast<std::uint32_t>(src.pos);
         });
 
     Fat16::Entry first;
     traverse_directory(img, first, vita_fs_path / partition.substr(0, 3));
 
-    fclose(f);
+    fclose(source.file);
+    LOG_INFO("Firmware: extracted {} ({}) in {} ms", partition, in_memory ? "read into memory" : "read from the file",
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
 std::string decompress_segments(const std::vector<uint8_t> &decrypted_data, const uint64_t &size) {

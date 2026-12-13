@@ -23,10 +23,17 @@
 #include <kernel/state.h>
 #include <packages/functions.h>
 #include <renderer/state.h>
+#include <util/lock_and_find.h>
+#include <util/switch_thread.h>
 #include <util/types.h>
 #include <util/switch_overlay.h>
 
 #include <util/tracy.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+
 TRACY_MODULE_NAME(SceDisplay);
 
 static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, SceUInt32 vcount, const bool is_since_setbuf, const bool is_cb) {
@@ -37,10 +44,35 @@ static SceInt32 display_wait(EmuEnvState &emuenv, SceUID thread_id, SceUInt32 vc
     if (const int rate = emuenv.display.active_vblank_rate; is_since_setbuf && rate > 60 && emuenv.display.keep_60hz)
         vcount = rate / 60;
 
+#ifdef __SWITCH__
+    // How the game paces itself: 2 vblanks per frame is a 30 fps cap. Logged when it changes, the
+    // first 20 times; a game that switches every few frames (Tearaway: 40,000 lines in one session)
+    // then gets one line a minute with the count.
+    static std::atomic<SceUInt32> logged_vcount{ 0 };
+    static std::atomic<uint32_t> vcount_changes{ 0 };
+    static std::atomic<uint64_t> vcount_summary_at{ 0 };
+    switch_display_vblanks = static_cast<int>(vcount);
+    if (logged_vcount.exchange(vcount, std::memory_order_relaxed) != vcount) {
+        const uint32_t changes = vcount_changes.fetch_add(1, std::memory_order_relaxed) + 1;
+        const int rate = emuenv.display.active_vblank_rate;
+        if (changes <= 20) {
+            LOG_INFO("Display: the game now waits for {} vblank(s){} (a {} fps cap at {} Hz)", vcount,
+                is_since_setbuf ? " after a framebuffer change" : "", rate / vcount, rate);
+        } else {
+            const uint64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            uint64_t at = vcount_summary_at.load(std::memory_order_relaxed);
+            if (now_s >= at + 60 && vcount_summary_at.compare_exchange_strong(at, now_s, std::memory_order_relaxed))
+                LOG_INFO("Display: the game has changed its vblank wait {} times so far (now {}); logged once a minute from here", changes, vcount);
+        }
+    }
+#endif
+
+    switch_trace(SwitchTrace::VblankWaitBegin, vcount);
     // A wait for the set framebuffer ends vcount - 1 vblanks after the one the framebuffer is shown from
     const SceInt32 result = is_since_setbuf
         ? wait_until_vblank(emuenv, *thread, emuenv.display.last_setframe_vblank_count + vcount - 1, is_cb)
         : wait_vblank_start(emuenv, *thread, vcount, is_cb);
+    switch_trace(SwitchTrace::VblankWaitEnd);
     if (result < 0)
         return result;
 
@@ -153,6 +185,18 @@ EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, Sc
         // which we do not support
         STUBBED("SCE_DISPLAY_SETBUF_IMMEDIATE is not supported");
     }
+
+#ifdef __SWITCH__
+    // Frame size and layout, logged when they change (a smaller frame than the
+    // Vita's 960x544 is placed and scaled by the renderer).
+    {
+        const std::lock_guard<std::mutex> guard(emuenv.display.display_info_mutex);
+        const DisplayFrameInfo &last = emuenv.display.next_rendered_frame;
+        if (last.image_size.x != pFrameBuf->width || last.image_size.y != pFrameBuf->height || last.pitch != pFrameBuf->pitch)
+            LOG_INFO("Display: framebuffer {}x{}, pitch {} pixels, at {}", pFrameBuf->width, pFrameBuf->height, pFrameBuf->pitch,
+                log_hex(pFrameBuf->base.address()));
+    }
+#endif
 
     DisplayFrameInfo info;
     info.base = pFrameBuf->base;

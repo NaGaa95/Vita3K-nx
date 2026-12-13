@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <chrono>
 #include <renderer/profile.h>
 #include <renderer/shaders.h>
 #include <renderer/types.h>
@@ -27,7 +28,6 @@
 
 #include <shader/spirv_recompiler.h>
 
-#include <chrono>
 #include <cstring>
 #include <iomanip>
 #include <thread>
@@ -654,6 +654,10 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
 
     // No... It doesn't exist. Now we try to find each object. If it doesn't exist then we can kind
     // of compile it again.
+#ifdef __SWITCH__
+    // A program built mid-game stalls this thread; how long, for the log.
+    const auto build_start = std::chrono::steady_clock::now();
+#endif
 
     // update the hints
     context.shader_hints.color_format = state.color_surface.colorFormat;

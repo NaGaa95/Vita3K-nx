@@ -19,6 +19,7 @@
 
 #include <deko3d.h>
 
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -29,6 +30,22 @@ namespace renderer::deko3d {
 
 // the library aborts when it gets no memory
 bool has_memory(uint32_t size);
+
+// The library makes the pages of a block uncached for the CPU unless the block is CPU cached, and
+// cached again when it is destroyed. Memory only the GPU uses needs neither: with these flags its
+// pages stay as they are, and what the CPU wrote there before has to be flushed once, with
+// flush_gpu_only, before the GPU uses the block.
+bool is_gpu_only(uint32_t flags);
+uint32_t gpu_only_flags(uint32_t flags);
+void flush_gpu_only(DkMemBlock block);
+
+// Gives whole pages the GPU used back to the heap. Locks and counters do not work in a page that
+// stayed uncached, so one that cannot be made cached again is kept out of the heap.
+void free_gpu_pages(void *memory, size_t size);
+
+// The memory of the library (DkDeviceMaker::cbAlloc and cbFree)
+DkResult allocate_device_memory(void *user_data, size_t alignment, size_t size, void **memory);
+void free_device_memory(void *user_data, void *memory);
 
 struct Block {
     DkMemBlock handle = nullptr;
@@ -56,8 +73,9 @@ public:
     bool create(DkDevice device, uint32_t capacity, const char *name, uint32_t alignment, bool cpu_cached = false);
     void destroy();
 
-    // nullptr when it cannot fit
-    uint8_t *allocate(uint32_t size, DkGpuAddr &address);
+    // nullptr when it cannot fit. The bytes before, counted back from the allocation, are in the ring too (they are
+    // not allocated, only addresses that the GPU can read).
+    uint8_t *allocate(uint32_t size, DkGpuAddr &address, uint32_t before = 0);
 
     uint64_t get_head() const {
         return head;
@@ -78,6 +96,11 @@ private:
     uint64_t head = 0;
     uint64_t tail = 0;
     uint32_t capacity = 0;
+
+    // a division of 64 bits is slow in the 32-bit build
+    uint32_t offset_of(uint64_t position) const {
+        return std::has_single_bit(capacity) ? static_cast<uint32_t>(position) & (capacity - 1) : static_cast<uint32_t>(position % capacity);
+    }
 };
 
 struct Allocation {

@@ -34,6 +34,7 @@ TRACY_MODULE_NAME(taiHEN);
 // substitute library for instruction relocation (from comex/substitute, LGPLv2.1+)
 #include <substitute_api.h>
 
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -161,9 +162,34 @@ static Address decode_lle_stub_target(const uint32_t *stub) {
     return (static_cast<Address>(hi) << 16) | lo;
 }
 
-// Check if a stub is an SVC (HLE) stub: svc #0; mov pc, lr; NID
+// Check if a stub is an HLE stub (svc #0; mov pc, lr; NID, or a native veneer)
 static bool is_svc_stub(const uint32_t *stub) {
-    return stub[0] == arm::ARM_SVC && stub[1] == arm::ARM_MOV_PC_LR;
+    return is_hle_stub(stub);
+}
+
+// Writes code that may be running: with native execution through
+// write_guest_code, which keeps it executable throughout.
+static void write_code(EmuEnvState &emuenv, Address address, const void *data, uint32_t size) {
+#ifdef VITA3K_NATIVE_CPU
+    if (!write_guest_code(emuenv.mem, address, data, size))
+        LOG_ERROR("taiHEN: could not write code at {}", log_hex(address));
+#else
+    std::memcpy(Ptr<uint8_t>(address).get(emuenv.mem), data, size);
+#endif
+    emuenv.kernel.invalidate_jit_cache(address, size);
+}
+
+// A trampoline, written: with native execution it becomes code now (else its
+// first run would make it code).
+static void finish_trampoline(EmuEnvState &emuenv, Address address, uint32_t size) {
+#ifdef VITA3K_NATIVE_CPU
+    if (!set_guest_code_executable(emuenv.mem, address, size))
+        LOG_ERROR("taiHEN: could not make the trampoline at {} executable", log_hex(address));
+#else
+    (void)emuenv;
+    (void)address;
+    (void)size;
+#endif
 }
 
 // A NID names a function, not a library, so prefer the library-keyed export when we know the library.
@@ -188,12 +214,31 @@ static void redirect_export(KernelState &kernel, uint32_t func_nid, Address from
     }
 }
 
+// TAI_MAIN_MODULE is a null name: the process's own executable, its eboot.bin
+// (else the first module it loaded). The caller holds the kernel mutex.
+static std::string main_module_name(EmuEnvState &emuenv) {
+    const auto &modules = emuenv.kernel.loaded_modules;
+    for (const auto &[uid, mod] : modules) {
+        const std::string path = mod->info.path;
+        if (path.ends_with("eboot.bin") || (!emuenv.self_path.empty() && path.ends_with(emuenv.self_path)))
+            return mod->info.module_name;
+    }
+    return modules.empty() ? std::string() : std::string(modules.begin()->second->info.module_name);
+}
+
+// For logs: a name, or what a null one means.
+static const char *shown_module(const char *module_name) {
+    return module_name ? module_name : "(main module)";
+}
+
 // Find the import stub address for a given NID within a specific module
-static Address find_import_stub_in_module(EmuEnvState &emuenv, const char *module_name, uint32_t func_nid) {
+static Address find_import_stub_in_module(EmuEnvState &emuenv, const char *module_name_or_main, uint32_t func_nid) {
+    const std::string wanted = module_name_or_main ? std::string(module_name_or_main) : main_module_name(emuenv);
+    const char *module_name = wanted.c_str();
     // Find the module UID
     SceUID mod_uid = -1;
     for (const auto &[uid, mod] : emuenv.kernel.loaded_modules) {
-        if (std::string(mod->info.module_name) == module_name) {
+        if (std::string(mod->info.module_name) == wanted) {
             mod_uid = uid;
             break;
         }
@@ -275,12 +320,13 @@ static SceUID create_hook(EmuEnvState &emuenv, TaihenState *state, SceUID thread
     hook_user->old = original_func; // Original function / trampoline
 
     // Patch the target to jump to hook_func
-    stub[0] = arm::encode_arm_inst(arm::Instruction::MOVW, static_cast<uint16_t>(hook_func), arm::REG_IP);
-    stub[1] = arm::encode_arm_inst(arm::Instruction::MOVT, static_cast<uint16_t>(hook_func >> 16), arm::REG_IP);
-    stub[2] = arm::encode_arm_inst(arm::Instruction::BRANCH, 0, arm::REG_IP);
-
-    // Invalidate JIT cache
-    emuenv.kernel.invalidate_jit_cache(target_addr, 12);
+    finish_trampoline(emuenv, trampoline_addr, 12);
+    const uint32_t patch[3] = {
+        arm::encode_arm_inst(arm::Instruction::MOVW, static_cast<uint16_t>(hook_func), arm::REG_IP),
+        arm::encode_arm_inst(arm::Instruction::MOVT, static_cast<uint16_t>(hook_func >> 16), arm::REG_IP),
+        arm::encode_arm_inst(arm::Instruction::BRANCH, 0, arm::REG_IP),
+    };
+    write_code(emuenv, target_addr, patch, sizeof(patch));
     emuenv.kernel.invalidate_jit_cache(trampoline_addr, 12);
 
     // Store hook info for release
@@ -395,16 +441,15 @@ static SceUID create_inline_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
     make_jump_patch(&jp, code_addr, hook_func, jp_arch);
     int jp_size = reinterpret_cast<uint8_t *>(jp) - jump_buf;
 
-    // Write jump patch to function start
-    uint8_t *target = Ptr<uint8_t>(code_addr).get(emuenv.mem);
-    memcpy(target, jump_buf, jp_size);
-    // NOP remaining bytes in patch region
+    // Write jump patch to function start, the rest of the patch region NOPs
+    finish_trampoline(emuenv, trampoline_addr, static_cast<uint32_t>(trampoline_total));
+    std::vector<uint8_t> patch(saved);
+    memcpy(patch.data(), jump_buf, jp_size);
     if (is_thumb) {
-        for (int i = jp_size; i < copy_size; i += sizeof(arm::THUMB_NOP))
-            memcpy(&target[i], &arm::THUMB_NOP, sizeof(arm::THUMB_NOP));
+        for (int i = jp_size; i + static_cast<int>(sizeof(arm::THUMB_NOP)) <= copy_size; i += sizeof(arm::THUMB_NOP))
+            memcpy(&patch[i], &arm::THUMB_NOP, sizeof(arm::THUMB_NOP));
     }
-
-    emuenv.kernel.invalidate_jit_cache(code_addr, copy_size);
+    write_code(emuenv, code_addr, patch.data(), static_cast<uint32_t>(patch.size()));
     emuenv.kernel.invalidate_jit_cache(trampoline_addr, trampoline_total);
 
     auto hook = std::make_unique<TaiHook>();
@@ -449,6 +494,7 @@ static SceUID create_export_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
     }
     uint32_t *trampoline = Ptr<uint32_t>(trampoline_addr).get(emuenv.mem);
     write_arm_stub(trampoline, original_addr);
+    finish_trampoline(emuenv, trampoline_addr, 12);
 
     Address hook_user_addr = alloc(emuenv.mem, sizeof(TaiHookUser), "taihen_hook_user");
     if (!hook_user_addr) {
@@ -471,8 +517,9 @@ static SceUID create_export_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
         if (!is_svc_stub(stub)) {
             Address current = decode_lle_stub_target(stub);
             if (current == original_addr) {
-                write_arm_stub(stub, hook_func);
-                emuenv.kernel.invalidate_jit_cache(stub_addr, 12);
+                uint32_t patch[3];
+                write_arm_stub(patch, hook_func);
+                write_code(emuenv, stub_addr, patch, sizeof(patch));
                 patched_count++;
             }
         }
@@ -512,7 +559,8 @@ EXPORT(SceUID, taiHookFunctionExportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
         return SCE_KERNEL_ERROR_ERROR;
 
     auto *hargs = reinterpret_cast<TaiHookArgs *>(args.get(emuenv.mem));
-    const char *module_name = Ptr<const char>(hargs->module_name).get(emuenv.mem);
+    // A null name is TAI_MAIN_MODULE: the game's own executable.
+    const char *module_name = hargs->module_name ? Ptr<const char>(hargs->module_name).get(emuenv.mem) : nullptr;
     uint32_t func_nid = hargs->func_nid;
     Address hook_func = hargs->hook_func;
 
@@ -524,7 +572,7 @@ EXPORT(SceUID, taiHookFunctionExportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
     }
 
     if (!export_addr) {
-        LOG_WARN("taiHookFunctionExportForUser: NID {} not found in exports (module '{}')", log_hex(func_nid), module_name);
+        LOG_WARN("taiHookFunctionExportForUser: NID {} not found in exports (module '{}')", log_hex(func_nid), shown_module(module_name));
         return TAI_ERROR_NOT_FOUND;
     }
 
@@ -543,7 +591,7 @@ EXPORT(SceUID, taiHookFunctionExportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
     *p_hook.get(emuenv.mem) = state->hooks[uid]->hook_user_addr;
 
     LOG_DEBUG("taiHookFunctionExportForUser: hooked NID {} (module '{}') at {} → {}, uid=0x{:X}",
-        log_hex(func_nid), module_name, log_hex(export_addr), log_hex(hook_func), uid);
+        log_hex(func_nid), shown_module(module_name), log_hex(export_addr), log_hex(hook_func), uid);
     return uid;
 }
 
@@ -557,7 +605,8 @@ EXPORT(SceUID, taiHookFunctionImportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
         return SCE_KERNEL_ERROR_ERROR;
 
     auto *hargs = reinterpret_cast<TaiHookArgs *>(args.get(emuenv.mem));
-    const char *module_name = Ptr<const char>(hargs->module_name).get(emuenv.mem);
+    // A null name is TAI_MAIN_MODULE: the game's own executable.
+    const char *module_name = hargs->module_name ? Ptr<const char>(hargs->module_name).get(emuenv.mem) : nullptr;
     uint32_t func_nid = hargs->func_nid;
     Address hook_func = hargs->hook_func;
 
@@ -570,7 +619,7 @@ EXPORT(SceUID, taiHookFunctionImportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
     }
 
     if (!stub_addr) {
-        LOG_WARN("taiHookFunctionImportForUser: no stub for NID {} in module '{}'", log_hex(func_nid), module_name);
+        LOG_WARN("taiHookFunctionImportForUser: no stub for NID {} in module '{}'", log_hex(func_nid), shown_module(module_name));
         return TAI_ERROR_NOT_FOUND;
     }
 
@@ -583,7 +632,7 @@ EXPORT(SceUID, taiHookFunctionImportForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
     *p_hook.get(emuenv.mem) = state->hooks[uid]->hook_user_addr;
 
     LOG_DEBUG("taiHookFunctionImportForUser: hooked NID {} in '{}' stub={} → {}, uid=0x{:X}",
-        log_hex(func_nid), module_name, log_hex(stub_addr), log_hex(hook_func), uid);
+        log_hex(func_nid), shown_module(module_name), log_hex(stub_addr), log_hex(hook_func), uid);
     return uid;
 }
 
@@ -639,11 +688,18 @@ EXPORT(SceUID, taiHookFunctionOffsetForUser, Ptr<uint32_t> p_hook, Ptr<void> arg
     return uid;
 }
 
-EXPORT(int, taiGetModuleInfo, const char *module, Ptr<void> info) {
-    TRACY_FUNC(taiGetModuleInfo, module, info);
-    if (!module || !info) {
+EXPORT(int, taiGetModuleInfo, const char *module_or_main, Ptr<void> info) {
+    TRACY_FUNC(taiGetModuleInfo, module_or_main, info);
+    if (!info) {
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
+    // A null name (TAI_MAIN_MODULE) asks for the process's own executable.
+    std::string main_name;
+    if (!module_or_main) {
+        const std::lock_guard<std::mutex> kernel_lock(emuenv.kernel.mutex);
+        main_name = main_module_name(emuenv);
+    }
+    const char *module = module_or_main ? module_or_main : main_name.c_str();
 
     auto info_ptr = info.get(emuenv.mem);
     uint32_t user_size = *reinterpret_cast<uint32_t *>(info_ptr);
@@ -711,9 +767,7 @@ EXPORT(int, taiHookRelease, SceUID tai_uid, uint32_t hook_ref) {
 
     if (hook->type == TAI_HOOK_INLINE) {
         // Inline hook: restore original prologue bytes
-        uint8_t *target = Ptr<uint8_t>(hook->target_addr).get(emuenv.mem);
-        memcpy(target, hook->saved_bytes.data(), hook->saved_bytes.size());
-        emuenv.kernel.invalidate_jit_cache(hook->target_addr, hook->patch_size);
+        write_code(emuenv, hook->target_addr, hook->saved_bytes.data(), static_cast<uint32_t>(hook->saved_bytes.size()));
 
         // Restore export_nids if we have a NID
         if (hook->func_nid != 0) {
@@ -723,9 +777,7 @@ EXPORT(int, taiHookRelease, SceUID tai_uid, uint32_t hook_ref) {
         }
     } else if (hook->target_addr != 0) {
         // Import hook: restore original bytes at the patched stub
-        uint8_t *target = Ptr<uint8_t>(hook->target_addr).get(emuenv.mem);
-        memcpy(target, hook->saved_bytes.data(), hook->saved_bytes.size());
-        emuenv.kernel.invalidate_jit_cache(hook->target_addr, hook->saved_bytes.size());
+        write_code(emuenv, hook->target_addr, hook->saved_bytes.data(), static_cast<uint32_t>(hook->saved_bytes.size()));
     } else {
         // Fallback export hook (stub patching): restore export_nids + import stubs
         if (hook->func_nid != 0) {
@@ -742,8 +794,9 @@ EXPORT(int, taiHookRelease, SceUID tai_uid, uint32_t hook_ref) {
                 if (!is_svc_stub(stub)) {
                     Address current = decode_lle_stub_target(stub);
                     if (current == hook->hook_func) {
-                        write_arm_stub(stub, original_addr);
-                        emuenv.kernel.invalidate_jit_cache(bi->second.entry_address, 12);
+                        uint32_t patch[3];
+                        write_arm_stub(patch, original_addr);
+                        write_code(emuenv, bi->second.entry_address, patch, sizeof(patch));
                     }
                 }
             }
@@ -784,11 +837,8 @@ EXPORT(SceUID, taiInjectAbs, Ptr<void> dest, Ptr<const void> src, uint32_t size)
     inject.saved_data.resize(size);
     std::memcpy(inject.saved_data.data(), dest_ptr, size);
 
-    // write injection
-    std::memcpy(dest_ptr, src_ptr, size);
-
-    // invalidate JIT cache
-    emuenv.kernel.invalidate_jit_cache(dest.address(), size);
+    // write injection (data, or code that may be running)
+    write_code(emuenv, dest.address(), src_ptr, size);
 
     SceUID uid = inject.uid;
     state->injections[uid] = std::move(inject);
@@ -861,9 +911,7 @@ EXPORT(int, taiInjectRelease, SceUID tai_uid) {
     }
 
     auto &inject = it->second;
-    auto dest_ptr = Ptr<void>(inject.dest).get(emuenv.mem);
-    std::memcpy(dest_ptr, inject.saved_data.data(), inject.saved_data.size());
-    emuenv.kernel.invalidate_jit_cache(inject.dest, static_cast<size_t>(inject.saved_data.size()));
+    write_code(emuenv, inject.dest, inject.saved_data.data(), static_cast<uint32_t>(inject.saved_data.size()));
 
     state->injections.erase(it);
 
@@ -1228,17 +1276,11 @@ EXPORT(int, module_get_export_func, SceUID pid, const char *modname, uint32_t li
     {
         const std::lock_guard<std::mutex> guard(emuenv.kernel.export_nids_mutex);
 
-        // Allocate 12 bytes for the stub in emulated memory
-        Address stub_addr = alloc(emuenv.mem, 12, "taihen_dynamic_stub");
+        const Address stub_addr = create_hle_stub(emuenv.mem, funcnid, "taihen_dynamic_stub");
         if (!stub_addr) {
             LOG_ERROR("module_get_export_func: failed to allocate dynamic stub for NID {}", log_hex(funcnid));
             return SCE_KERNEL_ERROR_NO_MEMORY;
         }
-
-        uint32_t *stub = Ptr<uint32_t>(stub_addr).get(emuenv.mem);
-        stub[0] = arm::ARM_SVC;
-        stub[1] = arm::ARM_MOV_PC_LR;
-        stub[2] = funcnid; // NID for dispatch
 
         // Register in export_nids so future lookups find it directly
         emuenv.kernel.export_nids.emplace(funcnid, stub_addr);
@@ -1301,17 +1343,17 @@ static void apply_plugin_hle_overrides(EmuEnvState &emuenv, KernelModule &module
             const Address entry = functions.entries[i].address();
             if (!has_hle_implementation(nid) || (entry && !(entry & 1) && is_svc_stub(Ptr<uint32_t>(entry).get(emuenv.mem))))
                 continue;
-            // svc #0, mov pc, lr and the NID
-            const Address stub_addr = alloc(emuenv.mem, 12, "kubridge_hle_override");
+            const Address stub_addr = create_hle_stub(emuenv.mem, nid, "kubridge_hle_override");
             if (!stub_addr) {
                 LOG_ERROR("taiHEN: failed to allocate the HLE override of NID {}", log_hex(nid));
                 continue;
             }
-            uint32_t *const stub = Ptr<uint32_t>(stub_addr).get(emuenv.mem);
-            stub[0] = arm::ARM_SVC;
-            stub[1] = arm::ARM_MOV_PC_LR;
-            stub[2] = nid;
+#ifdef VITA3K_NATIVE_CPU
+            // The table is in the module's code, and guest addresses are host addresses
+            write_code(emuenv, static_cast<Address>(reinterpret_cast<uintptr_t>(&functions.entries[i])), &stub_addr, sizeof(stub_addr));
+#else
             functions.entries[i] = Ptr<uint32_t>(stub_addr);
+#endif
             LOG_INFO("taiHEN: registered HLE override for NID {} ({}) at {}", log_hex(nid), import_name(nid), log_hex(stub_addr));
             count++;
         }
@@ -1334,6 +1376,15 @@ void load_taihen_plugins_for_title(EmuEnvState &emuenv, const std::string &title
         auto kernel_it = state->config.find("KERNEL");
         if (kernel_it != state->config.end()) {
             for (const auto &plugin_path : kernel_it->second) {
+                // Plugins that tune the Vita's own I/O (ioPlus, FdFix) have
+                // nothing to do here; the configs games' guides give list them.
+                std::string leaf = plugin_path.substr(plugin_path.find_last_of("/:") + 1);
+                for (char &c : leaf)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (leaf == "ioplus.skprx" || leaf == "fd_fix.skprx") {
+                    LOG_INFO("taiHEN: {} is not needed in Vita3K, skipped", plugin_path);
+                    continue;
+                }
                 LOG_INFO("taiHEN: loading kernel plugin: {}", plugin_path);
                 SceUID uid = load_module(emuenv, plugin_path);
                 if (uid < 0) {

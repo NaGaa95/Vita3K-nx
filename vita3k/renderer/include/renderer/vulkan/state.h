@@ -30,6 +30,7 @@
 #include <mutex>
 
 struct Config;
+struct DisplayFrameInfo;
 
 namespace renderer::vulkan {
 
@@ -162,6 +163,8 @@ struct VKState : public renderer::State {
     bool support_fsr = false;
     bool support_float16 = false;
     bool support_pipeline_creation_cache_control = false;
+    // Pipeline creation tells whether its pipeline cache had the pipeline (counted as compiled only when not).
+    bool support_pipeline_creation_feedback = false;
     // support for the VK_KHR_uniform_buffer_standard_layout extension, needed for memory mapping and texture viewport
     bool support_standard_layout = false;
     bool support_rasterized_order_access = false;
@@ -202,6 +205,13 @@ struct VKState : public renderer::State {
     }
 
     void render_frame(DisplayState &display, const GxmState &gxm, MemState &mem) override;
+    // Diagnostic: where the shown frames come from (the game's GPU surface or its
+    // memory), logged when that changes, and 600 frames in, how much of the
+    // shown frame is not black.
+    void log_presentation(const DisplayFrameInfo &frame, bool from_surface, MemState &mem);
+    uint64_t presented_frames = 0;
+    std::string presentation_last;
+    int presentation_logs = 0;
     void swap_window() override;
     std::vector<uint32_t> dump_frame(DisplayState &display, uint32_t &width, uint32_t &height) override;
 
@@ -218,7 +228,7 @@ struct VKState : public renderer::State {
     // return the matching buffer and offset for the memory location
     std::tuple<vk::Buffer, uint32_t> get_matching_mapping(const Ptr<void> address);
     // return the GPU buffer device address and valid relative byte range
-    std::tuple<uintptr_t, int32_t, int32_t> get_matching_device_address(const Address address);
+    std::tuple<vk::DeviceAddress, int32_t, int32_t> get_matching_device_address(const Address address);
 #ifdef __ANDROID__
     bool support_custom_drivers() override;
     void set_turbo_mode(bool set) override;
@@ -227,6 +237,12 @@ struct VKState : public renderer::State {
     uint32_t get_gpu_version() override;
 
     void precompile_shader(const ShadersHash &hash) override;
+    bool prepare_shader(const SceGxmProgram &program) override {
+        return pipeline_cache.prepare_shader(program);
+    }
+    std::vector<Sha256Hash> prepared_shaders_copy() override {
+        return pipeline_cache.prepared_shaders_copy();
+    }
     void preclose_action() override;
     void wait_gpu_idle() override;
 

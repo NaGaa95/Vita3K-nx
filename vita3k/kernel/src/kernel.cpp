@@ -27,6 +27,7 @@
 
 #include <kernel/thread/thread_state.h>
 
+#include <cpu/native.h>
 #include <cpu/state.h>
 #include <mem/ptr.h>
 #include <util/log.h>
@@ -81,6 +82,7 @@ static int SDLCALL thread_function(void *data) {
     switch_pin_to_app_cores("guest CPU thread");
     switch_apply_guest_thread_priority(thread->get_priority());
     switch_apply_guest_thread_affinity(thread->init_affinity_mask);
+    switch_perf_register(thread->name[0] != '\0' ? thread->name : "guest thread");
 #ifdef TRACY_ENABLE
     if (thread->name[0] != '\0') {
         tracy::SetThreadName(thread->name);
@@ -106,6 +108,7 @@ static int SDLCALL thread_function(void *data) {
         kernel->thread_deleted_cond.notify_all();
     }
 
+    switch_perf_unregister();
     return r0;
 }
 
@@ -131,11 +134,19 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
     this->call_import = call_import;
     this->cpu_opt = cpu_opt;
 
+#ifdef VITA3K_NATIVE_CPU
+    // Guest code runs natively: returning here branches back to Vita3K (ARM).
+    halt_instruction = alloc_block(mem, NATIVE_HALT_CODE_SIZE, "halt_instruction");
+    native_make_halt_code(halt_instruction.get_ptr<uint32_t>().get(mem));
+    if (!set_guest_code_executable(mem, halt_instruction.get(), NATIVE_HALT_CODE_SIZE))
+        return false;
+#else
     // Generate halt instruction (NOP + WFI)
     halt_instruction = alloc_block(mem, 4, "halt_instruction");
     const auto halt_ptr = halt_instruction.get_ptr<uint16_t>().get(mem);
     halt_ptr[0] = arm::THUMB_NOP;
     halt_ptr[1] = arm::THUMB_WFI;
+#endif
 
     return true;
 }
@@ -221,8 +232,13 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Threa
             corenum_allocator.free_corenum(new_core_num);
         return nullptr;
     }
+#ifdef VITA3K_NATIVE_CPU
+    // A guest function the kernel calls returns to the native halt code, in ARM mode
+    cpu->return_pc = halt_instruction.get();
+#else
     // A guest function the kernel calls returns to the halt instruction, in Thumb mode
     cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
+#endif
     cpu->set_log_code(debugger.watch_code);
     cpu->set_log_mem(debugger.watch_memory);
     ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, std::move(entry), init_priority, affinity_mask, stack_size, attr);
@@ -246,7 +262,18 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Threa
     auto params = std::make_unique<ThreadParams>();
     params->kernel = this;
     params->thread = thread;
-    SDL_Thread *host = SDL_CreateThread(&thread_function, thread->name, params.get());
+    SDL_Thread *host = nullptr;
+    if (host_thread_stack_size) {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_ENTRY_FUNCTION_POINTER, reinterpret_cast<void *>(&thread_function));
+        SDL_SetStringProperty(props, SDL_PROP_THREAD_CREATE_NAME_STRING, thread->name);
+        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_USERDATA_POINTER, params.get());
+        SDL_SetNumberProperty(props, SDL_PROP_THREAD_CREATE_STACKSIZE_NUMBER, host_thread_stack_size);
+        host = SDL_CreateThreadWithProperties(props);
+        SDL_DestroyProperties(props);
+    } else {
+        host = SDL_CreateThread(&thread_function, thread->name, params.get());
+    }
     if (!host) {
         LOG_ERROR("Could not create host thread for '{}' ({}): {}", name, id, SDL_GetError());
         const std::lock_guard<std::mutex> lock(mutex);
@@ -314,6 +341,20 @@ void KernelState::process_exit() {
     remove_threads();
 
     std::unique_lock<std::mutex> lock(mutex);
+#ifdef __SWITCH__
+    // A thread running the game's own code cannot be stopped from outside
+    // (NativeCPU::request_stop): one that loops there without calling the system
+    // (To LOVE-Ru Darkness's ULT runtime thread, busy all game long) kept this wait,
+    // and the way back to the menu, going for good.
+    if (threads_stuck && !thread_deleted_cond.wait_for(lock, std::chrono::seconds(5), [this] { return threads.empty(); })) {
+        std::string names;
+        for (const auto &[id, thread] : threads)
+            names += fmt::format("{}\"{}\"", names.empty() ? "" : ", ", thread ? thread->name : std::string("?"));
+        lock.unlock();
+        threads_stuck(names);
+        lock.lock();
+    }
+#endif
     thread_deleted_cond.wait(lock, [this] { return threads.empty(); });
     lock.unlock();
 #ifdef __SWITCH__
@@ -377,6 +418,9 @@ void KernelState::deinit(MemState &mem) {
         export_nids_by_lib.clear();
         export_nid_owners.clear();
         var_stubs.clear();
+#ifdef VITA3K_NATIVE_CPU
+        import_veneers.clear();
+#endif
         libraries = nullptr;
         func_binding_infos.clear();
         var_binding_infos.clear();

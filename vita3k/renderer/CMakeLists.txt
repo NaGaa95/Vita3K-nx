@@ -128,6 +128,7 @@ if(SWITCH)
 		src/deko3d/surface_sync.cpp
 		src/deko3d/sync_state.cpp
 		src/deko3d/texture.cpp
+		$<$<BOOL:${SWITCH32}>:src/deko3d/guest_mirror.cpp>
 	)
 	# versions in the name of its shader cache
 	set(LSFG_SPIRV_CROSS_COMMIT "vulkan-sdk-1.4.321.0")

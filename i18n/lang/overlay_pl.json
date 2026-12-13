@@ -106,5 +106,11 @@
   },
   "message.load_app_failed": {
     "message": "Nie udało się wczytać \"{}\".\nSprawdź plik vita3k.log, aby zobaczyć szczegóły na konsoli.\n1. Czy zainstalowałeś oprogramowanie (firmware)?\n2. Zrób ponowny zrzut swojej aplikacji/gry PS Vita i zainstaluj ją na Vita3K.\n3. Instalacja lub uruchamianie Vitamin nie jest wspierane."
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Przytrzymaj, aby grać teraz"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Przytrzymaj, aby wrócić"
   }
 }

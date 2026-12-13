@@ -37,6 +37,12 @@ public:
     }
 
     Ptr(T *pointer, const MemState &mem) {
+#ifdef VITA3K_IDENTITY_MEMORY
+        // Guest addresses are host addresses (see mem.cpp).
+        (void)mem;
+        addr = static_cast<Address>(reinterpret_cast<uintptr_t>(pointer));
+        return;
+#endif
         const uint8_t *const pointer_bytes = reinterpret_cast<const uint8_t *>(pointer);
         if (pointer_bytes == 0) {
             addr = 0;
@@ -62,6 +68,10 @@ public:
     }
 
     T *get(const MemState &mem) const {
+#ifdef VITA3K_IDENTITY_MEMORY
+        (void)mem;
+        return reinterpret_cast<T *>(static_cast<uintptr_t>(addr));
+#endif
         if (addr == 0) {
             return nullptr;
         } else if (mem.use_page_table) {
@@ -78,6 +88,10 @@ public:
     bool atomic_compare_and_swap(MemState &mem, U value, U expected) {
         static_assert(std::is_arithmetic_v<U>);
         static_assert(std::is_same_v<U, T>);
+#ifdef VITA3K_IDENTITY_MEMORY
+        (void)mem;
+        return ::atomic_compare_and_swap(reinterpret_cast<volatile U *>(static_cast<uintptr_t>(addr)), value, expected);
+#endif
         uint8_t *mem_ptr = mem.use_page_table ? mem.page_table[addr / KiB(4)] : mem.memory.get();
         if (!mem_ptr)
             return false;

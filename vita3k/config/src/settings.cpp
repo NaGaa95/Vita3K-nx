@@ -50,7 +50,9 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.high_accuracy = cfg.high_accuracy;
     current.force_full_precision = cfg.force_full_precision;
     current.resolution_multiplier = cfg.resolution_multiplier;
+    current.docked_resolution_multiplier = cfg.docked_resolution_multiplier;
     current.disable_surface_sync = cfg.disable_surface_sync;
+    current.surface_sync_max_pixels = cfg.surface_sync_max_pixels;
     current.screen_filter = cfg.screen_filter;
     current.fsr_sharpness = cfg.fsr_sharpness;
     current.memory_mapping = cfg.memory_mapping;
@@ -62,11 +64,13 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.export_as_png = cfg.export_as_png;
     current.vblank_rate = cfg.vblank_rate;
     current.shader_cache = cfg.shader_cache;
+    current.shader_prepare = cfg.shader_prepare;
     current.spirv_shader = cfg.spirv_shader;
     current.texture_cache = cfg.texture_cache;
     current.audio_backend = cfg.audio_backend;
     current.audio_volume = cfg.audio_volume;
     current.ngs_enable = cfg.ngs_enable;
+    current.ngs_hw_mixer = cfg.ngs_hw_mixer;
     current.pstv_mode = cfg.pstv_mode;
     current.stretch_the_display_area = cfg.stretch_the_display_area;
     current.fullscreen_hd_res_pixel_perfect = cfg.fullscreen_hd_res_pixel_perfect;
@@ -74,6 +78,9 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.psn_signed_in = cfg.psn_signed_in;
     current.netcheck_offline = cfg.netcheck_offline;
     current.sys_button = cfg.sys_button;
+    current.switch_swap_ab = cfg.switch_swap_ab;
+    current.switch_swap_shoulders = cfg.switch_swap_shoulders;
+    current.switch_rear_touchpad = cfg.switch_touch_mode == "off" ? cfg.switch_rear_touch : cfg.switch_touch_mode;
     current.sys_lang = cfg.sys_lang;
     current.sys_date_format = cfg.sys_date_format;
     current.sys_time_format = cfg.sys_time_format;
@@ -108,7 +115,9 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.high_accuracy = current.high_accuracy;
     cfg.force_full_precision = current.force_full_precision;
     cfg.resolution_multiplier = current.resolution_multiplier;
+    cfg.docked_resolution_multiplier = current.docked_resolution_multiplier;
     cfg.disable_surface_sync = current.disable_surface_sync;
+    cfg.surface_sync_max_pixels = current.surface_sync_max_pixels;
     cfg.screen_filter = current.screen_filter;
     cfg.fsr_sharpness = current.fsr_sharpness;
     cfg.memory_mapping = current.memory_mapping;
@@ -120,11 +129,13 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.export_as_png = current.export_as_png;
     cfg.vblank_rate = current.vblank_rate;
     cfg.shader_cache = current.shader_cache;
+    cfg.shader_prepare = current.shader_prepare;
     cfg.spirv_shader = current.spirv_shader;
     cfg.texture_cache = current.texture_cache;
     cfg.audio_backend = current.audio_backend;
     cfg.audio_volume = current.audio_volume;
     cfg.ngs_enable = current.ngs_enable;
+    cfg.ngs_hw_mixer = current.ngs_hw_mixer;
     cfg.pstv_mode = current.pstv_mode;
     cfg.stretch_the_display_area = current.stretch_the_display_area;
     cfg.fullscreen_hd_res_pixel_perfect = current.fullscreen_hd_res_pixel_perfect;
@@ -132,6 +143,17 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.psn_signed_in = current.psn_signed_in;
     cfg.netcheck_offline = current.netcheck_offline;
     cfg.sys_button = current.sys_button;
+    cfg.switch_swap_ab = current.switch_swap_ab;
+    cfg.switch_swap_shoulders = current.switch_swap_shoulders;
+    // The global setting is kept in two keys (config.yml from before the rear
+    // touchpad had more than one mode): the modes held on a trigger are "off" + the mode.
+    if (current.switch_rear_touchpad == "zl" || current.switch_rear_touchpad == "zr" || current.switch_rear_touchpad == "both"
+        || current.switch_rear_touchpad == "stick" || current.switch_rear_touchpad == "screen") {
+        cfg.switch_touch_mode = "off";
+        cfg.switch_rear_touch = current.switch_rear_touchpad;
+    } else {
+        cfg.switch_touch_mode = current.switch_rear_touchpad;
+    }
     cfg.sys_lang = current.sys_lang;
     cfg.sys_date_format = current.sys_date_format;
     cfg.sys_time_format = current.sys_time_format;
@@ -165,7 +187,8 @@ std::vector<RestartRequiredSetting> get_restart_required_settings(
     append_if_changed(before.custom_driver_name != after.custom_driver_name, RestartRequiredSetting::CustomDriver);
 #endif
     append_if_changed(before.high_accuracy != after.high_accuracy, RestartRequiredSetting::HighAccuracy);
-    append_if_changed(before.resolution_multiplier != after.resolution_multiplier, RestartRequiredSetting::ResolutionMultiplier);
+    append_if_changed(before.resolution_multiplier != after.resolution_multiplier || before.docked_resolution_multiplier != after.docked_resolution_multiplier,
+        RestartRequiredSetting::ResolutionMultiplier);
     append_if_changed(before.memory_mapping != after.memory_mapping, RestartRequiredSetting::MemoryMapping);
     append_if_changed(before.audio_backend != after.audio_backend, RestartRequiredSetting::AudioBackend);
     append_if_changed(before.validation_layer != after.validation_layer, RestartRequiredSetting::ValidationLayer);
@@ -181,6 +204,19 @@ std::vector<RestartRequiredSetting> get_restart_required_settings(
 
 static fs::path get_custom_config_path(const fs::path &config_path, const std::string &app_path) {
     return config_path / "config" / fmt::format("config_{}.xml", app_path);
+}
+
+// Killzone: Mercenary and Ridge Racer (every region).
+static bool needs_high_accuracy(const std::string &app_path) {
+    static constexpr const char *HIGH_ACCURACY[] = {
+        "PCSA00107", "PCSF00243", "PCSF00403", "PCSC00045", "PCSD00071",
+        "PCSE00001", "PCSB00048", "PCSG00001",
+    };
+    const std::string title_id = app_path.substr(0, 9);
+    for (const char *id : HIGH_ACCURACY)
+        if (title_id == id)
+            return true;
+    return false;
 }
 
 bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path, const std::string &app_path) {
@@ -231,20 +267,41 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.high_accuracy = gpu.attribute("high-accuracy").as_bool();
         out.force_full_precision = gpu.attribute("force-full-precision").as_bool();
         out.resolution_multiplier = gpu.attribute("resolution-multiplier").as_float();
+        out.docked_resolution_multiplier = gpu.attribute("docked-resolution-multiplier").as_float(out.docked_resolution_multiplier);
         out.disable_surface_sync = gpu.attribute("disable-surface-sync").as_bool();
+        out.surface_sync_max_pixels = gpu.attribute("surface-sync-max-pixels").as_int(0);
         out.screen_filter = gpu.attribute("screen-filter").as_string();
         out.fsr_sharpness = gpu.attribute("fsr-sharpness").as_float(out.fsr_sharpness);
         out.memory_mapping = gpu.attribute("memory-mapping").as_string();
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
+        out.memory_mapping = "double-buffer";
+#endif
         out.v_sync = gpu.attribute("v-sync").as_bool();
         out.anisotropic_filtering = gpu.attribute("anisotropic-filtering").as_int();
         out.async_pipeline_compilation = gpu.attribute("async-pipeline-compilation").as_bool();
         out.import_textures = gpu.attribute("import-textures").as_bool();
         out.export_textures = gpu.attribute("export-textures").as_bool();
         out.export_as_png = gpu.attribute("export-as-png").as_bool();
-        out.vblank_rate = gpu.attribute("vblank-rate").as_int(out.vblank_rate);
+        // (settings from before the vblank rate had the FPS hack)
+        out.vblank_rate = gpu.attribute("vblank-rate").as_int(gpu.attribute("fps-hack").as_bool() ? 120 : out.vblank_rate);
+#ifdef __SWITCH__
+        // Saved by RC7 or older (no vblank rate yet): the same move to the defaults of RC8 as
+        // config.yml's (config.cpp), but a game that needs high accuracy keeps it
+        if (gpu.attribute("vblank-rate").empty()) {
+            if (out.backend_renderer == "Vulkan")
+                out.backend_renderer = VITA3K_DEFAULT_RENDERER;
+            out.high_accuracy = needs_high_accuracy(app_path);
+            out.force_full_precision = false;
+        }
+#endif
         out.shader_cache = gpu.attribute("shader-cache").as_bool(true);
+        out.shader_prepare = gpu.attribute("shader-prepare").as_bool(true);
         out.spirv_shader = gpu.attribute("spirv-shader").as_bool(out.spirv_shader);
         out.texture_cache = gpu.attribute("texture-cache").as_bool(true);
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
+        out.shader_cache = true;
+        out.texture_cache = true;
+#endif
     }
 
     if (!config_child.child("audio").empty()) {
@@ -252,6 +309,7 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.audio_backend = audio.attribute("audio-backend").as_string();
         out.audio_volume = audio.attribute("audio-volume").as_int();
         out.ngs_enable = audio.attribute("enable-ngs").as_bool();
+        out.ngs_hw_mixer = audio.attribute("ngs-hw-mixer").as_bool(out.ngs_hw_mixer);
     }
 
     if (!config_child.child("system").empty()) {
@@ -288,6 +346,13 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
     if (!config_child.child("network").empty()) {
         out.psn_signed_in = config_child.child("network").attribute("psn-signed-in").as_bool();
         out.netcheck_offline = config_child.child("network").attribute("netcheck-offline").as_bool();
+    }
+
+    if (!config_child.child("switch-controls").empty()) {
+        const auto controls = config_child.child("switch-controls");
+        out.switch_swap_ab = controls.attribute("swap-ab").as_bool(out.switch_swap_ab);
+        out.switch_swap_shoulders = controls.attribute("swap-shoulders").as_bool(out.switch_swap_shoulders);
+        out.switch_rear_touchpad = controls.attribute("rear-touchpad").as_string(out.switch_rear_touchpad.c_str());
     }
 
     return true;
@@ -329,7 +394,9 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     gpu_child.append_attribute("high-accuracy") = cc.high_accuracy;
     gpu_child.append_attribute("force-full-precision") = cc.force_full_precision;
     gpu_child.append_attribute("resolution-multiplier") = cc.resolution_multiplier;
+    gpu_child.append_attribute("docked-resolution-multiplier") = cc.docked_resolution_multiplier;
     gpu_child.append_attribute("disable-surface-sync") = cc.disable_surface_sync;
+    gpu_child.append_attribute("surface-sync-max-pixels") = cc.surface_sync_max_pixels;
     gpu_child.append_attribute("screen-filter") = cc.screen_filter.c_str();
     gpu_child.append_attribute("fsr-sharpness") = cc.fsr_sharpness;
     gpu_child.append_attribute("memory-mapping") = cc.memory_mapping.c_str();
@@ -341,6 +408,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     gpu_child.append_attribute("export-as-png") = cc.export_as_png;
     gpu_child.append_attribute("vblank-rate") = cc.vblank_rate;
     gpu_child.append_attribute("shader-cache") = cc.shader_cache;
+    gpu_child.append_attribute("shader-prepare") = cc.shader_prepare;
     gpu_child.append_attribute("spirv-shader") = cc.spirv_shader;
     gpu_child.append_attribute("texture-cache") = cc.texture_cache;
 
@@ -348,6 +416,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     audio_child.append_attribute("audio-backend") = cc.audio_backend.c_str();
     audio_child.append_attribute("audio-volume") = cc.audio_volume;
     audio_child.append_attribute("enable-ngs") = cc.ngs_enable;
+    audio_child.append_attribute("ngs-hw-mixer") = cc.ngs_hw_mixer;
 
     auto system_child = config_child.append_child("system");
     system_child.append_attribute("pstv-mode") = cc.pstv_mode;
@@ -375,6 +444,10 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     auto network_child = config_child.append_child("network");
     network_child.append_attribute("psn-signed-in") = cc.psn_signed_in;
     network_child.append_attribute("netcheck-offline") = cc.netcheck_offline;
+    auto controls_child = config_child.append_child("switch-controls");
+    controls_child.append_attribute("swap-ab") = cc.switch_swap_ab;
+    controls_child.append_attribute("swap-shoulders") = cc.switch_swap_shoulders;
+    controls_child.append_attribute("rear-touchpad") = cc.switch_rear_touchpad.c_str();
 
     const auto custom_cfg_path = get_custom_config_path(config_path, app_path);
     if (!doc.save_file(custom_cfg_path.c_str())) {
@@ -427,10 +500,62 @@ bool has_custom_config(const fs::path &config_path, const std::string &app_path)
     return fs::exists(get_custom_config_path(config_path, app_path));
 }
 
+void apply_game_defaults(Config::CurrentConfig &cc, const std::string &app_path) {
+    const std::string title_id = app_path.substr(0, 9);
+    // Sonic & All-Stars Racing Transformed (EU, US and their demos): without
+    // surface sync the whole scene comes out washed out (most likely its
+    // exposure comes from a small render target it reads back through memory),
+    // and syncing its big HDR targets halves the frame rate: only the small
+    // passes are written back.
+    // Need for Speed: Most Wanted (2012; US, EU): white shaders without it, fixed by
+    // the small passes for testers on the Switch (December 2026). Its black 2D
+    // screens, missing map and slow whitening are not fixed by it.
+    // Mobile Suit Gundam Extreme VS-Force, Gravity Rush and Killzone: Mercenary
+    // (every region) only need them as well (Killzone computes auto-exposure from
+    // small downscale passes; without them, bright scenes blow out to white).
+    static constexpr const char *SURFACE_SYNC[] = { "PCSB00190", "PCSE00056", "PCSB00234", "PCSE00211", "PCSE00089", "PCSB00183",
+        "PCSE00915", "PCSB00983", "PCSG00738", "PCSH00195", "PCSH00196",
+        "PCSA00011", "PCSF00024", "PCSC00002", "PCSD00003", "PCSD00035",
+        "PCSA00107", "PCSF00243", "PCSF00403", "PCSC00045", "PCSD00071" };
+    for (const char *id : SURFACE_SYNC)
+        if (title_id == id) {
+            cc.disable_surface_sync = false;
+            cc.surface_sync_max_pixels = 16384;
+        }
+    // Angry Birds Star Wars (US): its loading screen is a full-screen picture it
+    // draws off screen and reads back through memory; without surface sync it
+    // shows whatever was in that memory, as noise (tested on the Switch).
+    // Call of Duty Black Ops: Declassified and Resistance: Burning Skies need it as
+    // well (every region).
+    static constexpr const char *SURFACE_SYNC_ALL[] = { "PCSE00294",
+        "PCSE00097", "PCSB00213", "PCSB00232", "PCSG00135",
+        "PCSA00008", "PCSA00063", "PCSC00017", "PCSF00003", "PCSF00140", "PCSF00141", "PCSF00142" };
+    for (const char *id : SURFACE_SYNC_ALL)
+        if (title_id == id) {
+            cc.disable_surface_sync = false;
+            cc.surface_sync_max_pixels = 0;
+        }
+    if (needs_high_accuracy(app_path))
+        cc.high_accuracy = true;
+    // Borderlands 2 (US, EU) and Minecraft (EU, US, JP) only work signed out of
+    // PSN and with their connection checks offline (otherwise Minecraft stalls
+    // on "Finalising..." waiting for PSN matchmaking when creating a world).
+    if (title_id == "PCSE00383" || title_id == "PCSF00570"
+        || title_id == "PCSB00560" || title_id == "PCSE00491" || title_id == "PCSG00302") {
+        cc.psn_signed_in = false;
+        cc.netcheck_offline = true;
+    }
+    // Tearaway (PCSA00144, PCSF00214, PCSC00048) had the fps hack on by default
+    // from r96 to r111: then it kept the cutscene dialogue in time, but on the
+    // beta (2026-12-03) the same player found the game running at twice its
+    // speed with it, cutscenes ending before their lines. It follows the
+    // player's own setting again.
+}
+
 void set_current_config(Config &cfg, const fs::path &config_path, const std::string &app_path) {
     copy_global_to_current(cfg.current_config, cfg);
-    if (!app_path.empty())
-        load_custom_config(cfg.current_config, config_path, app_path);
+    if (!app_path.empty() && !load_custom_config(cfg.current_config, config_path, app_path))
+        apply_game_defaults(cfg.current_config, app_path);
 }
 
 void copy_current_config_to_global(Config &cfg) {

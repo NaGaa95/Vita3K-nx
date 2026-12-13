@@ -158,6 +158,7 @@ bool FileStats::seek(const SceOff offset, const SceIoSeekMode seek_mode) const {
     case SCE_SEEK_SET: break;
     case SCE_SEEK_CUR: base = file_offset; break;
     case SCE_SEEK_END: {
+        const std::lock_guard<std::mutex> lock(shared_file->mutex);
         struct stat info{};
         if (fstat(fileno(get_file_pointer()), &info) != 0)
             return false;

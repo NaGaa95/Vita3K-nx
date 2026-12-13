@@ -36,8 +36,11 @@ bool InputMixerModule::process(KernelState &kern, const MemState &mem, const Sce
         return false;
 
     // Additional mixers provide side-chain inputs, not audible output.
-    if (input_index == 0)
-        data.parent->products[0].data = data.parent->inputs.inputs[0].data();
+    if (input_index == 0) {
+        const BussType bt = data.parent->rack->vdef ? data.parent->rack->vdef->type : BussType::BUSS_MAX;
+        if (data.hw_state().has_sw_input || bt == BussType::BUSS_EQUALIZATION)
+            data.parent->products[0].data = data.parent->inputs.inputs[0].data();
+    }
 
     return false;
 }

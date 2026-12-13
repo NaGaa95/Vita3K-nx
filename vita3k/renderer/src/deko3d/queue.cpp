@@ -172,7 +172,7 @@ DkFence DKState::submit() {
 
     submission.pending = true;
     for (size_t i = 0; i < rings.size(); i++)
-        submission.ring_heads[i] = draw_data_held ? held_ring_heads[i] : rings[i].get_head();
+        submission.ring_heads[i] = (draw_data_held && i != RING_STAGING) ? held_ring_heads[i] : rings[i].get_head();
     const DkFence fence = submission.fence;
 
     submission_head++;
@@ -285,23 +285,6 @@ void signal_sync_object(DKState &state, SceGxmSyncObject *sync_object, uint32_t 
     state.request_queue.push(SyncSignalRequest{ sync_object, timestamp });
 }
 
-// page by page, as the rows can cross into another mapping
-static void copy_readback_to_guest(const MemState &mem, Address address, const uint8_t *source, uint32_t size, const renderer::texture::ReadbackRows &rows) {
-    const uint32_t row_count = rows.count ? rows.count : 1;
-    const uint32_t row_stride = rows.count ? rows.stride : size;
-    const uint32_t row_bytes = rows.count ? rows.row_bytes : size;
-    for (uint32_t row = 0; row < row_count; ++row) {
-        const uint32_t row_offset = row * row_stride;
-        uint32_t copied = 0;
-        while (copied < row_bytes) {
-            const Address destination = address + row_offset + copied;
-            const uint32_t bytes = std::min<uint32_t>(row_bytes - copied, KiB(4) - destination % KiB(4));
-            memcpy(Ptr<uint8_t>(destination).get(mem), source + row_offset + copied, bytes);
-            copied += bytes;
-        }
-    }
-}
-
 void DKState::wait_thread_function(const MemState &mem) {
     switch_pin_to_hardware_priority("Deko3D wait thread", 45);
 
@@ -360,14 +343,7 @@ void DKState::wait_thread_function(const MemState &mem) {
                        },
                        [&](BufferSyncRequest &request) {
                            wait_for_fence();
-                           const auto span = request.rows.count ? request.rows.span_size() : std::optional<uint32_t>(request.size);
-                           if (!span || *span != request.size || !is_valid_addr_range_size(mem, request.location, request.size)) {
-                               LOG_ERROR("Invalid surface readback range");
-                               return;
-                           }
-                           // drop the stale cache lines
-                           armDCacheFlush(const_cast<uint8_t *>(request.source), request.size);
-                           copy_readback_to_guest(mem, request.location, request.source, request.size, request.rows);
+                           surface_cache.perform_buffer_surface_sync(mem, request);
                        },
                        [&](VisibilityResolveRequest &request) {
                            wait_for_fence();
@@ -387,6 +363,10 @@ void DKState::wait_thread_function(const MemState &mem) {
                                (*request.callback)();
                                delete request.callback;
                            }
+                       },
+                       [&](DisplayFrameDoneRequest &request) {
+                           wait_for_fence();
+                           mark_display_frame_done(request.frame_id);
                        } },
             *wait_request);
     }

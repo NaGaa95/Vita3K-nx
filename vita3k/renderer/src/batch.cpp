@@ -18,14 +18,19 @@
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
 #include <renderer/functions.h>
+#include <renderer/shaders.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
 
 #include <renderer/vulkan/types.h>
+#include <shader/usse_program_analyzer.h>
 
 #include <array>
 #include <config/state.h>
 #include <display/state.h>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 #include <functional>
 #include <mem/functions.h>
 #include <mem/state.h>
@@ -56,33 +61,39 @@ namespace renderer {
 // one global lock. Recycle them through a lock-free pool instead.
 static moodycamel::ConcurrentQueue<Command *> command_pool;
 
-// Each thread takes and returns them in batches, as a visit to the pool costs more than the command
-struct CommandBatch {
-    std::array<Command *, 64> commands;
-    size_t count = 0;
-
-    void give_back() {
-        if (count > 0)
-            command_pool.enqueue_bulk(commands.begin(), count);
-        count = 0;
-    }
-    ~CommandBatch() {
-        give_back();
-    }
-};
-
 Command *generic_command_allocate() {
-    static thread_local CommandBatch available;
+    // In batches, as they are freed
+    struct Available {
+        std::array<Command *, 64> commands;
+        size_t count = 0;
+        ~Available() {
+            if (count > 0)
+                command_pool.enqueue_bulk(commands.begin(), count);
+        }
+    };
+    static thread_local Available available;
     if (available.count == 0)
         available.count = command_pool.try_dequeue_bulk(available.commands.begin(), available.commands.size());
     return available.count > 0 ? available.commands[--available.count] : new Command;
 }
 
 void generic_command_free(Command *cmd) {
-    static thread_local CommandBatch freed;
-    freed.commands[freed.count++] = cmd;
-    if (freed.count == freed.commands.size())
-        freed.give_back();
+    // The render thread frees every command the game's threads allocate, one
+    // at a time: handing them back in batches keeps the queue's per-item work
+    // (its producer lookup above all) off the per-draw path.
+    struct PendingFree {
+        std::vector<Command *> commands;
+        ~PendingFree() {
+            if (!commands.empty())
+                command_pool.enqueue_bulk(commands.begin(), commands.size());
+        }
+    };
+    static thread_local PendingFree pending;
+    pending.commands.push_back(cmd);
+    if (pending.commands.size() >= 64) {
+        command_pool.enqueue_bulk(pending.commands.begin(), pending.commands.size());
+        pending.commands.clear();
+    }
 }
 #else
 Command *generic_command_allocate() {
@@ -193,6 +204,8 @@ static void process_batch(renderer::State &state, const FeatureState &features, 
         if (cmd == nullptr) {
             break;
         }
+        // the thread of the game wrote it, so it is in the cache of another core
+        __builtin_prefetch(cmd->next);
 
         if (state.has_pending_readbacks() && !can_run_before_readbacks(cmd->opcode))
             state.complete_readbacks(mem, true);
@@ -247,7 +260,9 @@ static size_t process_batches_until_display(renderer::State &state, const Featur
 
         // Queue waits are expressed in microseconds. Wait about 3 ms instead of
         // polling every 3 us, which would keep the renderer busy while idle.
+        switch_trace(SwitchTrace::RenderIdleBegin);
         auto cmd_list = state.command_buffer_queue.top(3000);
+        switch_trace(SwitchTrace::RenderIdleEnd, cmd_list ? 1 : 0);
 
         if (!cmd_list || !is_cmd_ready(mem, *cmd_list)) {
             // beginning of the game or homebrew not using gxm
@@ -255,12 +270,23 @@ static size_t process_batches_until_display(renderer::State &state, const Featur
                 return batches_processed;
 
             // keep the old behavior for opengl with vsync as it looks like the new one causes some issues
+            // Not on the 32-bit Switch, where OpenGL is the only renderer: returning
+            // here presents a frame, blocking this thread in a vsync swap for up to
+            // 16 ms, each time the game's next commands are not ready yet, while the
+            // game waits on exactly those commands, and it shows frames the game is
+            // still drawing. There OpenGL waits for the commands as Vulkan does,
+            // and presents when the game flips.
+#ifndef VITA3K_SWITCH32
             if (state.current_backend == Backend::OpenGL && config.current_config.v_sync)
                 return batches_processed;
+#endif
 
             renderer::SyncWaitResult wait_result = renderer::SyncWaitResult::TimedOut;
-            if (cmd_list)
+            if (cmd_list) {
+                switch_trace(SwitchTrace::RenderSyncBegin);
                 wait_result = wait_cmd(mem, *cmd_list);
+                switch_trace(SwitchTrace::RenderSyncEnd, static_cast<uint32_t>(wait_result));
+            }
             if (!cmd_list || wait_result != renderer::SyncWaitResult::Ready) {
                 if (wait_result == renderer::SyncWaitResult::Shutdown)
                     return batches_processed;
@@ -287,7 +313,9 @@ static size_t process_batches_until_display(renderer::State &state, const Featur
         cmd_list = state.command_buffer_queue.pop();
         if (!cmd_list)
             return batches_processed;
+        switch_trace(SwitchTrace::RenderListBegin);
         process_batch(state, features, mem, config, *cmd_list);
+        switch_trace(SwitchTrace::RenderListEnd);
         batches_processed++;
     }
 
@@ -319,9 +347,13 @@ static void run_render_tasks(renderer::State &state) {
 }
 
 static void render_loop(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
-    // Rendering is sustained work, so use core 3's preemptive priority rather
-    // than the higher priorities reserved for short hardware helper threads.
-    switch_pin_to_hardware_priority("render thread", 63);
+    // On core 3 the render thread sits at the lowest priority behind every helper
+    // and system thread there; in draw-bound scenes that cost about a fifth of
+    // its draws. The app cores let it preempt the guest as soon as work arrives.
+    if (config.switch_render_on_helper_core)
+        switch_pin_to_hardware_priority("render thread", 63);
+    else
+        switch_pin_above_guest("render thread");
     state.render_thread_id = std::this_thread::get_id();
     // the loop has several ways out
     struct ClearThreadId {
@@ -345,23 +377,234 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                 progress_overlay->set_background_image(std::move(bg));
         }
 
-        const int total = static_cast<int>(state.precompile_queue.size());
+        // A held plays the game now, B held goes back to the home screen. A second's hold,
+        // begun on this screen, so nothing happens by accident: a tap, a button already
+        // down as the screen came, or a controller left alone does nothing. Either way what
+        // preparation made stays on file (marked cut short) and the game's next start goes
+        // on from there; the shaders on file load as the game needs them. Read with a pad
+        // state of its own: the game's input is polled on the main thread.
+        enum class Choice { none, play, back };
+        Choice choice = Choice::none;
+#ifdef __SWITCH__
+        constexpr float HOLD_NS = 1e9f;
+        PadState choice_pad{};
+        padInitializeDefault(&choice_pad);
+        padUpdate(&choice_pad);
+        uint64_t held_button = 0, held_since = 0;
+        if (progress_overlay)
+            progress_overlay->show_choices();
+#endif
+        const auto choice_made = [&] {
+#ifdef __SWITCH__
+            if (choice == Choice::none && progress_overlay) {
+                padUpdate(&choice_pad);
+                const uint64_t down = padGetButtonsDown(&choice_pad), held = padGetButtons(&choice_pad);
+                const uint64_t now = armGetSystemTick();
+                if (held_button && !(held & held_button))
+                    held_button = 0; // let go before the second: nothing
+                if (!held_button && (down & (HidNpadButton_A | HidNpadButton_B))) {
+                    held_button = (down & HidNpadButton_A) ? HidNpadButton_A : HidNpadButton_B;
+                    held_since = now;
+                }
+                float fraction = 0.f;
+                if (held_button) {
+                    fraction = static_cast<float>(armTicksToNs(now - held_since)) / HOLD_NS;
+                    if (fraction >= 1.f)
+                        choice = held_button == HidNpadButton_A ? Choice::play : Choice::back;
+                }
+                progress_overlay->set_hold(held_button == HidNpadButton_A ? 1 : held_button == HidNpadButton_B ? 2 : 0, fraction);
+            }
+#endif
+            return choice != Choice::none;
+        };
+
+        int prepare_total = 0;
+        if (state.prepare_search) {
+            // Shader preparation (State::prepare_search): the search reads the game's files
+            // on its own thread and hands each program it finds to translators on the
+            // application cores, while this thread draws the progress. The list is saved
+            // only when the search finished and every program it found was seen, so an
+            // interrupted start prepares again next time.
+            ShaderPrepareFeed feed;
+            std::atomic<int> done{ 0 }, prepared{ 0 };
+            std::atomic<bool> search_complete{ false };
+            std::thread search([&] {
+#ifdef __SWITCH__
+                switch_pin_to_app_cores("shader search thread");
+#endif
+                try {
+                    state.prepare_search(feed);
+                } catch (const std::exception &error) {
+                    LOG_WARN("Shader preparation stopped reading the game's files: {}", error.what());
+                }
+                // A file it could not read must not make every start prepare again:
+                // only quitting during the step leaves the list unsaved.
+                search_complete = !feed.stop.load();
+                feed.finish();
+            });
+            const auto worker = [&] {
+#ifdef __SWITCH__
+                switch_pin_to_app_cores("shader prepare thread");
+#endif
+                for (;;) {
+                    std::vector<uint32_t> words;
+                    {
+                        std::unique_lock lock(feed.mutex);
+                        feed.changed.wait(lock, [&] { return feed.taken < feed.programs.size() || feed.finished || feed.stop.load(); });
+                        if (feed.stop.load() || feed.taken == feed.programs.size())
+                            return;
+                        words = std::move(feed.programs[feed.taken++]);
+                    }
+                    // The search may be waiting for room (ShaderPrepareFeed::add).
+                    feed.changed.notify_all();
+                    // A program the translator does not finish held the whole step at 99%
+                    // for good (The Amazing Spider-Man: a few of the 35,000 it finds took
+                    // 15 minutes or never ended, on all three cores): each gets a minute,
+                    // about ten times the slowest seen, then it is left to the game.
+                    const auto program_start = std::chrono::steady_clock::now();
+                    shader::usse::set_translation_deadline(program_start + std::chrono::seconds(60));
+                    try {
+                        if (state.prepare_shader(*reinterpret_cast<const SceGxmProgram *>(words.data())))
+                            prepared.fetch_add(1, std::memory_order_relaxed);
+                    } catch (const std::exception &error) {
+                        LOG_WARN("Shader preparation left a program to the game after {} ms: {}",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - program_start).count(), error.what());
+                    }
+                    shader::usse::set_translation_deadline(std::chrono::steady_clock::time_point::max());
+                    done.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            std::vector<std::thread> workers;
+            const unsigned worker_count = std::clamp(std::thread::hardware_concurrency(), 1u, 3u);
+            for (unsigned i = 0; i < worker_count; ++i)
+                workers.emplace_back(worker);
+
+            // The bar weighs reading against translating: one translation takes about as
+            // long as reading this many bytes from the card.
+            constexpr uint64_t BYTES_PER_PROGRAM = 1ull << 20;
+            uint64_t shown = 0;
+            // Every minute, what is prepared so far goes on file as cut short, so a start
+            // closed during this step (from the HOME menu) goes on from there next time
+            // rather than translating everything again. Written on a thread of its own:
+            // a card can take seconds.
+            std::thread checkpoint;
+            std::atomic<bool> checkpoint_busy{ false };
+            auto next_checkpoint = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            int checkpoint_prepared = 0;
+            for (;;) {
+                if (state.render_abort.load(std::memory_order_relaxed) || choice_made()) {
+                    {
+                        std::lock_guard lock(feed.mutex);
+                        feed.stop = true;
+                    }
+                    shader::usse::stop_translations(true); // a slow program may have most of a minute left
+                    feed.changed.notify_all();
+                    break;
+                }
+                size_t found = 0;
+                bool finished = false;
+                {
+                    std::lock_guard lock(feed.mutex);
+                    found = feed.programs.size();
+                    finished = feed.finished;
+                }
+                const int translated = done.load(std::memory_order_relaxed);
+                if (finished && static_cast<size_t>(translated) >= found)
+                    break;
+                if (const auto now = std::chrono::steady_clock::now(); now >= next_checkpoint && !checkpoint_busy.load()) {
+                    next_checkpoint = now + std::chrono::seconds(60);
+                    const int now_prepared = prepared.load(std::memory_order_relaxed);
+                    if (now_prepared != checkpoint_prepared && !state.prepare_signature.empty()) {
+                        checkpoint_prepared = now_prepared;
+                        if (checkpoint.joinable())
+                            checkpoint.join();
+                        // (Out of memory here is a missed list, not the end of the game.)
+                        try {
+                            checkpoint_busy = true;
+                            checkpoint = std::thread([&state, &checkpoint_busy, hashes = state.prepared_shaders_copy(), signature = state.prepare_signature] {
+                                try {
+                                    renderer::save_prepared_checkpoint(state, signature, hashes);
+                                } catch (const std::exception &error) {
+                                    LOG_WARN("Shader preparation: the list so far was not written: {}", error.what());
+                                }
+                                checkpoint_busy = false;
+                            });
+                        } catch (const std::exception &error) {
+                            checkpoint_busy = false;
+                            LOG_WARN("Shader preparation: the list so far was not written: {}", error.what());
+                        }
+                    }
+                }
+                state.precompile_progress = translated;
+                const uint64_t whole = feed.bytes_total.load() + BYTES_PER_PROGRAM * found;
+                const uint64_t part = std::min(feed.bytes_done.load(), feed.bytes_total.load()) + BYTES_PER_PROGRAM * translated;
+                if (whole > 0)
+                    shown = std::max(shown, std::min<uint64_t>(part * 1000 / whole, 999));
+                if (progress_overlay && state.set_current()) {
+                    progress_overlay->set_progress(translated, static_cast<int>(found), shown / 1000.f);
+                    state.render_frame(display, gxm, mem);
+                    state.swap_window();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
+            search.join();
+            for (auto &thread : workers)
+                thread.join();
+            shader::usse::stop_translations(false);
+            if (checkpoint.joinable())
+                checkpoint.join(); // before the finished list, which replaces it
+            prepare_total = static_cast<int>(feed.programs.size());
+            LOG_INFO("Shader preparation: {} of {} programs translated ahead of the game", prepared.load(), prepare_total);
+            // Skipped, or the game closed: what was made since the last minute's list
+            // goes on file too.
+            state.prepare_cut_short = feed.stop.load();
+            if (feed.stop.load() && !state.prepare_signature.empty() && prepared.load() != checkpoint_prepared) {
+                try {
+                    renderer::save_prepared_checkpoint(state, state.prepare_signature, state.prepared_shaders_copy());
+                } catch (const std::exception &error) {
+                    LOG_WARN("Shader preparation: the list so far was not written: {}", error.what());
+                }
+            }
+            if (choice != Choice::none)
+                LOG_INFO("Shader preparation: {} after {} of {} programs; the rest at the game's next start",
+                    choice == Choice::play ? "A held, the game starts now" : "B held, back to the home screen", done.load(), prepare_total);
+            if (search_complete && !feed.stop.load() && done.load() == prepare_total)
+                save_prepared_shaders(state, state.prepare_signature);
+            state.prepare_search = nullptr;
+        }
+
+        const int precompile_count = static_cast<int>(state.precompile_queue.size());
+        const int total = prepare_total + precompile_count;
         state.precompile_total = total;
 
-        for (int i = 0; i < total && !state.render_abort.load(std::memory_order_relaxed); ++i) {
+        // The bar is drawn at most every 100 ms: a frame for every shader waited for
+        // the screen each time, so a game with thousands of shaders on file spent
+        // minutes on every start just showing the count.
+        const auto precompile_start = std::chrono::steady_clock::now();
+        auto last_frame = precompile_start - std::chrono::seconds(1);
+        int loaded = 0;
+        for (int i = 0; i < precompile_count && choice == Choice::none && !state.render_abort.load(std::memory_order_relaxed); ++i) {
             if (!state.set_current())
                 break;
 
             state.precompile_shader(state.precompile_queue[i]);
-            state.precompile_progress = i + 1;
+            state.precompile_progress = prepare_total + i + 1;
+            loaded = i + 1;
             run_render_tasks(state);
 
-            if (progress_overlay) {
-                progress_overlay->set_progress(i + 1, total);
+            const auto now = std::chrono::steady_clock::now();
+            if (progress_overlay && (now - last_frame >= std::chrono::milliseconds(100) || i + 1 == precompile_count)) {
+                last_frame = now;
+                choice_made();
+                progress_overlay->set_progress(prepare_total + i + 1, total);
                 state.render_frame(display, gxm, mem);
                 state.swap_window();
             }
         }
+        if (precompile_count > 0)
+            LOG_INFO("Shader cache: {} of {} shaders on file loaded in {:.1f} s", loaded, precompile_count,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - precompile_start).count());
 
         state.precompile_queue.clear();
 
@@ -374,6 +617,9 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             state.render_frame(display, gxm, mem);
             state.swap_window();
         }
+
+        if (choice == Choice::back)
+            state.precompile_back_requested.store(true, std::memory_order_release);
     }
 
     if (!state.precompile_requested
@@ -493,6 +739,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
         state.render_abort = true;
         state.device_lost.store(true, std::memory_order_release);
         state.command_finish_one.notify_all();
+        state.display_frame_done.notify_all();
     }
 
     state.done_current();
@@ -500,11 +747,15 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
 
 void start_render_thread(State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
     state.render_abort = false;
+    state.submitted_display_frames.store(0, std::memory_order_relaxed);
+    state.consumed_display_frames.store(0, std::memory_order_relaxed);
+    state.completed_display_frames.store(0, std::memory_order_relaxed);
     state.render_thread = std::make_unique<std::thread>(render_loop, std::ref(state), std::ref(display), std::ref(gxm), std::ref(mem), std::ref(config));
 }
 
 void stop_render_thread(State &state) {
     state.render_abort = true;
+    state.display_frame_done.notify_all();
     state.command_buffer_queue.abort();
     if (state.render_thread && state.render_thread->joinable())
         state.render_thread->join();
