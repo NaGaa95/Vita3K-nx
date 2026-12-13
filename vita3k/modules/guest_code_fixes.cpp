@@ -46,6 +46,21 @@
 
 namespace {
 
+#ifndef VITA3K_IDENTITY_MEMORY
+// The recompiler runs a translation of the guest's code: what it made from the bytes written here is dropped
+static KernelState *code_kernel = nullptr;
+
+bool write_guest_code(const MemState &mem, Address address, const void *data, uint32_t size) {
+    uint8_t *const destination = Ptr<uint8_t>(address).get(mem);
+    if (!destination)
+        return false;
+    std::memcpy(destination, data, size);
+    if (code_kernel)
+        code_kernel->invalidate_jit_cache(address, size);
+    return true;
+}
+#endif
+
 struct GuestCodeFix {
     const char *module; // what SceKernelModuleInfo::module_name starts with
     const char *description;
@@ -3178,6 +3193,9 @@ EXPORT(Address, soulSacrificeFrameTimer) {
 }
 
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+#ifndef VITA3K_IDENTITY_MEMORY
+    code_kernel = &emuenv.kernel;
+#endif
     if (is_module(module, NFS_MOST_WANTED))
         find_nfs_frame_rate(emuenv, module);
     if (is_module(module, EPIC_MICKEY_2))
@@ -3253,6 +3271,9 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
 }
 
 void update_guest_frame_rate(EmuEnvState &emuenv) {
+#ifndef VITA3K_IDENTITY_MEMORY
+    code_kernel = &emuenv.kernel;
+#endif
     MemState &mem = emuenv.mem;
     bool has_nfs = false;
     bool has_epic_mickey = false;
