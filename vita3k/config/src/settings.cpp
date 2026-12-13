@@ -552,9 +552,19 @@ void apply_game_defaults(Config::CurrentConfig &cc, const std::string &app_path)
     // player's own setting again.
 }
 
+// The game's settings in the launcher (gamecfg/<app_path>.ini), which it writes into config.yml at each start
+static bool has_launcher_settings(const std::string &app_path) {
+#if defined(__SWITCH__) && !defined(VITA3K_SWITCH32)
+    std::error_code error;
+    return fs::exists(fs::path(VITA3K_SWITCH_SD_DIR "gamecfg") / (app_path + ".ini"), error);
+#else
+    return false;
+#endif
+}
+
 void set_current_config(Config &cfg, const fs::path &config_path, const std::string &app_path) {
     copy_global_to_current(cfg.current_config, cfg);
-    if (!app_path.empty() && !load_custom_config(cfg.current_config, config_path, app_path))
+    if (!app_path.empty() && !load_custom_config(cfg.current_config, config_path, app_path) && !has_launcher_settings(app_path))
         apply_game_defaults(cfg.current_config, app_path);
 }
 
