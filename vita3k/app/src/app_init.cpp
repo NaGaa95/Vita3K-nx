@@ -676,9 +676,10 @@ void apply_renderer_config(EmuEnvState &emuenv) {
     auto &r = *emuenv.renderer;
     const auto &cc = emuenv.cfg.current_config;
 
-#ifdef __SWITCH__
+#ifdef VITA3K_SWITCH32
     // Docked, the docked resolution (720p by default); handheld, the handheld one. Taken
     // when the game starts: docking or undocking during play keeps the one it started with.
+    // (The 64-bit launcher has one resolution for both.)
     const bool docked = appletGetOperationMode() == 1; // AppletOperationMode_Console
     r.res_multiplier = docked ? cc.docked_resolution_multiplier : cc.resolution_multiplier;
     LOG_INFO("Resolution: {}x ({})", r.res_multiplier, docked ? "docked" : "handheld");
