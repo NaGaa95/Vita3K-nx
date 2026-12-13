@@ -68,9 +68,15 @@ bool SafelyEjectUsb(const std::string &id, std::string *error = nullptr);
 // launcher must keep libnx sockets initialized for the lifetime of its SMB
 // mounts. Existing file and directory descriptors remain valid if the share is
 // unmounted; the connection is retired once the last operation releases it.
+// A connection that drops is noticed (a failed request, or an echo every 30 s)
+// and made again by a background thread, at once, then after 5 to 60 s; the
+// status callback is called when that happens.
 bool MountSmb(const SmbShare &share, std::string *error = nullptr,
               const std::atomic_bool *cancel = nullptr);
+// Returns at once: the connection is closed in the background.
 bool UnmountSmb(const std::string &id, std::string *error = nullptr);
+// False for a share whose connection dropped (Failed, or Reconnecting while it
+// is being connected again).
 bool IsSmbMounted(const std::string &id);
 SmbConnectionState GetSmbConnectionState(const std::string &id);
 bool ReconnectSmb(const std::string &id, std::string *error = nullptr,
