@@ -1979,6 +1979,13 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 result.action = SwitchFrontendAction::ExitApplication;
                 running = false;
             }
+            // B held on the shader preparation screen (renderer/src/batch.cpp): back to the launcher
+            if (emuenv->renderer && emuenv->renderer->precompile_back_requested.exchange(false, std::memory_order_acq_rel)) {
+                LOG_INFO("Shader preparation: back to the launcher");
+                result.title_id = launch_request.app_path;
+                result.action = SwitchFrontendAction::ReturnToLauncher;
+                running = false;
+            }
 
             if (!running)
                 break;
