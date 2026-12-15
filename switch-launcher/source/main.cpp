@@ -418,6 +418,7 @@ static const Choice C_launcherLanguage[] = { {"System","system"}, {"English","en
   {"Português","pt"}, {"简体中文","zh-Hans"}, {"繁體中文","zh-Hant"} };
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
+static const Choice C_startPage[] = { {"Recent","recent"}, {"All games","all"}, {"Favorites","favorites"} };
 static const Choice C_lsfgFlow[] = { {"Quarter","0.25"}, {"Half","0.5"}, {"Full","1"} };
 #ifdef __SWITCH2__
 #define LSFG_DEFAULT_FLOW "0.5"
@@ -556,6 +557,7 @@ static const Opt S_launcher[] = {
   O_CHOICE("Language",          "Wrapper/Language",       C_launcherLanguage, "system"),
   O_CHOICE("Theme",             "Wrapper/Theme",          C_launcherTheme, "xmb"),
   O_CHOICE("Launcher rotation", "Wrapper/LauncherRotation", C_launcherRotation, "0"),
+  O_CHOICE("Start page",        "Wrapper/StartPage",      C_startPage,     "all"),
   O_CHOICE("Games per row",     "Wrapper/GridColumns",    C_gridColumns,   "5"),
   O_CHOICE("Rows per page",     "Wrapper/GridRows",       C_gridRows,      "2"),
   O_CHOICE("Show game titles",  "Wrapper/ShowGameTitles", C_bool,          "true"),
@@ -1768,6 +1770,13 @@ static void rebuildVisibleGames(){
 static Game *visibleGame(int index){
   return index>=0&&index<(int)g_visibleGames.size()?g_visibleGames[index]:nullptr;
 }
+// Where the cursor starts: on the game played last.
+static int lastPlayedIndex(){
+  int best=0;
+  for(int index=1;index<(int)g_visibleGames.size();index++)
+    if(g_visibleGames[index]->played>g_visibleGames[best]->played) best=index;
+  return best;
+}
 
 static int visibleIndexForKey(const std::string &key){
   for(size_t i=0;i<g_visibleGames.size();i++)if(g_visibleGames[i]->key==key)return (int)i;
@@ -1796,6 +1805,10 @@ static void loadLibraryOrganization(){
     int members=std::max(0,atoi(storeGet(g_global,(prefix+"MemberCount").c_str(),"0")));
     for(int j=0;j<members;j++){const char *key=storeGet(g_global,(prefix+"Member"+std::to_string(j)).c_str(),"");if(*key)collection.members.insert(key);}
     if(!collection.name.empty())g_collections.push_back(std::move(collection));}
+  const char *start=storeGet(g_global,"Wrapper/StartPage","all");
+  g_libraryView=!strcmp(start,"recent")?LibraryView::Recent:!strcmp(start,"favorites")?LibraryView::Favorites:LibraryView::All;
+  g_libraryTabOpen={0,0,0};
+  g_libraryTabOpen[(int)g_libraryView]=1;
 }
 
 static void saveLibraryOrganization(){
@@ -2860,6 +2873,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"switch-button-y","Controls","Chooses which Vita face button is produced by Nintendo Switch Y."},
   {"Wrapper/Theme","Launcher appearance","Selects the XMB or Classic launcher appearance. XMB supports an animated background."},
   {"Wrapper/LauncherRotation","Launcher appearance","Rotates the complete launcher interface and touch coordinates in 90-degree steps."},
+  {"Wrapper/StartPage","Library layout","Chooses the tab the launcher opens on. The game you played last is selected."},
   {"Wrapper/GridColumns","Library layout","Sets the number of game covers shown across each library page."},
   {"Wrapper/GridRows","Library layout","Sets the number of cover rows shown on each library page."},
   {"Wrapper/ShowGameTitles","Library layout","Shows or hides game names below cover artwork."},
@@ -4886,9 +4900,13 @@ static std::string browseCoverImage(const std::string &start){
   std::string selected;runFileBrowser(&selected,start);return selected;
 }
 
+// A tap on the Check for Updates button arrives as this made-up controller button.
+static constexpr int UPDATE_BUTTON_TAP=SDL_CONTROLLER_BUTTON_MAX;
+
 static void launcherSettingsScreen() {
   static int sel=0;
   const int optionCount=(int)(sizeof(S_launcher)/sizeof(Opt));
+  // Check for Updates is a button below the rows.
   const int updateRow=optionCount,count=optionCount+1;
   auto applyChange=[&](){
     const std::string previousLanguage(LauncherLocalization::CurrentLanguage());
@@ -4911,9 +4929,19 @@ static void launcherSettingsScreen() {
     ui::Row item; item.label=tr("Check for Updates"); item.value=launcherUpdateStatusText(); item.kind=ui::Row::Opens;
     return item;
   };
+  SDL_FRect button{};
   const PageScope page([&]{
-    list.Layout(drawPageFrame(uiText("Launcher")),count,{{0,""},{updateRow,""}},true);
+    const SDL_FRect panel=drawPageFrame(uiText("Launcher"));
+    constexpr float buttonHeight=58,statusHeight=34;
+    list.Layout({panel.x,panel.y,panel.w,panel.h-buttonHeight-statusHeight-20},optionCount);
     drawRows(list,sel,row);
+    const SDL_FRect &rows=list.PanelRect();
+    const float width=std::min(500.f,panel.w-40);
+    button={panel.x+(panel.w-width)/2,rows.y+rows.h+20,width,buttonHeight};
+    const bool selected=sel==updateRow&&!(g_rail&&g_rail->focused);
+    ui::Round(button,14,ui::TILE);
+    ui::Button(button,tr("Check for Updates"),selected);
+    ui::Line({panel.x,button.y+buttonHeight+6,panel.w,statusHeight-6},launcherUpdateStatusText(),17,selected?ui::INK:ui::SOFT,0);
   });
   for(;;){
     if(!beginUiFrame()||railLeaving()) break;
@@ -4923,6 +4951,12 @@ static void launcherSettingsScreen() {
       const RowInput input=rowInput(event,list,count,sel,row);
       const bool onOption=sel<optionCount;
       if(input.kind==RowInput::Back) done=true;
+      else if(input.kind==RowInput::Button&&input.value==UPDATE_BUTTON_TAP){
+        sel=updateRow;
+        uiAudioPlay(UiSound::Confirm);
+        runUpdateScreen();
+        done=g_updateInstallExitRequested||railLeaving();
+      }
       else if(input.kind==RowInput::Step&&onOption){ optAdjust(S_launcher[sel],input.value); applyChange(); }
       else if(input.kind==RowInput::Choose&&!onOption){
         runUpdateScreen();
@@ -4952,6 +4986,7 @@ static void launcherSettingsScreen() {
     g_page();
     if(sel<optionCount) drawPageHints(optionHints(S_launcher[sel]));
     else drawPageHints({{"A","Open"},{"X","Info"},{"B","Back"}});
+    g_footHits.push_back({button,UPDATE_BUTTON_TAP});
     drawFadeIn(); presentUi(); waitForNextFrame();
   }
   storeSave(g_global,LAUNCHER_INI);
@@ -7462,7 +7497,7 @@ int main(int argc, char **argv){
   while(running&&beginUiFrame()){
     if(!g_libraryScan.finalized){
       const std::string selected=keepLibrarySelection&&visibleGame(sel)?visibleGame(sel)->key:std::string{};
-      pumpGameScan();sel=selected.empty()?0:visibleIndexForKey(selected);
+      pumpGameScan();sel=selected.empty()?(keepLibrarySelection?0:lastPlayedIndex()):visibleIndexForKey(selected);
     }
     SDL_Event event;navRepeat();
     while(running&&pollUiEvent(event)){
