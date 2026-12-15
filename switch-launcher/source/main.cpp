@@ -557,7 +557,7 @@ static const Opt S_launcher[] = {
   O_CHOICE("Language",          "Wrapper/Language",       C_launcherLanguage, "system"),
   O_CHOICE("Theme",             "Wrapper/Theme",          C_launcherTheme, "xmb"),
   O_CHOICE("Launcher rotation", "Wrapper/LauncherRotation", C_launcherRotation, "0"),
-  O_CHOICE("Start page",        "Wrapper/StartPage",      C_startPage,     "all"),
+  O_CHOICE("Start page",        "Wrapper/StartPage",      C_startPage,     "recent"),
   O_CHOICE("Games per row",     "Wrapper/GridColumns",    C_gridColumns,   "5"),
   O_CHOICE("Rows per page",     "Wrapper/GridRows",       C_gridRows,      "2"),
   O_CHOICE("Show game titles",  "Wrapper/ShowGameTitles", C_bool,          "true"),
@@ -1805,8 +1805,8 @@ static void loadLibraryOrganization(){
     int members=std::max(0,atoi(storeGet(g_global,(prefix+"MemberCount").c_str(),"0")));
     for(int j=0;j<members;j++){const char *key=storeGet(g_global,(prefix+"Member"+std::to_string(j)).c_str(),"");if(*key)collection.members.insert(key);}
     if(!collection.name.empty())g_collections.push_back(std::move(collection));}
-  const char *start=storeGet(g_global,"Wrapper/StartPage","all");
-  g_libraryView=!strcmp(start,"recent")?LibraryView::Recent:!strcmp(start,"favorites")?LibraryView::Favorites:LibraryView::All;
+  const char *start=storeGet(g_global,"Wrapper/StartPage","recent");
+  g_libraryView=!strcmp(start,"all")?LibraryView::All:!strcmp(start,"favorites")?LibraryView::Favorites:LibraryView::Recent;
   g_libraryTabOpen={0,0,0};
   g_libraryTabOpen[(int)g_libraryView]=1;
 }
