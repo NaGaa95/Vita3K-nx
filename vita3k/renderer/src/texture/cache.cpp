@@ -885,6 +885,33 @@ uint64_t TextureCache::get_palette_hash(const SceGxmTexture &gxm_texture, const 
     return change_hash(texture::get_texture_palette(gxm_texture, mem), colors * sizeof(uint32_t));
 }
 
+// All-Stars animates one index image with many palette addresses. Each 2048-square
+// variant costs 21.3 MiB after expansion. Keep the full key for simultaneous
+// bindings, but recycle the oldest of eight variants on a miss. Normal Deko
+// replacement defers the old image until all recorded draws have finished.
+static TextureCacheInfo *oldest_palette_variant(lru::Queue<TextureCacheInfo> &queue, SceGxmTexture texture) {
+    constexpr unsigned max_variants = 8;
+    texture.palette_addr = 0;
+    const auto key = std::bit_cast<TextureGxmDataRepr>(texture);
+    TextureCacheInfo *oldest = nullptr;
+    unsigned count = 0;
+    auto *item = queue.head->prev;
+    for (size_t i = 0; i < queue.items.size(); ++i, item = item->prev) {
+        auto &info = item->content;
+        if (!info.texture_size || info.texture.data_addr != texture.data_addr)
+            continue;
+        auto candidate = info.texture;
+        candidate.palette_addr = 0;
+        if (std::bit_cast<TextureGxmDataRepr>(candidate) != key)
+            continue;
+        if (!oldest)
+            oldest = &info;
+        if (++count == max_variants)
+            return oldest;
+    }
+    return nullptr;
+}
+
 void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem) {
     R_PROFILE(__func__);
 
@@ -934,10 +961,17 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // Games move their textures in memory: the picture can already be there for another address.
         info = can_reuse_content(texture_size, hash) ? find_content(texture_repr, texture_size, hash) : nullptr;
         if (!info) {
-            // get the least recently used texture, which info_list_head points to
-            info = texture_queue.get_lru();
+            if (backend == Backend::Deko3D && paletted && base_format == SCE_GXM_TEXTURE_BASE_FORMAT_P8
+                && gxm::get_width(gxm_texture) >= 2048 && gxm::get_height(gxm_texture) >= 2048)
+                info = oldest_palette_variant(texture_queue, std::bit_cast<SceGxmTexture>(texture_repr));
+            if (info)
+                LOG_INFO_ONCE("DK P8: recycling the oldest of eight large palette variants");
+            else {
+                info = texture_queue.get_lru();
+                if (info->texture_size > 0)
+                    LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
+            }
             if (info->texture_size > 0) {
-                LOG_WARN_ONCE("Texture cache is full. Starting to replace textures");
                 g_textures_replaced.fetch_add(1, std::memory_order_relaxed);
             }
 
@@ -947,6 +981,14 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // A used entry leaves the lookup even when its texture's size came out 0: its
         // key stayed there before and later found this entry while it held another
         // texture (wrong textures once the cache had filled).
+#ifdef VITA3K_IDENTITY_MEMORY
+        // A rotating palette can replace the entry without a write to the
+        // shared index pages. Do not accumulate callbacks for its old keys.
+        if (info->protect_id) {
+            remove_protect(mem, align(static_cast<Address>(info->texture.data_addr << 2), mem.host_page_size), info->protect_id);
+            info->protect_id = 0;
+        }
+#endif
         const auto old_it = texture_lookup.find(std::bit_cast<TextureGxmDataRepr>(info->texture));
         if (old_it != texture_lookup.end() && old_it->second == info)
             texture_lookup.erase(old_it);
@@ -1032,13 +1074,19 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         const Address start = gxm_texture.data_addr << 2;
         info->edge_hash = hash_texture_edges(start, start + info->texture_size, range_protect_begin, range_protect_end, mem);
 #endif
+        uint64_t *watch = nullptr;
+#ifdef VITA3K_IDENTITY_MEMORY
+        if (info->protect_id)
+            remove_protect(mem, range_protect_begin, info->protect_id);
+        watch = &info->protect_id;
+#endif
         add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
             if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
                 info->dirty = true;
             }
 
             return true;
-        });
+        }, watch);
     };
 
     importing_texture = false;

@@ -55,6 +55,7 @@ struct TextureCacheInfo {
     // A write-protected texture's partial first and last pages, which the
     // protection does not cover, are hashed instead (once per generation too).
     uint64_t edge_hash = 0;
+    uint64_t protect_id = 0;
 #endif
     // key in content_lookup, 0 if it is not there
     uint64_t content_key = 0;
