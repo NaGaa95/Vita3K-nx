@@ -24,6 +24,8 @@
 
 #include <util/log.h>
 
+#include <cmath>
+
 namespace renderer::vulkan {
 
 void sync_clipping(VKContext &context) {
@@ -158,8 +160,27 @@ void sync_point_line_width(VKContext &context, const bool is_front) {
     if (!context.is_recording)
         return;
 
-    if (is_front && context.state.physical_device_features.wideLines)
-        context.render_cmd.setLineWidth(context.record.line_width * context.state.res_multiplier);
+    if (is_front && context.state.physical_device_features.wideLines) {
+        const float raster_scale = context.state.res_multiplier * context.surface_downscale;
+        const float extra = (raster_scale >= 2.0f) ? std::floor(0.5f * raster_scale) : 0.0f;
+        context.render_cmd.setLineWidth(context.record.line_width * raster_scale + extra);
+    }
+}
+
+void sync_line_viewport_offset(VKContext &context, const bool is_line_draw) {
+    if (context.line_viewport_offset == is_line_draw)
+        return;
+
+    // Match SGX543's top-left line expansion ([p - w/2, p + w/2)) against Vulkan's
+    // diamond-exit rule by shifting line draws -0.25 guest pixels in window space.
+    vk::Viewport vp = context.viewport;
+    if (is_line_draw) {
+        const float delta = -0.25f * context.state.res_multiplier * context.surface_downscale;
+        vp.x += delta;
+        vp.y += delta;
+    }
+    context.render_cmd.setViewport(0, vp);
+    context.line_viewport_offset = is_line_draw;
 }
 
 void sync_viewport_flat(VKContext &context) {
@@ -176,6 +197,7 @@ void sync_viewport_flat(VKContext &context) {
     if (!context.is_recording)
         return;
     context.render_cmd.setViewport(0, context.viewport);
+    context.line_viewport_offset = false;
 }
 
 static void apply_viewport_real(VKContext &context) {
@@ -206,6 +228,7 @@ static void apply_viewport_real(VKContext &context) {
     if (!context.is_recording)
         return;
     context.render_cmd.setViewport(0, context.viewport);
+    context.line_viewport_offset = false;
 }
 
 void sync_viewport_real(VKContext &context, const float xOffset, const float yOffset, const float zOffset,
@@ -229,6 +252,7 @@ void refresh_viewport_and_clipping(VKContext &context) {
     else
         apply_viewport_real(context);
     sync_clipping(context);
+    sync_point_line_width(context, true);
 }
 
 void sync_visibility_buffer(VKContext &context, Ptr<uint32_t> buffer, uint32_t stride) {

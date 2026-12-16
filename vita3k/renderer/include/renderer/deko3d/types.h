@@ -341,6 +341,7 @@ struct DKContext : public renderer::Context {
     bool stencil_dirty = true;
     bool depth_bias_dirty = true;
     bool line_width_dirty = true;
+    bool line_viewport_offset = false;
 
     // Scale applied to the preserved guest viewport and region clip per scene.
     float surface_downscale = 1.0f;

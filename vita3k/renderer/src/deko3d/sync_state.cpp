@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace renderer::deko3d {
 
@@ -145,18 +146,45 @@ void refresh_viewport_and_clipping(DKContext &context) {
     else
         apply_viewport_real(context);
     sync_clipping(context);
+    context.line_width_dirty = true;
 }
 
-void flush_dynamic_state(DKContext &context) {
+#ifndef __SWITCH2__
+// Engine3D::ViewportTransform[0].TranslateX/Y (2 increasing words at method 0x283)
+constexpr uint32_t METHOD_VIEWPORT_TRANSLATE_XY = (1U << 29) | (2U << 16) | 0x283U;
+#endif
+
+void flush_dynamic_state(DKContext &context, const bool is_line_draw) {
     const DkCmdBuf cmd = context.state.cmd;
     const GxmRecordState &record = context.record;
+    const float raster_scale = context.state.res_multiplier * context.surface_downscale;
 
     if (context.viewport_dirty) {
         dkCmdBufSetViewports(cmd, 0, &context.viewport, 1);
         const DkViewportSwizzle swizzle{ DkSwizzle_PositiveX, context.viewport_flip_y ? DkSwizzle_NegativeY : DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW };
         dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
         context.viewport_dirty = false;
+        context.line_viewport_offset = false;
     }
+
+#ifndef __SWITCH2__
+    // SGX543 expands lines with top-left fill ([p - w/2, p + w/2)), so both
+    // pixel-center (0.5, W - 0.5) and integer-edge (1, W) lines hit pixels 0 and W - 1.
+    // Maxwell uses diamond-exit (floor(p)), which misses border texels on integer-edge
+    // lines (e.g. shadow-map border clears). Shifting line draws by -0.25 guest pixels
+    // centers both conventions on the same host pixels without changing the clip rect.
+    if (context.line_viewport_offset != is_line_draw) {
+        const float delta = is_line_draw ? -0.25f * raster_scale : 0.0f;
+        const float offset_x = context.viewport.x + 0.5f * context.viewport.width + delta;
+        const float offset_y = context.viewport.y + 0.5f * context.viewport.height + delta;
+        uint32_t words[3];
+        words[0] = METHOD_VIEWPORT_TRANSLATE_XY;
+        std::memcpy(&words[1], &offset_x, sizeof(float));
+        std::memcpy(&words[2], &offset_y, sizeof(float));
+        dkCmdBufReplayCmds(cmd, words, 3);
+        context.line_viewport_offset = is_line_draw;
+    }
+#endif
 
     if (context.scissor_dirty) {
         dkCmdBufSetScissors(cmd, 0, &context.scissor, 1);
@@ -179,13 +207,13 @@ void flush_dynamic_state(DKContext &context) {
 
     if (context.depth_bias_dirty) {
         // the slope factor applies per pixel, so it scales with the resolution
-        const float raster_scale = context.state.res_multiplier * context.surface_downscale;
         dkCmdBufSetDepthBias(cmd, static_cast<float>(record.depth_bias_unit), 0.0f, static_cast<float>(record.depth_bias_slope) * raster_scale);
         context.depth_bias_dirty = false;
     }
 
     if (context.line_width_dirty) {
-        dkCmdBufSetLineWidth(cmd, record.line_width * context.state.res_multiplier);
+        const float extra = (raster_scale >= 2.0f) ? std::floor(0.5f * raster_scale) : 0.0f;
+        dkCmdBufSetLineWidth(cmd, record.line_width * raster_scale + extra);
         context.line_width_dirty = false;
     }
 }

@@ -572,6 +572,7 @@ struct VKContext : public renderer::Context {
     // Scale applied to the preserved guest viewport and region clip per scene.
     float surface_downscale = 1.0f;
     bool viewport_is_flat = true;
+    bool line_viewport_offset = false;
     float viewport_x_offset = 0.0f;
     float viewport_y_offset = 0.0f;
     float viewport_x_scale = 0.0f;

@@ -511,6 +511,7 @@ void VKContext::start_recording(bool first_in_scene) {
 
     // set all the dynamic state here
     render_cmd.setViewport(0, viewport);
+    line_viewport_offset = false;
     render_cmd.setScissor(0, scissor);
     sync_depth_bias(*this);
     sync_point_line_width(*this, true);

@@ -344,7 +344,10 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         context.bind_targets();
     }
 
-    flush_dynamic_state(context);
+    const bool is_line_draw = type == SCE_GXM_PRIMITIVE_LINES
+        || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_LINE
+        || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+    flush_dynamic_state(context, is_line_draw);
 
 #ifndef __SWITCH2__
     if (!maskupdate)

@@ -1014,6 +1014,11 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         return;
     }
 
+    const bool is_line_draw = type == SCE_GXM_PRIMITIVE_LINES
+        || context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_LINE
+        || context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+    sync_line_viewport_offset(context, is_line_draw);
+
     if (ordered_fetch) {
         if (ordered_indices) {
             count = ordered_indices->count;
