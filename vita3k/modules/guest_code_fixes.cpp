@@ -26,6 +26,7 @@
 #include <display/functions.h>
 #include <display/state.h>
 #include <emuenv/state.h>
+#include <kernel/load_self.h>
 #include <kernel/state.h>
 #include <kernel/types.h>
 #include <mem/functions.h>
@@ -3192,6 +3193,114 @@ EXPORT(Address, soulSacrificeFrameTimer) {
     return timer;
 }
 
+#ifdef VITA3K_IDENTITY_MEMORY
+// Where a Thumb-2 blx (immediate) goes, or 0 if not a blx
+Address blx_target(Address pc, uint16_t hw0, uint16_t hw1) {
+    if ((hw0 & 0xF800) != 0xF000 || (hw1 & 0xD001) != 0xC000)
+        return 0;
+    const uint32_t sign = (hw0 >> 10) & 1;
+    const uint32_t i1 = ~(hw1 >> 13 ^ sign) & 1;
+    const uint32_t i2 = ~(hw1 >> 11 ^ sign) & 1;
+    const uint32_t offset = (sign ? 0xFF000000u : 0u) | i1 << 23 | i2 << 22 | (hw0 & 0x3FFu) << 12 | (hw1 & 0x7FEu) << 1;
+    return ((pc + 4) & ~3u) + offset;
+}
+
+// Some Vita 2D renderers (e.g. Vridge / D3P titles: Storm Lover V, Storm Lover 2nd V,
+// Bad Apple Wars, Otoko Yuukaku, Vamwolf Cross) allocate their vertex ring buffers as
+// USER_RW_UNCACHE and guard every sceGxmSetVertexStream / sceGxmDraw with
+// ((ptr & 0xF0000000) == 0x70000000). With VITA3K_IDENTITY_MEMORY, guest memory lives
+// in 0x80000000-0xBFFFFFFF, so uncached buffers fall outside 0x70000000 and all 2D draws
+// are silently skipped. Only patch guards whose skipped block actually calls both
+// sceGxmSetVertexStream and sceGxmDraw, rewriting them to ((ptr & 0xC0000000) == 0x80000000)
+// so the identity window passes while null pointers are still rejected.
+void fix_uncached_draw_checks(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    constexpr uint32_t NID_SCE_GXM_DRAW = 0xBC059AFC;
+    constexpr uint32_t NID_SCE_GXM_SET_VERTEX_STREAM = 0x895DF2E9;
+
+    SceKernelModulePtr kernel_module;
+    {
+        const std::lock_guard<std::mutex> lock(emuenv.kernel.mutex);
+        if (const auto it = emuenv.kernel.loaded_modules.find(module.modid); it != emuenv.kernel.loaded_modules.end())
+            kernel_module = it->second;
+    }
+    if (!kernel_module)
+        return;
+
+    MemState &mem = emuenv.mem;
+    const std::vector<Address> draw_stubs = find_module_imports(mem, *kernel_module, NID_SCE_GXM_DRAW);
+    const std::vector<Address> vtx_stubs = find_module_imports(mem, *kernel_module, NID_SCE_GXM_SET_VERTEX_STREAM);
+    if (draw_stubs.empty() || vtx_stubs.empty())
+        return;
+
+    size_t patched = 0;
+    for (const SceKernelSegmentInfo &segment : module.segments) {
+        if ((segment.perms & 1) == 0 || !segment.vaddr || segment.memsz < 10)
+            continue;
+        const uint8_t *const code = segment.vaddr.cast<const uint8_t>().get(mem);
+        for (uint32_t off = 0; off + 10 <= segment.memsz; off += 2) {
+            uint16_t hw0, hw1;
+            std::memcpy(&hw0, code + off, sizeof(hw0));
+            std::memcpy(&hw1, code + off + 2, sizeof(hw1));
+            // ands.w rD, rN, #0xF0000000 (Thumb-2: F01N 4D70)
+            if ((hw0 & 0xFFF0) != 0xF010 || (hw1 & 0xF0FF) != 0x4070)
+                continue;
+            const uint16_t rd = (hw1 >> 8) & 0xF;
+            for (uint32_t gap : { 0u, 2u, 4u }) {
+                const uint32_t cmp_off = off + 4 + gap;
+                if (cmp_off + 6 > segment.memsz)
+                    continue;
+                if (gap == 2 || gap == 4) {
+                    uint16_t mid;
+                    std::memcpy(&mid, code + off + 4, sizeof(mid));
+                    const bool is_32bit = (mid & 0xF800) == 0xE800 || (mid & 0xF000) == 0xF000;
+                    if ((gap == 4) != is_32bit)
+                        continue;
+                }
+                uint16_t c0, c1, bne;
+                std::memcpy(&c0, code + cmp_off, sizeof(c0));
+                std::memcpy(&c1, code + cmp_off + 2, sizeof(c1));
+                std::memcpy(&bne, code + cmp_off + 4, sizeof(bne));
+                // cmp.w rD, #0x70000000 (F1BD 4FE0); bne.n forward (D101..D17F)
+                const uint32_t disp = bne & 0xFFu;
+                if (c0 != static_cast<uint16_t>(0xF1B0 | rd) || c1 != 0x4FE0 || (bne & 0xFF00) != 0xD100 || disp == 0 || disp >= 0x80)
+                    continue;
+                const uint32_t target_off = cmp_off + 8 + disp * 2;
+                const uint32_t scan_end = std::min<uint32_t>(target_off, segment.memsz);
+                bool calls_vtx = false;
+                bool calls_draw = false;
+                for (uint32_t q = cmp_off + 6; q + 4 <= scan_end; q += 2) {
+                    uint16_t b0, b1;
+                    std::memcpy(&b0, code + q, sizeof(b0));
+                    std::memcpy(&b1, code + q + 2, sizeof(b1));
+                    const Address target = blx_target(segment.vaddr.address() + q, b0, b1);
+                    if (!target)
+                        continue;
+                    if (std::ranges::contains(vtx_stubs, target))
+                        calls_vtx = true;
+                    if (std::ranges::contains(draw_stubs, target))
+                        calls_draw = true;
+                }
+                if (!calls_vtx || !calls_draw)
+                    continue;
+                // Rewrite to: ands.w rD, rN, #0xC0000000 (4D40) and cmp.w rD, #0x80000000 (4F00)
+                const uint16_t new_and_hi = static_cast<uint16_t>((hw1 & 0xFF00) | 0x40);
+                const uint16_t new_cmp_hi = 0x4F00;
+                const Address and_at = segment.vaddr.address() + off + 2;
+                const Address cmp_at = segment.vaddr.address() + cmp_off + 2;
+                if (write_guest_code(mem, and_at, &new_and_hi, sizeof(new_and_hi))
+                    && write_guest_code(mem, cmp_at, &new_cmp_hi, sizeof(new_cmp_hi)))
+                    patched++;
+                else
+                    LOG_ERROR("{}: writing uncached-region check fix at 0x{:08X} failed", module.module_name, segment.vaddr.address() + off);
+                break;
+            }
+        }
+    }
+    if (patched)
+        LOG_INFO("{}: patched {} uncached-region draw checks for identity memory", module.module_name, patched);
+}
+#endif
+
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
 #ifndef VITA3K_IDENTITY_MEMORY
     code_kernel = &emuenv.kernel;
@@ -3224,6 +3333,9 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         find_one_piece_uwr_frame_rate(emuenv, module);
     if (is_module(module, ONE_PIECE_BB))
         find_one_piece_bb_frame_rate(emuenv, module);
+#ifdef VITA3K_IDENTITY_MEMORY
+    fix_uncached_draw_checks(emuenv, module);
+#endif
     if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
         find_ratchet_ticks(emuenv, module);
     // Jak 2 and 3 measure their frames against the vblank

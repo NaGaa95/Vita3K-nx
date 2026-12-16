@@ -781,6 +781,12 @@ Address find_module_export(const MemState &mem, const KernelModule &module, uint
     return 0;
 }
 
+std::vector<Address> find_module_imports(const MemState &mem, const KernelModule &module, uint32_t nid) {
+    if (!module.info_segment_address)
+        return {};
+    return func_import_stubs(mem, module_info_of(mem, module), module.info_segment_address, nid);
+}
+
 // Keeps a record of each export library, which the start registers, and reads the entry points and
 // parameters from them
 static void load_exports(KernelModule &kernel_module, const sce_module_info_raw &module, Ptr<const void> segment_address, KernelState &kernel, MemState &mem) {
