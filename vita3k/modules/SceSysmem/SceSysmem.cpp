@@ -448,9 +448,7 @@ void create_system_font_blocks(EmuEnvState &emuenv) {
         memcpy(address.get(emuenv.mem), data.data(), data.size());
 
         // Not add_block: the shell owns these blocks, so they must not count against the app's memory.
-        const MemBlockRef block = MemBlockRef::make(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, address.address(), size);
-        state->blocks.emplace(address.address(), block);
-        emuenv.kernel.objects.add(block, emuenv.kernel.get_next_uid());
+        add_system_block(emuenv.kernel, *state, name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, address.address(), size);
     }
 }
 

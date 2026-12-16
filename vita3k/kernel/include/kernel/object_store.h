@@ -65,6 +65,20 @@ public:
         return reinterpret_cast<T *>(it->second.get());
     }
 
+    template <typename T>
+    T *find() {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = objs.find(TypeInfo::registered<T>::index);
+        return it == objs.end() ? nullptr : reinterpret_cast<T *>(it->second.get());
+    }
+
+    template <typename T>
+    std::shared_ptr<T> find_shared() {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = objs.find(TypeInfo::registered<T>::index);
+        return it == objs.end() ? nullptr : std::static_pointer_cast<T>(it->second);
+    }
+
     template <typename T, typename... Args>
     bool create(Args &&...args) {
         std::lock_guard<std::mutex> lock(mutex);

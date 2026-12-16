@@ -44,6 +44,7 @@ using HostEntry = std::function<uint32_t(ThreadState &)>;
 // What a thread runs when it starts: guest code at an address, or host code
 using ThreadEntry = std::variant<Ptr<const void>, HostEntry>;
 struct KernelState;
+struct SysmemState;
 class Callback;
 using CallbackRef = Ref<Callback>;
 class EventFlag;
@@ -123,6 +124,8 @@ public:
     const int stack_size;
     const Block stack;
     const Block tls;
+    std::weak_ptr<SysmemState> sysmem_state;
+    SceUID stack_block = 0;
     // The pointer is fixed. The registers are only touched by the thread itself, or while
     // something holds it.
     const CPUStatePtr cpu;

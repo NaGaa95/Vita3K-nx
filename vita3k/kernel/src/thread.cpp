@@ -19,6 +19,7 @@
 #include <cpu/state.h>
 #include <kernel/thread/thread_state.h>
 
+#include <kernel/memory.h>
 #include <kernel/multiple_events.h>
 #include <kernel/state.h>
 #include <kernel/sync_primitives.h>
@@ -141,6 +142,12 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     // create_thread drops a thread whose stack or TLS allocation failed
     if (!stack.get() || !tls.get())
         return;
+    if (const auto sysmem = kernel.obj_store.find_shared<SysmemState>()) {
+        const std::lock_guard<std::mutex> guard(sysmem->mutex);
+        const std::string block_name = fmt::format("Stack for thread {} (#{})", name, id);
+        stack_block = add_system_block(kernel, *sysmem, block_name.c_str(), SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, stack.get(), this->stack_size);
+        sysmem_state = sysmem;
+    }
     // Accurate scheduling hands the cores over at the calls that leave the code
     if (kernel.call_light_import && !kernel.accurate_thread_scheduling) {
         this->cpu->light_import = [](void *context, uint32_t nid) {
@@ -179,6 +186,13 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
 
 ThreadState::~ThreadState() {
     assert(held_flags.empty() && held_mutexes.empty() && held_rwlocks.empty());
+    if (stack_block > 0) {
+        if (const auto sysmem = sysmem_state.lock()) {
+            const std::lock_guard<std::mutex> guard(sysmem->mutex);
+            remove_system_block(kernel, *sysmem, stack_block);
+        }
+        stack_block = 0;
+    }
 }
 
 int ThreadState::start(SceSize arglen, const Ptr<void> argp) {

@@ -71,10 +71,25 @@ SceKernelMemBlockInfo MemBlock::info() const {
 }
 
 SceUID add_block(KernelState &kernel, SysmemState &state, const char *name, SceKernelMemBlockType type, Address base, SceSize size) {
-    const MemBlockRef block = MemBlockRef::make(name, type, base, size);
+    const MemBlockRef block = MemBlockRef::make(name, type, base, size, true);
     state.blocks.emplace(base, block);
     count_block(state, type, size);
     return kernel.objects.add(block, kernel.get_next_uid());
+}
+
+SceUID add_system_block(KernelState &kernel, SysmemState &state, const char *name, SceKernelMemBlockType type, Address base, SceSize size) {
+    const MemBlockRef block = MemBlockRef::make(name, type, base, size, false);
+    state.blocks.emplace(base, block);
+    return kernel.objects.add(block, kernel.get_next_uid());
+}
+
+void remove_system_block(KernelState &kernel, SysmemState &state, SceUID uid) {
+    const MemBlockRef block = kernel.objects.find<MemBlock>(uid);
+    if (!block)
+        return;
+    kernel.objects.erase(uid);
+    if (const auto it = state.blocks.find(block->vbase); it != state.blocks.end() && it->second.get() == block.get())
+        state.blocks.erase(it);
 }
 
 SceInt32 find_block(KernelState &kernel, SceUID uid, MemBlockRef &block) {

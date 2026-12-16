@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <kernel/load_self.h>
+#include <kernel/memory.h>
 #include <kernel/pthread_compat.h>
 #include <kernel/relocation.h>
 #include <kernel/state.h>
@@ -25,6 +26,7 @@
 #include <cpu/native.h>
 #include <mem/functions.h>
 #include <nids/functions.h>
+#include <util/align.h>
 #ifdef __SWITCH__
 #include <util/hash.h>
 #endif
@@ -1162,6 +1164,22 @@ SceUID load_self(KernelState &kernel, MemState &mem, const void *self, const std
 
     const SceUID uid = kernel.get_next_uid();
     sceKernelModuleInfo->modid = uid;
+    if (const auto sysmem = kernel.obj_store.find<SysmemState>()) {
+        const std::lock_guard<std::mutex> guard(sysmem->mutex);
+        for (int i = 0; i < MODULE_INFO_NUM_SEGMENTS; ++i) {
+            const SceKernelSegmentInfo &segment = sceKernelModuleInfo->segments[i];
+            if (segment.size == 0 || segment.memsz == 0)
+                continue;
+            const Address base = align_down(segment.vaddr.address(), STANDARD_PAGE_SIZE);
+            const SceSize size = align(segment.memsz + (segment.vaddr.address() - base), STANDARD_PAGE_SIZE);
+            const SceKernelMemBlockType type = (segment.perms & ELF_PF_X) ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RX
+                : (segment.perms & 2)                                     ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW
+                                                                          : SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R;
+            const std::string_view mod_name(sceKernelModuleInfo->module_name, strnlen(sceKernelModuleInfo->module_name, sizeof(sceKernelModuleInfo->module_name)));
+            const std::string name = fmt::format("{}:seg{}", mod_name, i);
+            kernelModuleInfo->segment_blocks[i] = add_system_block(kernel, *sysmem, name.c_str(), type, base, size);
+        }
+    }
     {
         const std::lock_guard<std::mutex> lock(kernel.mutex);
         kernel.loaded_modules[uid] = kernelModuleInfo;
@@ -1210,7 +1228,16 @@ int unload_self(KernelState &kernel, MemState &mem, KernelModule &module) {
     }
 #endif
 
-    // last step: free the memory
+    // last step: unregister segment blocks and free the memory
+    if (const auto sysmem = kernel.obj_store.find<SysmemState>()) {
+        const std::lock_guard<std::mutex> guard(sysmem->mutex);
+        for (SceUID &block_uid : module.segment_blocks) {
+            if (block_uid > 0) {
+                remove_system_block(kernel, *sysmem, block_uid);
+                block_uid = 0;
+            }
+        }
+    }
     for (int i = 0; i < MODULE_INFO_NUM_SEGMENTS; i++) {
         const auto &segment = module.info.segments[i];
         if (segment.size == 0)

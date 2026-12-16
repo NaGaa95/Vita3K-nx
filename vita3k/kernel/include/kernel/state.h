@@ -101,6 +101,8 @@ struct KernelModule {
     Address start_thread_param;
     Address stop_thread_param;
     std::vector<ExportLibrary> libraries;
+    // Sysmem block UIDs for the loaded segments, unregistered on unload
+    std::array<SceUID, MODULE_INFO_NUM_SEGMENTS> segment_blocks{};
 
     // Sets the state and the state the module info calls report
     void set_state(ModuleState new_state);
