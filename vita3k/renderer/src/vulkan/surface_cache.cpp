@@ -3344,59 +3344,89 @@ static void swizzle_text_T(T *pixels, uint32_t nb_pixel, ColorSurfaceCacheInfo *
 }
 
 const uint8_t *VKSurfaceCache::prepare_color_transfer(const SceGxmTransferImage &source, const SceGxmTransferImage &destination, SceGxmTransferColorKeyMode key_mode) {
-    const uint32_t pixel_size = source.format == SCE_GXM_TRANSFER_FORMAT_U8_R ? 1
-        : source.format == SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR ? 4 : 0;
-    if (!state.disable_surface_sync || !pixel_size
+    const uint32_t transfer_bits = gxm::get_bits_per_pixel(source.format);
+    const uint32_t transfer_bpp = (transfer_bits && (transfer_bits % 8) == 0) ? transfer_bits / 8 : 0;
+    if (!state.disable_surface_sync || !transfer_bpp
         || destination.format != source.format || source.stride <= 0 || destination.stride <= 0
-        || source.stride % pixel_size || destination.stride % pixel_size || !source.width || !source.height)
+        || source.stride % transfer_bpp || destination.stride % transfer_bpp
+        || !source.width || !source.height || !destination.width || !destination.height)
         return nullptr;
 
     auto &context = *static_cast<VKContext *>(state.context);
     if (context.is_recording || !context.cmdbuffers_to_submit.empty())
         return nullptr;
 
+    auto surface_pixel_bytes = [](const ColorSurfaceCacheInfo &s) -> uint32_t {
+        if (s.format == SCE_GXM_COLOR_BASE_FORMAT_U8 && s.texture.format == vk::Format::eR8Unorm)
+            return 1;
+        if (s.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8 && s.texture.format == vk::Format::eR8G8Unorm)
+            return 2;
+        if (s.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8
+            && (s.texture.format == vk::Format::eR8G8B8A8Unorm || s.texture.format == vk::Format::eR8G8B8A8Srgb))
+            return 4;
+        return 0;
+    };
+
+    const uint64_t src_addr = source.address.address();
+    const uint64_t src_rel_begin = uint64_t(source.y) * source.stride + uint64_t(source.x) * transfer_bpp;
+    const uint64_t src_rel_size = uint64_t(source.height - 1) * source.stride + uint64_t(source.width) * transfer_bpp;
     auto it = color_address_lookup.upper_bound(source.address.address());
+    ColorSurfaceCacheInfo *matched = nullptr;
+    Address matched_addr = 0;
+    uint32_t surface_bpp = 0;
     while (it != color_address_lookup.begin()) {
         --it;
-        if (uint64_t(it->first) + it->second->total_bytes > source.address.address()
-            && it->second->stride_bytes == uint32_t(source.stride) && it->second->tiling == SurfaceTiling::Linear)
+        auto &cand = *it->second;
+        if (uint64_t(it->first) + cand.total_bytes <= src_addr)
+            continue;
+        if (cand.tiling != SurfaceTiling::Linear)
+            continue;
+        const uint32_t bpp = surface_pixel_bytes(cand);
+        if (!bpp || cand.stride_bytes < uint64_t(cand.original_width) * bpp)
+            continue;
+        const uint64_t delta = src_addr - it->first;
+        const uint64_t row_bytes = uint64_t(cand.original_width) * bpp;
+        if (cand.stride_bytes == uint32_t(source.stride)) {
+            const uint64_t col_bytes = (delta % cand.stride_bytes) + uint64_t(source.x) * transfer_bpp;
+            const uint64_t row = delta / cand.stride_bytes + source.y;
+            if (col_bytes + uint64_t(source.width) * transfer_bpp <= row_bytes && row + source.height <= cand.original_height) {
+                matched = &cand;
+                matched_addr = it->first;
+                surface_bpp = bpp;
+                break;
+            }
+        } else if (cand.stride_bytes == row_bytes && delta + src_rel_begin + src_rel_size <= cand.total_bytes) {
+            matched = &cand;
+            matched_addr = it->first;
+            surface_bpp = bpp;
             break;
+        }
     }
-    if (it == color_address_lookup.end() || it->first > source.address.address())
+    if (!matched)
         return nullptr;
-    auto &surface = *it->second;
-    const uint64_t delta = uint64_t(source.address.address()) - it->first;
-    const bool format_matches = pixel_size == 1
-        ? surface.format == SCE_GXM_COLOR_BASE_FORMAT_U8 && surface.texture.format == vk::Format::eR8Unorm
-        : surface.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8
-            && (surface.texture.format == vk::Format::eR8G8B8A8Unorm || surface.texture.format == vk::Format::eR8G8B8A8Srgb);
-    if (*surface.dirty || !format_matches
-        || surface.tiling != SurfaceTiling::Linear || surface.stride_bytes != uint32_t(source.stride)
-        || delta >= surface.total_bytes || delta % pixel_size
-        || surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
+    auto &surface = *matched;
+    const uint64_t delta = src_addr - matched_addr;
+    if (*surface.dirty || surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
         return nullptr;
 
-    const uint64_t column = (delta % surface.stride_bytes) / pixel_size + source.x;
-    const uint64_t row = delta / surface.stride_bytes + source.y;
-    if (column + source.width > surface.original_width || row + source.height > surface.original_height
-        || (uint64_t(destination.x) + source.width) * pixel_size > uint32_t(destination.stride))
+    if ((uint64_t(destination.x) + destination.width) * transfer_bpp > uint32_t(destination.stride))
         return nullptr;
-    const uint64_t dst_begin = uint64_t(destination.address.address()) + uint64_t(destination.y) * destination.stride + uint64_t(destination.x) * pixel_size;
-    const uint64_t dst_size = uint64_t(source.height - 1) * destination.stride + uint64_t(source.width) * pixel_size;
+    const uint64_t dst_begin = uint64_t(destination.address.address()) + uint64_t(destination.y) * destination.stride + uint64_t(destination.x) * transfer_bpp;
+    const uint64_t dst_size = uint64_t(destination.height - 1) * destination.stride + uint64_t(destination.width) * transfer_bpp;
     if (dst_begin + dst_size > 0x100000000ULL || !is_valid_addr_range_size(context.mem, Address(dst_begin), dst_size))
         return nullptr;
     for (const auto &[address, cached] : color_address_lookup) {
         if (uint64_t(address) >= dst_begin + dst_size || uint64_t(address) + cached->total_bytes <= dst_begin)
             continue;
         // Partial overwrites need to preserve the destination's other GPU pixels.
-        if (key_mode != SCE_GXM_TRANSFER_COLORKEY_NONE || uint64_t(source.width) * pixel_size != uint32_t(destination.stride)
+        if (key_mode != SCE_GXM_TRANSFER_COLORKEY_NONE || uint64_t(destination.width) * transfer_bpp != uint32_t(destination.stride)
             || !renderer::texture::readback_range_fits(dst_begin, dst_size, address, cached->total_bytes))
             return nullptr;
     }
 
     if (transfer_source_image != surface.texture.image || transfer_source_scene != context.scene_timestamp
-        || transfer_source_address != it->first) {
-        const uint64_t size = uint64_t(surface.original_width) * surface.original_height * pixel_size;
+        || transfer_source_address != matched_addr) {
+        const uint64_t size = uint64_t(surface.original_width) * surface.original_height * surface_bpp;
         const uint64_t padded_size = uint64_t(surface.stride_bytes) * surface.original_height;
         if (!size || padded_size > 64ULL * 1024 * 1024)
             return nullptr;
@@ -3466,14 +3496,14 @@ const uint8_t *VKSurfaceCache::prepare_color_transfer(const SceGxmTransferImage 
         transfer_pixels.resize((padded_size + 3) / 4);
         for (uint32_t y = 0; y < surface.original_height; ++y) {
             auto *dst = reinterpret_cast<uint8_t *>(transfer_pixels.data()) + size_t(y) * surface.stride_bytes;
-            const auto *src = static_cast<const uint8_t *>(transfer_readback.mapped_data) + size_t(y) * surface.original_width * pixel_size;
-            memcpy(dst, src, size_t(surface.original_width) * pixel_size);
-            if (pixel_size == 4)
+            const auto *src = static_cast<const uint8_t *>(transfer_readback.mapped_data) + size_t(y) * surface.original_width * surface_bpp;
+            memcpy(dst, src, size_t(surface.original_width) * surface_bpp);
+            if (surface_bpp == 4 || (surface_bpp == 2 && surface.swizzle.r != vk::ComponentSwizzle::eR))
                 swizzle_text_T<uint8_t>(dst, surface.original_width, &surface);
         }
         transfer_source_image = surface.texture.image;
         transfer_source_scene = context.scene_timestamp;
-        transfer_source_address = it->first;
+        transfer_source_address = matched_addr;
     }
     for (auto &[address, cached] : color_address_lookup) {
         if (uint64_t(address) < dst_begin + dst_size && uint64_t(address) + cached->total_bytes > dst_begin)
