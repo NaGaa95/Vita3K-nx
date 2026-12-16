@@ -102,7 +102,7 @@ bool EqualizerModule::process(KernelState &kern, const MemState &mem, const SceU
     if (send >= 0)
         data.parent->products[send].data = reinterpret_cast<uint8_t *>(output);
     else
-        std::memcpy(input, output, bytes);
+        publish_main_signal(data, input, output);
     return false;
 }
 } // namespace ngs

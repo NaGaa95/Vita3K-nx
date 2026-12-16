@@ -100,6 +100,7 @@ bool run_biquad(const BiquadCoefficients &c, StereoBiquadHistory &history, const
 int send_output_of(const ModuleData &data);
 float *main_signal_of(ModuleData &data);
 void share_main_signal(ModuleData &data);
+void publish_main_signal(ModuleData &data, const float *input, float *output);
 
 struct FilterLogicalState : public ModuleLogicalState {
     std::array<uint8_t, sizeof(SceNgsFilterParamsCoEff)> last_params{};

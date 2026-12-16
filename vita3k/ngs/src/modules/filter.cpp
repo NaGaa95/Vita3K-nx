@@ -241,6 +241,22 @@ void share_main_signal(ModuleData &data) {
     }
 }
 
+void publish_main_signal(ModuleData &data, const float *input, float *output) {
+    Voice *voice = data.parent;
+    const uint8_t *const old_input = reinterpret_cast<const uint8_t *>(input);
+    uint8_t *const new_output = reinterpret_cast<uint8_t *>(output);
+    const uint32_t outputs = std::min<uint32_t>(voice->rack->vdef ? voice->rack->vdef->output_count : 1, MAX_VOICE_OUTPUT);
+    bool redirected = false;
+    for (uint32_t out = 0; out < outputs; out++) {
+        if (voice->products[out].data == old_input) {
+            voice->products[out].data = new_output;
+            redirected = true;
+        }
+    }
+    if (!redirected)
+        voice->products[0].data = new_output;
+}
+
 void FilterModule::on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) {
     if (data.parent->state == VOICE_STATE_ACTIVE && previous == VOICE_STATE_AVAILABLE) {
         FilterLogicalState *logical = data.get_logical_state<FilterLogicalState>();
@@ -306,7 +322,7 @@ bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID 
     if (send >= 0)
         data.parent->products[send].data = reinterpret_cast<uint8_t *>(output);
     else
-        std::memcpy(input, output, bytes);
+        publish_main_signal(data, input, output);
     return false;
 }
 } // namespace ngs
