@@ -52,7 +52,28 @@ bool validate_zrif(const std::string &zRIF) {
     return inflated_len == 512;
 }
 
-static bool open_license(const fs::path &license_path, SceNpDrmLicense &license_buf) {
+static bool extract_license_content_id(const SceNpDrmLicense &license_buf, std::string &out_content_id) {
+    const auto *const content_id_end = static_cast<const char *>(
+        std::memchr(license_buf.content_id, '\0', sizeof(license_buf.content_id)));
+    if (!content_id_end)
+        return false;
+
+    const size_t content_id_size = static_cast<size_t>(content_id_end - license_buf.content_id);
+    if (content_id_size < 16)
+        return false;
+
+    std::string content_id(license_buf.content_id, content_id_size);
+    const bool valid = std::all_of(content_id.begin(), content_id.end(), [](const unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    });
+    if (!valid)
+        return false;
+
+    out_content_id = std::move(content_id);
+    return true;
+}
+
+bool open_license(const fs::path &license_path, SceNpDrmLicense &license_buf) {
     memset(&license_buf, 0, sizeof(SceNpDrmLicense));
     std::ifstream license(license_path, std::ios::in | std::ios::binary);
     if (license.is_open()) {
@@ -65,23 +86,41 @@ static bool open_license(const fs::path &license_path, SceNpDrmLicense &license_
     return false;
 }
 
+fs::path find_title_license(const fs::path &vita_fs_path, const std::string &title_id) {
+    if (title_id.empty())
+        return {};
+
+    const fs::path license_dir{ vita_fs_path / "ux0/license" / title_id };
+    std::error_code ec;
+    if (!fs::is_directory(license_dir, ec) || ec)
+        return {};
+
+    for (fs::directory_iterator it(license_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec)
+            continue;
+        std::string ext = it->path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (ext != ".rif")
+            continue;
+
+        SceNpDrmLicense license_buf{};
+        std::string content_id;
+        if (open_license(it->path(), license_buf) && extract_license_content_id(license_buf, content_id)
+            && content_id.substr(7, 9) == title_id) {
+            return it->path();
+        }
+    }
+
+    return {};
+}
+
 bool copy_license(EmuEnvState &emuenv, const fs::path &license_path) {
     SceNpDrmLicense license_buf;
     if (open_license(license_path, license_buf)) {
-        const auto *const content_id_end = static_cast<const char *>(
-            std::memchr(license_buf.content_id, '\0', sizeof(license_buf.content_id)));
-        if (!content_id_end) {
-            LOG_ERROR("License at {} has an unterminated content id", license_path);
-            return false;
-        }
-
-        const size_t content_id_size = static_cast<size_t>(content_id_end - license_buf.content_id);
-        emuenv.license_content_id.assign(license_buf.content_id, content_id_size);
-        const bool valid_content_id = content_id_size >= 16
-            && std::all_of(emuenv.license_content_id.begin(), emuenv.license_content_id.end(), [](const unsigned char c) {
-                   return std::isalnum(c) || c == '-' || c == '_';
-               });
-        if (!valid_content_id) {
+        if (!extract_license_content_id(license_buf, emuenv.license_content_id)) {
             LOG_ERROR("License at {} has an invalid content id", license_path);
             return false;
         }
@@ -96,41 +135,42 @@ bool copy_license(EmuEnvState &emuenv, const fs::path &license_path) {
         }
 
         const auto license_dst_path{ dst_path / fmt::format("{}.rif", emuenv.license_content_id) };
-        if (license_path != license_dst_path) {
+        if (license_path == license_dst_path) {
+            LOG_INFO("License already installed at: {}", license_dst_path);
+            return true;
+        }
 #ifdef __SWITCH__
-            // boost::filesystem::copy_file has been observed to write a zeroed file
-            // on the Horizon sdmc: devoptab (the derived .rif deflated to 12 bytes
-            // and decoded as an invalid PsmDrm license). We already hold the full
-            // 512-byte license in license_buf, so write it out byte-exact instead.
-            bool write_succeeded = false;
-            {
-                std::ofstream out(license_dst_path, std::ios::out | std::ios::binary | std::ios::trunc);
-                if (out.is_open()) {
-                    out.write(reinterpret_cast<const char *>(&license_buf), sizeof(SceNpDrmLicense));
-                    out.flush();
-                    write_succeeded = out.good();
-                    out.close();
-                    write_succeeded = write_succeeded && !out.fail();
-                }
+        // boost::filesystem::copy_file has been observed to write a zeroed file
+        // on the Horizon sdmc: devoptab (the derived .rif deflated to 12 bytes
+        // and decoded as an invalid PsmDrm license). We already hold the full
+        // 512-byte license in license_buf, so write it out byte-exact instead.
+        bool write_succeeded = false;
+        {
+            std::ofstream out(license_dst_path, std::ios::out | std::ios::binary | std::ios::trunc);
+            if (out.is_open()) {
+                out.write(reinterpret_cast<const char *>(&license_buf), sizeof(SceNpDrmLicense));
+                out.flush();
+                write_succeeded = out.good();
+                out.close();
+                write_succeeded = write_succeeded && !out.fail();
             }
-            const uintmax_t written_size = fs::file_size(license_dst_path, fs_error);
-            write_succeeded = write_succeeded && !fs_error && written_size == sizeof(SceNpDrmLicense);
-            if (!write_succeeded) {
-                std::error_code remove_error;
-                fs::remove(license_dst_path, remove_error);
-                LOG_ERROR("Fail copy license file to: {}", license_dst_path);
-                return false;
-            }
+        }
+        const uintmax_t written_size = fs::file_size(license_dst_path, fs_error);
+        write_succeeded = write_succeeded && !fs_error && written_size == sizeof(SceNpDrmLicense);
+        if (!write_succeeded) {
+            std::error_code remove_error;
+            fs::remove(license_dst_path, remove_error);
+            LOG_ERROR("Fail copy license file to: {}", license_dst_path);
+            return false;
+        }
 #else
-            fs::copy_file(license_path, license_dst_path, fs::copy_options::overwrite_existing);
+        fs::copy_file(license_path, license_dst_path, fs::copy_options::overwrite_existing);
 #endif
-            if (fs::exists(license_dst_path)) {
-                LOG_INFO("Success copy license file to: {}", license_dst_path);
-                return true;
-            } else
-                LOG_ERROR("Fail copy license file to: {}", license_dst_path);
+        if (fs::exists(license_dst_path)) {
+            LOG_INFO("Success copy license file to: {}", license_dst_path);
+            return true;
         } else
-            LOG_ERROR("Source and destination license is same at: {}", license_path);
+            LOG_ERROR("Fail copy license file to: {}", license_dst_path);
     } else
         LOG_ERROR("License file is corrupted at: {}", license_path);
 
@@ -138,8 +178,8 @@ bool copy_license(EmuEnvState &emuenv, const fs::path &license_path) {
 }
 
 void get_license(EmuEnvState &emuenv, const std::string &title_id, const std::string &content_id) {
-    // Skip if it's not a retail game or already have a license
-    if (!title_id.starts_with("PCS") || emuenv.license.rif.contains(title_id))
+    // Skip if it's not a retail game (or Welcome Park) or already have a license
+    if ((!title_id.starts_with("PCS") && title_id != "NPXS10007") || emuenv.license.rif.contains(title_id))
         return;
 
     // Get license buffer corresponding to the title id

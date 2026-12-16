@@ -289,7 +289,7 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         }
     }
 
-    if (fs::exists(output_path / "sce_sys/package/") && emuenv.app_info.app_title_id.starts_with("PCS")) {
+    if (fs::exists(output_path / "sce_sys/package/") && (emuenv.app_info.app_title_id.starts_with("PCS") || emuenv.app_info.app_title_id == "NPXS10007")) {
         update_progress();
         const auto on_decrypt = [&](float done) {
             decrypt_progress = done * 100.f;

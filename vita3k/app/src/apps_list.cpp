@@ -20,6 +20,7 @@
 #include <config/state.h>
 #include <emuenv/state.h>
 #include <io/state.h>
+#include <packages/license.h>
 #include <packages/sfo.h>
 #include <util/fs.h>
 #include <util/log.h>
@@ -89,6 +90,8 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
 
         const auto title_id = title_path.filename().generic_string();
         if (title_id.ends_with("_dec"))
+            return;
+        if (title_id == "NPXS10007" && find_title_license(emuenv.vita_fs_path, title_id).empty())
             return;
 
         sources.push_back({

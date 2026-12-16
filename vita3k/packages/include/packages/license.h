@@ -58,6 +58,8 @@ struct License {
 };
 
 bool validate_zrif(const std::string &zRIF);
+bool open_license(const fs::path &license_path, SceNpDrmLicense &license_buf);
+fs::path find_title_license(const fs::path &vita_fs_path, const std::string &title_id);
 bool copy_license(EmuEnvState &emuenv, const fs::path &license_path);
 bool create_license(EmuEnvState &emuenv, const std::string &zRIF);
 void get_license(EmuEnvState &emuenv, const std::string &title_id, const std::string &content_id);

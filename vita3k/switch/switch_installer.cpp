@@ -1132,6 +1132,88 @@ static std::vector<fs::path> extract_nested(const fs::path &archive_path, const 
     return written;
 }
 
+class ScopedCoutTee {
+public:
+    ScopedCoutTee()
+        : old_(std::cout.rdbuf())
+        , tee_(old_) {
+        std::cout.rdbuf(&tee_);
+    }
+
+    ~ScopedCoutTee() {
+        std::cout.rdbuf(old_);
+    }
+
+    ScopedCoutTee(const ScopedCoutTee &) = delete;
+    ScopedCoutTee &operator=(const ScopedCoutTee &) = delete;
+
+private:
+    std::streambuf *old_;
+    TeeLogBuf tee_;
+};
+
+static bool is_decrypted_vita_eboot(const fs::path &eboot_path) {
+    FILE *fp = std::fopen(eboot_path.string().c_str(), "rb");
+    if (!fp)
+        return false;
+    unsigned char magic[4] = {};
+    const size_t n = std::fread(magic, 1, sizeof(magic), fp);
+    std::fclose(fp);
+    if (n != sizeof(magic))
+        return false;
+    return (magic[0] == 'S' && magic[1] == 'C' && magic[2] == 'E' && magic[3] == 0)
+        || (magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
+}
+
+// Decrypts Welcome Park (NPXS10007) from the firmware's pd0 copy into ux0:app
+// using the user's installed work.bin / .rif license, leaving pd0 untouched.
+// Returns +1 on install, 0 if firmware is missing or already decrypted (when !force),
+// or -1 on decryption failure.
+static int install_welcome_park_from_firmware(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &license_path, bool force) {
+    constexpr const char *WELCOME_PARK_ID = "NPXS10007";
+    const fs::path pd0_dir = emuenv.vita_fs_path / "pd0/app" / WELCOME_PARK_ID;
+    const fs::path ux0_dir = emuenv.vita_fs_path / "ux0/app" / WELCOME_PARK_ID;
+    std::error_code ec;
+    if (!fs::is_regular_file(pd0_dir / "sce_sys/param.sfo", ec) || ec
+        || !fs::is_regular_file(pd0_dir / "eboot.bin", ec) || ec) {
+        return 0;
+    }
+    if (!force && fs::is_regular_file(ux0_dir / "sce_sys/param.sfo", ec) && !ec
+        && is_decrypted_vita_eboot(ux0_dir / "eboot.bin")) {
+        return 0;
+    }
+
+    sfo::SfoAppInfo info;
+    vfs::FileBuffer param;
+    if (fs_utils::read_data(pd0_dir / "sce_sys/param.sfo", param)
+        && sfo::get_param_info(info, param, emuenv.cfg.sys_lang)) {
+        emuenv.app_info = info;
+    } else {
+        emuenv.app_info = {};
+        emuenv.app_info.app_title_id = WELCOME_PARK_ID;
+        emuenv.app_info.app_title = "Welcome Park";
+        emuenv.app_info.app_category = "gd";
+    }
+    const std::string title = emuenv.app_info.app_title.empty() ? std::string("Welcome Park") : emuenv.app_info.app_title;
+    ui.step("Decrypting " + title + " from PS Vita firmware");
+
+    bool ok = false;
+    {
+        ScopedCoutTee cout_tee;
+        ok = decrypt_install_nonpdrm_from(emuenv, license_path, pd0_dir, ux0_dir,
+            [&](float pct) { ui.progress(static_cast<int>(pct * 100.f)); });
+    }
+    if (ok && (!fs::is_regular_file(ux0_dir / "sce_sys/param.sfo", ec) || ec || !is_decrypted_vita_eboot(ux0_dir / "eboot.bin"))) {
+        LOG_ERROR("Installer: Welcome Park decryption reported success but ux0/app/NPXS10007 is incomplete");
+        ok = false;
+    }
+    if (ok) {
+        ui.note("OK: " + title);
+        return 1;
+    }
+    ui.note("FAILED: could not decrypt Welcome Park with this license");
+    return -1;
+}
 void run_install(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &target = {}) {
     // A non-empty `target` is a single file the user picked in the launcher's SD file
     // browser: install just that, taking its license (work.bin/.rif/.bin) from the
@@ -1440,6 +1522,13 @@ void run_install(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &target = 
                 const fs::path done = mark_done(pup);
                 if (is_staged(done))
                     to_delete.push_back(done);
+                if (const fs::path wp_lic = find_title_license(emuenv.vita_fs_path, "NPXS10007"); !wp_lic.empty()) {
+                    const int wp = install_welcome_park_from_firmware(emuenv, ui, wp_lic, false);
+                    if (wp > 0)
+                        items_ok++;
+                    else if (wp < 0)
+                        items_failed++;
+                }
             }
         } catch (const std::exception &e) {
             ui.note(std::string("ERROR: ") + e.what());
@@ -1447,14 +1536,49 @@ void run_install(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &target = 
         }
     }
 
+    const auto app_already_installed = [&](const std::string &id) {
+        std::error_code app_ec;
+        const fs::path app_dir = emuenv.vita_fs_path / "ux0/app" / id;
+        return fs::is_regular_file(app_dir / "sce_sys/param.sfo", app_ec) && !app_ec
+            && is_decrypted_vita_eboot(app_dir / "eboot.bin");
+    };
+
     for (const auto &lic : licenses) {
         ui.step("License: " + lic.filename().string());
         try {
             const bool ok = copy_license(emuenv, lic);
             if (ok) {
-                copied_licenses.push_back(lic);
-                ui.note("OK");
-                items_ok++;
+                if (emuenv.license_title_id == "NPXS10007") {
+                    const fs::path installed_lic = emuenv.vita_fs_path / "ux0/license/NPXS10007"
+                        / fmt::format("{}.rif", emuenv.license_content_id);
+                    const bool force_wp = !target.empty() || is_staged(lic);
+                    const int wp = install_welcome_park_from_firmware(emuenv, ui, installed_lic, force_wp);
+                    if (wp > 0) {
+                        const fs::path done = mark_done(lic);
+                        if (is_staged(done))
+                            to_delete.push_back(done);
+                        items_ok++;
+                    } else if (wp < 0) {
+                        if (!app_already_installed("NPXS10007")) {
+                            std::error_code rm_ec;
+                            fs::remove(installed_lic, rm_ec);
+                        }
+                        items_failed++;
+                        pkg_failed = true;
+                    } else if (app_already_installed("NPXS10007")) {
+                        copied_licenses.push_back(lic);
+                        ui.note("OK");
+                        items_ok++;
+                    } else {
+                        copied_licenses.push_back(lic);
+                        ui.note("OK (license saved; install PS Vita firmware to unlock Welcome Park)");
+                        items_ok++;
+                    }
+                } else {
+                    copied_licenses.push_back(lic);
+                    ui.note("OK");
+                    items_ok++;
+                }
             } else {
                 ui.note("FAILED (invalid license or storage error)");
                 items_failed++;
