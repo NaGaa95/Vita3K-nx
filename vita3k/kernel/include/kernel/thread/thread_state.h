@@ -163,6 +163,8 @@ public:
     void rest_between_clock_reads(uint32_t nid);
     struct {
         uint64_t import_serial = 0;
+        uint32_t lr = 0;
+        uint32_t sp = 0;
         std::chrono::steady_clock::time_point first;
         std::chrono::steady_clock::time_point last;
     } clock_reads;

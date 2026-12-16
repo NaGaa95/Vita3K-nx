@@ -656,15 +656,24 @@ static bool is_fast_import(uint32_t nid) {
 
 // A game that waits for its next frame by reading the clock in a loop (Need for
 // Speed Most Wanted, 2 million times a second) kept a core at 99%. After 0.2 ms
-// of nothing else, the thread sleeps 0.05 ms between two reads.
+// of nothing else from the same call site and stack frame, the thread sleeps
+// 0.05 ms between two reads. Checking LR and SP avoids throttling real work
+// that brackets short operations (e.g. timed malloc/free wrappers) with clock
+// reads.
 void ThreadState::rest_between_clock_reads(uint32_t nid) {
     if (nid != 0xB110C123) // sceKernelGetProcessTimeWide
         return;
     const uint64_t serial = cpu->import_serial.load(std::memory_order_relaxed);
+    const uint32_t lr = cpu->get_lr();
+    const uint32_t sp = cpu->get_sp();
     const auto now = std::chrono::steady_clock::now();
-    if (serial != clock_reads.import_serial + 1 || now - clock_reads.last > std::chrono::microseconds(10))
+    if (serial != clock_reads.import_serial + 1 || lr != clock_reads.lr || sp != clock_reads.sp
+        || now - clock_reads.last > std::chrono::microseconds(10)) {
         clock_reads.first = now;
+    }
     clock_reads.import_serial = serial;
+    clock_reads.lr = lr;
+    clock_reads.sp = sp;
     clock_reads.last = now;
     if (now - clock_reads.first > std::chrono::microseconds(200)) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
