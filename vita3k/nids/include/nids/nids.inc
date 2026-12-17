@@ -2965,6 +2965,8 @@ NID(kuKernelMemCommit, 0x9C0CD758)
 NID(kuKernelMemDecommit, 0x9BDF5881)
 NID(kuKernelRegisterExceptionHandler, 0xF9025D19)
 NID(kuKernelReleaseExceptionHandler, 0xDF9F3BED)
+NID(kuKernelRegisterAbortHandler, 0x799F5648)
+NID(kuKernelReleaseAbortHandler, 0xB188292D)
 // Module "SceLibc"
 // Library "SceLibc"
 NID(_Assert, 0xE4531F85)

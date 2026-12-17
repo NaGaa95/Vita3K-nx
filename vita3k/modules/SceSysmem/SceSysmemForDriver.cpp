@@ -214,6 +214,10 @@ EXPORT(int, ksceKernelFreeMemBlock, SceUID uid) {
     if (!emuenv.kernel.objects.remove<MemBlock>(uid, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
 
+    if (const auto vm = state->vm_blocks.find(uid); vm != state->vm_blocks.end()) {
+        state->vm_space_used -= vm->second.size;
+        state->vm_blocks.erase(vm);
+    }
     state->blocks.erase(block->vbase);
     free(emuenv.mem, block->vbase);
     count_block(*state, block->type, -static_cast<SceSSize>(block->size));

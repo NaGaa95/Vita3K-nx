@@ -986,27 +986,49 @@ void ThreadState::dispatch_abort(Address fault_addr) {
     if (!handler)
         return;
 
-    // The handler reads a KuKernelAbortContext on the stack: r0 to r12, sp, lr, pc and the fault
-    // address. protect_tree already unprotected the page and the CPU may have run past the faulting
-    // instruction, so the call is only a notification and nothing is restored from the context.
-    const uint32_t ctx_size = 17 * 4;
-    const uint32_t sp_orig = cpu.get_sp();
-    const uint32_t sp_aligned = align_down(sp_orig - ctx_size, arm::AAPCS_STACK_ALIGN);
+    // Matches kubridge's KuKernelExceptionContext (and deprecated KuKernelAbortContext).
+    struct KuKernelExceptionContext {
+        uint32_t regs[arm::CORE_REG_COUNT];
+        uint64_t vfp_registers[32];
+        uint32_t spsr;
+        uint32_t fpscr;
+        uint32_t fpexc;
+        uint32_t fsr;
+        uint32_t far;
+        uint32_t exception_type;
+    };
+    static_assert(sizeof(KuKernelExceptionContext) == 0x158);
+    static_assert(sizeof(CPUContext::fpu_registers) == sizeof(KuKernelExceptionContext::vfp_registers));
 
-    auto *ctx = Ptr<uint32_t>(sp_aligned).get(cpu.mem);
-    for (uint32_t i = 0; i < arm::REG_SP; i++)
-        ctx[i] = cpu.get_reg(i);
-    ctx[arm::REG_SP] = sp_aligned + ctx_size;
-    ctx[arm::REG_LR] = cpu.get_lr();
-    ctx[arm::REG_PC] = cpu.get_pc();
-    ctx[16] = fault_addr;
+    CPUContext interrupted = cpu.get_context();
+    const uint32_t ctx_size = sizeof(KuKernelExceptionContext);
+    const uint32_t sp_orig = interrupted.get_sp();
+    const uint32_t sp_aligned = align_down(sp_orig - ctx_size, arm::AAPCS_STACK_ALIGN);
+    if (!is_valid_addr_len(cpu.mem, sp_aligned, ctx_size))
+        return;
+
+    auto *ctx = Ptr<KuKernelExceptionContext>(sp_aligned).get(cpu.mem);
+    *ctx = {};
+    for (uint32_t i = 0; i < arm::CORE_REG_COUNT; i++)
+        ctx->regs[i] = interrupted.cpu_registers[i];
+    std::memcpy(ctx->vfp_registers, interrupted.fpu_registers.data(), sizeof(ctx->vfp_registers));
+    ctx->spsr = interrupted.cpsr;
+    ctx->fpscr = interrupted.fpscr;
+    ctx->far = fault_addr;
+    ctx->exception_type = 0;
 
     LOG_DEBUG("DABT handler=0x{:08X} FAR=0x{:08X} PC=0x{:08X} SP=0x{:08X} sp_aligned=0x{:08X}",
-        handler, fault_addr, ctx[arm::REG_PC], sp_orig, sp_aligned);
+        handler, fault_addr, ctx->regs[arm::REG_PC], sp_orig, sp_aligned);
 
-    // The handler interrupts guest code, which goes on with all its registers
-    const CPUContext interrupted = cpu.get_context();
+    // Lower SP below the saved context so the handler's prologue cannot overwrite it.
+    cpu.set_sp(sp_aligned);
     call_guest(handler, { sp_aligned });
+
+    for (uint32_t i = 0; i < arm::CORE_REG_COUNT; i++)
+        interrupted.cpu_registers[i] = ctx->regs[i];
+    std::memcpy(interrupted.fpu_registers.data(), ctx->vfp_registers, sizeof(ctx->vfp_registers));
+    interrupted.cpsr = ctx->spsr;
+    interrupted.fpscr = ctx->fpscr;
     cpu.set_context(interrupted);
 }
 

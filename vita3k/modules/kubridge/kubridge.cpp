@@ -33,7 +33,12 @@
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 TRACY_MODULE_NAME(kubridge);
 
@@ -71,16 +76,118 @@ EXPORT(SceUID, kuKernelAllocMemBlock, const char *name, SceKernelMemBlockType ty
     return CALL_EXPORT(ksceKernelAllocMemBlock, name, type, size, opt);
 }
 
+#ifdef VITA3K_NATIVE_CPU
+namespace {
+
+struct KuExecRange {
+    SceUID uid = 0;
+    Address start = 0;
+    Address end = 0;
+};
+
+std::mutex g_ku_exec_mutex;
+const SysmemState *g_ku_exec_state = nullptr;
+std::vector<KuExecRange> g_ku_exec_ranges;
+
+void record_ku_exec_range(EmuEnvState &emuenv, const SysmemState &sysmem, Address start, SceSize len, bool is_exec) {
+    if (!len)
+        return;
+    const Address end = start + std::min<SceSize>(len, std::numeric_limits<Address>::max() - start);
+    const std::lock_guard<std::mutex> lock(g_ku_exec_mutex);
+    if (g_ku_exec_state != &sysmem) {
+        g_ku_exec_ranges.clear();
+        g_ku_exec_state = &sysmem;
+    }
+    std::vector<KuExecRange> updated;
+    updated.reserve(g_ku_exec_ranges.size() + 2);
+    for (const KuExecRange &r : g_ku_exec_ranges) {
+        if (!emuenv.kernel.objects.find<MemBlock>(r.uid))
+            continue;
+        if (r.end <= start || r.start >= end) {
+            updated.push_back(r);
+        } else {
+            if (r.start < start)
+                updated.push_back({ r.uid, r.start, start });
+            if (r.end > end)
+                updated.push_back({ r.uid, end, r.end });
+        }
+    }
+    if (is_exec) {
+        Address cur = start;
+        while (cur < end) {
+            const MemBlockRef block = sysmem.find_containing(cur);
+            if (!block) {
+                const auto next = sysmem.blocks.upper_bound(cur);
+                if (next == sysmem.blocks.end() || next->first >= end)
+                    break;
+                cur = next->first;
+                continue;
+            }
+            const Address seg_end = std::min(end, block->vbase + block->size);
+            updated.push_back({ block->uid, cur, seg_end });
+            cur = seg_end;
+        }
+    }
+    g_ku_exec_ranges = std::move(updated);
+}
+
+std::vector<std::pair<Address, uint32_t>> collect_exec_flush_ranges(EmuEnvState &emuenv, Address start, SceSize len) {
+    std::vector<std::pair<Address, uint32_t>> out;
+    const Address end = start + std::min<SceSize>(len, std::numeric_limits<Address>::max() - start);
+    const auto sysmem = emuenv.kernel.obj_store.get<SysmemState>();
+    if (!sysmem)
+        return out;
+    const std::lock_guard<std::mutex> sys_lock(sysmem->mutex);
+    const std::lock_guard<std::mutex> exec_lock(g_ku_exec_mutex);
+    if (g_ku_exec_state != sysmem) {
+        g_ku_exec_ranges.clear();
+        g_ku_exec_state = sysmem;
+    }
+    Address cur = start;
+    while (cur < end) {
+        const MemBlockRef block = sysmem->find_containing(cur);
+        if (!block) {
+            const auto next = sysmem->blocks.upper_bound(cur);
+            if (next == sysmem->blocks.end() || next->first >= end)
+                break;
+            cur = next->first;
+            continue;
+        }
+        const Address seg_end = std::min(end, block->vbase + block->size);
+        const bool block_exec = (((block->type & MEMBLOCK_TYPE_USER_ACCESS_MASK) >> MEMBLOCK_TYPE_USER_ACCESS_SHIFT) & SCE_KERNEL_MEMORY_ACCESS_X) != 0
+            || sysmem->vm_blocks.contains(block->uid);
+        if (block_exec) {
+            out.emplace_back(cur, seg_end - cur);
+        } else {
+            for (const KuExecRange &r : g_ku_exec_ranges) {
+                if (r.uid != block->uid || r.end <= cur || r.start >= seg_end)
+                    continue;
+                const Address lo = std::max(cur, r.start);
+                const Address hi = std::min(seg_end, r.end);
+                out.emplace_back(lo, hi - lo);
+            }
+        }
+        cur = seg_end;
+    }
+    return out;
+}
+
+} // namespace
+#endif
+
 // The code in [ptr, ptr + len) is in place and may run.
 EXPORT(void, kuKernelFlushCaches, Ptr<void> ptr, SceSize len) {
     TRACY_FUNC(kuKernelFlushCaches, ptr, len);
     if (!ptr || !len)
         return;
 #ifdef VITA3K_NATIVE_CPU
-    // It becomes code now, in one go (its first run would otherwise make it
-    // code a page at a time).
-    if (!set_guest_code_executable(emuenv.mem, ptr.address(), len))
-        LOG_ERROR("kuKernelFlushCaches: could not make {} (+0x{:X}) executable", log_hex(ptr.address()), len);
+    // Only mark pages belonging to executable blocks (USER_RX, VM blocks, or
+    // ranges granted KU_KERNEL_PROT_EXEC) as code so flushing plain USER_RW
+    // data buffers does not flip them read-execute.
+    for (const auto &[seg_addr, seg_len] : collect_exec_flush_ranges(emuenv, ptr.address(), len)) {
+        if (!set_guest_code_executable(emuenv.mem, seg_addr, seg_len))
+            LOG_ERROR("kuKernelFlushCaches: could not make {} (+0x{:X}) executable", log_hex(seg_addr), seg_len);
+    }
 #endif
     emuenv.kernel.invalidate_jit_cache(ptr.address(), len);
 }
@@ -140,31 +247,46 @@ static MemPerm ku_prot_to_memperm(uint32_t prot) {
     return MemPerm::None;
 }
 
+static void apply_ku_mem_protect(EmuEnvState &emuenv, Address va, SceSize len, uint32_t prot) {
+    const MemPerm perm = ku_prot_to_memperm(prot);
+    const bool is_exec = (prot & KU_KERNEL_PROT_EXEC) != 0;
+    const bool is_write = (prot & KU_KERNEL_PROT_WRITE) != 0;
+#ifdef VITA3K_NATIVE_CPU
+    if (const auto sysmem = emuenv.kernel.obj_store.get<SysmemState>()) {
+        const std::lock_guard<std::mutex> guard(sysmem->mutex);
+        record_ku_exec_range(emuenv, *sysmem, va, len, is_exec);
+    }
+    if (is_exec && !is_write) {
+        // Keep read-execute code mapped Perm_Rx instead of attaching a write-tracking
+        // ReadOnly abort callback that would fire before executing.
+        unprotect_inner(emuenv.mem, va, len);
+        set_guest_code_executable(emuenv.mem, va, len);
+        return;
+    }
+#endif
+    if (perm == MemPerm::None || perm == MemPerm::ReadOnly) {
+        add_protect(emuenv.mem, va, len, perm, [va, len](Address fault_addr, bool write) {
+            return abort_aware_fault_callback(fault_addr, write, va, len);
+        });
+    } else {
+        unprotect_inner(emuenv.mem, va, len);
+    }
+}
+
 // kuKernelMemProtect — change memory protection on a range.
 // Uses add_protect for restrictive permissions (so fault handler can catch access),
 // and unprotect_inner to restore access.
 EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     TRACY_FUNC(kuKernelMemProtect, addr, len, prot);
-    if (!addr || len == 0)
+    if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    if (len == 0)
+        return 0;
 
-    const MemPerm perm = ku_prot_to_memperm(prot);
-
-    if (perm == MemPerm::None || perm == MemPerm::ReadOnly) {
-        // Use add_protect so fault handler can catch violations gracefully.
-        // If an exception handler is registered, the fault callback halts
-        // the CPU and the thread then runs the ARM handler.
-        const Address va = addr.address();
-        add_protect(emuenv.mem, va, len, perm, [va, len](Address fault_addr, bool write) {
-            return abort_aware_fault_callback(fault_addr, write, va, len);
-        });
-    } else {
-        // ReadWrite or more permissive — just unprotect
-        unprotect_inner(emuenv.mem, addr.address(), len);
-    }
+    apply_ku_mem_protect(emuenv, addr.address(), len, prot);
 
     LOG_DEBUG("kuKernelMemProtect: addr={} len={} prot=0x{:02X} -> perm={}",
-        log_hex(addr.address()), len, prot, static_cast<int>(perm));
+        log_hex(addr.address()), len, prot, static_cast<int>(ku_prot_to_memperm(prot)));
     return 0;
 }
 
@@ -209,28 +331,40 @@ EXPORT(SceUID, kuKernelMemReserve, Ptr<Ptr<void>> addr, SceSize size, SceKernelM
 // When baseBlock mirroring is required, this should use add_external_mapping().
 EXPORT(int, kuKernelMemCommit, Ptr<void> addr, SceSize len, uint32_t prot, Ptr<KuKernelMemCommitOpt> pOpt) {
     TRACY_FUNC(kuKernelMemCommit, addr, len, prot, pOpt);
-    if (!addr || len == 0)
+    if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    if (len == 0)
+        return 0;
 
     if (pOpt) {
         auto *opt = pOpt.get(emuenv.mem);
+        if (opt->size != sizeof(KuKernelMemCommitOpt))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
         if (opt->attr & KU_KERNEL_MEM_COMMIT_ATTR_HAS_BASE) {
 #ifdef __SWITCH__
             const auto state = emuenv.kernel.obj_store.get<SysmemState>();
             const auto guard = std::lock_guard<std::mutex>(state->mutex);
-            const auto block = state->vm_blocks.find(opt->baseBlock);
-            if (block == state->vm_blocks.end())
+            Address base_addr = 0;
+            SceSize base_size = 0;
+            if (const auto vm_block = state->vm_blocks.find(opt->baseBlock); vm_block != state->vm_blocks.end()) {
+                base_addr = vm_block->second.addr;
+                base_size = vm_block->second.size;
+            } else if (const MemBlockRef block = emuenv.kernel.objects.find<MemBlock>(opt->baseBlock)) {
+                base_addr = block->vbase;
+                base_size = block->size;
+            } else {
                 return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
-            if (opt->baseOffset > block->second.size || len > block->second.size - opt->baseOffset)
+            }
+            if (opt->baseOffset > base_size || len > base_size - opt->baseOffset)
                 return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-            const Address base = block->second.addr + opt->baseOffset;
+            const Address base = base_addr + opt->baseOffset;
             if (!add_page_alias(emuenv.mem, addr.address(), base, len)) {
                 LOG_ERROR("kuKernelMemCommit: could not mirror 0x{:08X} onto 0x{:08X} (len={})",
                     addr.address(), base, len);
                 return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
             }
             LOG_DEBUG("kuKernelMemCommit: mirrored 0x{:08X} -> 0x{:08X}+0x{:X} len={}",
-                addr.address(), block->second.addr, opt->baseOffset, len);
+                addr.address(), base_addr, opt->baseOffset, len);
 #else
             LOG_WARN("kuKernelMemCommit: baseBlock mirrors not yet implemented (baseBlock=0x{:08X} offset=0x{:08X})",
                 opt->baseBlock, opt->baseOffset);
@@ -238,19 +372,11 @@ EXPORT(int, kuKernelMemCommit, Ptr<void> addr, SceSize len, uint32_t prot, Ptr<K
         }
     }
 
-    const MemPerm perm = ku_prot_to_memperm(prot);
     const Address va = addr.address();
-
-    if (perm == MemPerm::None || perm == MemPerm::ReadOnly) {
-        add_protect(emuenv.mem, va, len, perm, [va, len](Address fault_addr, bool write) {
-            return abort_aware_fault_callback(fault_addr, write, va, len);
-        });
-    } else {
-        unprotect_inner(emuenv.mem, va, len);
-    }
+    apply_ku_mem_protect(emuenv, va, len, prot);
 
     LOG_DEBUG("kuKernelMemCommit: addr={} len={} prot=0x{:02X} -> perm={}",
-        log_hex(va), len, prot, static_cast<int>(perm));
+        log_hex(va), len, prot, static_cast<int>(ku_prot_to_memperm(prot)));
     return 0;
 }
 
@@ -259,10 +385,18 @@ EXPORT(int, kuKernelMemCommit, Ptr<void> addr, SceSize len, uint32_t prot, Ptr<K
 // instead of crashing the emulator.
 EXPORT(int, kuKernelMemDecommit, Ptr<void> addr, SceSize len) {
     TRACY_FUNC(kuKernelMemDecommit, addr, len);
-    if (!addr || len == 0)
+    if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    if (len == 0)
+        return 0;
 
     const Address va = addr.address();
+#ifdef VITA3K_NATIVE_CPU
+    if (const auto sysmem = emuenv.kernel.obj_store.get<SysmemState>()) {
+        const std::lock_guard<std::mutex> guard(sysmem->mutex);
+        record_ku_exec_range(emuenv, *sysmem, va, len, false);
+    }
+#endif
     add_protect(emuenv.mem, va, len, MemPerm::None, [va, len](Address fault_addr, bool write) {
         return abort_aware_fault_callback(fault_addr, write, va, len);
     });
@@ -278,7 +412,9 @@ EXPORT(int, kuKernelMemDecommit, Ptr<void> addr, SceSize len) {
 EXPORT(int, kuKernelRegisterExceptionHandler, uint32_t exceptionType,
     Ptr<void> pHandler, Ptr<Ptr<void>> pOldHandler, Ptr<KuKernelExceptionHandlerOpt> pOpt) {
     TRACY_FUNC(kuKernelRegisterExceptionHandler, exceptionType, pHandler, pOldHandler, pOpt);
-    if (exceptionType >= KernelState::EXCEPTION_HANDLER_MAX)
+    if (exceptionType >= KernelState::EXCEPTION_HANDLER_MAX || !pHandler)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    if (pOpt && pOpt.get(emuenv.mem)->size != sizeof(KuKernelExceptionHandlerOpt))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
 
     // Only DABT (type 0) is currently dispatched.
@@ -305,4 +441,25 @@ EXPORT(void, kuKernelReleaseExceptionHandler, uint32_t exceptionType) {
         const Address old = emuenv.kernel.exception_handlers[exceptionType].exchange(0);
         LOG_INFO("kuKernelReleaseExceptionHandler: type={} old=0x{:08X}", exceptionType, old);
     }
+}
+
+// Deprecated wrappers kept by older ports (register/release both DABT=0 and PABT=1).
+EXPORT(int, kuKernelRegisterAbortHandler, Ptr<void> pHandler, Ptr<Ptr<void>> pOldHandler, Ptr<KuKernelExceptionHandlerOpt> pOpt) {
+    TRACY_FUNC(kuKernelRegisterAbortHandler, pHandler, pOldHandler, pOpt);
+    if (!pHandler)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    if (pOpt && pOpt.get(emuenv.mem)->size != sizeof(KuKernelExceptionHandlerOpt))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    const Address old_dabt = emuenv.kernel.exception_handlers[0].exchange(pHandler.address());
+    emuenv.kernel.exception_handlers[1].store(pHandler.address());
+    if (pOldHandler)
+        *pOldHandler.get(emuenv.mem) = Ptr<void>(old_dabt);
+    LOG_WARN_ONCE("kuKernelRegisterAbortHandler: PABT (type 1) is stored but only DABT (type 0) is dispatched");
+    return 0;
+}
+
+EXPORT(void, kuKernelReleaseAbortHandler) {
+    TRACY_FUNC(kuKernelReleaseAbortHandler);
+    emuenv.kernel.exception_handlers[1].store(0);
+    emuenv.kernel.exception_handlers[0].store(0);
 }

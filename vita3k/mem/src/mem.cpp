@@ -357,7 +357,23 @@ bool set_guest_code_executable(const MemState &, Address addr, uint32_t size) {
         return false;
     const std::lock_guard<std::mutex> lock(g_identity_mutex);
     return identity_for_each_backing(start, end, [](uint64_t guest, uintptr_t backing, uint64_t part) {
-        return identity_unmap(guest, backing, part) && identity_map_executable(guest, backing, part);
+        const uint64_t part_end = guest + part;
+        for (uint64_t at = guest; at < part_end;) {
+            MemoryInfo info = {};
+            u32 page_info = 0;
+            if (R_FAILED(svcQueryMemory(&info, &page_info, at)) || !info.size)
+                return false;
+            const uint64_t seg_end = std::min<uint64_t>(part_end, static_cast<uint64_t>(info.addr) + info.size);
+            const uint64_t seg_size = seg_end - at;
+            const uintptr_t seg_backing = backing + static_cast<uintptr_t>(at - guest);
+            if (info.perm == Perm_Rx) {
+                armICacheInvalidate(reinterpret_cast<void *>(static_cast<uintptr_t>(at)), static_cast<size_t>(seg_size));
+            } else if (!identity_unmap(at, seg_backing, seg_size) || !identity_map_executable(at, seg_backing, seg_size)) {
+                return false;
+            }
+            at = seg_end;
+        }
+        return true;
     });
 }
 
@@ -391,9 +407,14 @@ bool write_guest_code(const MemState &, Address addr, const void *data, uint32_t
         return true;
     if (!identity_in_window(addr, size))
         return false;
+    const std::lock_guard<std::mutex> lock(g_identity_mutex);
+    const uint64_t first_page = addr & ~0xFFFull;
     const uint64_t end = static_cast<uint64_t>(addr) + size;
+    const uint64_t last_page = (end - 1) & ~0xFFFull;
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(data);
+    const bool backward = src_addr < addr && src_addr + size > addr;
     bool ok = true;
-    for (uint64_t page = addr & ~0xFFFull; page < end; page += 0x1000) {
+    const auto write_page = [&](uint64_t page) {
         const uint64_t lo = std::max<uint64_t>(page, addr);
         const uint64_t hi = std::min<uint64_t>(page + 0x1000, end);
         const uint8_t *const bytes = static_cast<const uint8_t *>(data) + (lo - addr);
@@ -402,7 +423,17 @@ bool write_guest_code(const MemState &, Address addr, const void *data, uint32_t
         if (R_SUCCEEDED(svcQueryMemory(&info, &page_info, page)) && (info.perm & Perm_X))
             ok &= identity_write_executable_page(page, bytes, lo - page, hi - lo);
         else
-            std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(lo)), bytes, static_cast<size_t>(hi - lo));
+            std::memmove(reinterpret_cast<void *>(static_cast<uintptr_t>(lo)), bytes, static_cast<size_t>(hi - lo));
+    };
+    if (backward) {
+        for (uint64_t page = last_page;; page -= 0x1000) {
+            write_page(page);
+            if (page == first_page)
+                break;
+        }
+    } else {
+        for (uint64_t page = first_page; page <= last_page; page += 0x1000)
+            write_page(page);
     }
     return ok;
 }
