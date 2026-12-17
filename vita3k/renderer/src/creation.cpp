@@ -28,8 +28,10 @@
 #ifdef __SWITCH__
 #include <renderer/deko3d/functions.h>
 #include <renderer/deko3d/state.h>
+#include <renderer/lsfg_config.h>
 #endif
 
+#include <config/state.h>
 #include <gxm/functions.h>
 #include <renderer/functions.h>
 #include <util/align.h>
@@ -315,6 +317,9 @@ void destroy(SceGxmSyncObject *sync, State &state, const std::function<void()> &
 }
 
 bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, const Config &config, const Root &root_paths) {
+#ifdef __SWITCH__
+    lsfg_config::set_from_config(config.current_config);
+#endif
     switch (backend) {
     case Backend::OpenGL:
         state = std::make_unique<gl::GLState>();

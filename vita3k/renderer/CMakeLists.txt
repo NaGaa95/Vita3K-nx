@@ -26,6 +26,7 @@ add_library(
 	src/vulkan/renderer.cpp
 	src/vulkan/scene.cpp
 	src/vulkan/overlay_renderer.cpp
+	src/vulkan/mako_post.cpp
 	src/vulkan/screen_filters.cpp
 	src/vulkan/screen_renderer.cpp
 	src/vulkan/surface_cache.cpp
@@ -59,7 +60,11 @@ if(SWITCH)
 	# The `vulkan` interface already carries OpenGL::GL's complete unified static
 	# rescan group. Do not link it again here: NVK, EGL, Nouveau, and Zink must
 	# share one archive instance and one Horizon runtime.
-	target_sources(renderer PRIVATE src/vulkan/lsfg.cpp)
+	target_sources(renderer PRIVATE
+		src/SwitchLSFGScheduler.cpp
+		src/deko3d/mako_post.cpp
+		src/vulkan/lsfg.cpp
+	)
 	set(LSFG_ROOT "${CMAKE_SOURCE_DIR}/external/lsfg-vk")
 	add_library(vita3k_switch_lsfg STATIC
 		"${LSFG_ROOT}/bridge/lsfg_bridge.cpp"

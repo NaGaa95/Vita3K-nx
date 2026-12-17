@@ -78,9 +78,16 @@ struct Config {
         int preempt_on_wake_us = 1000;
         int guest_cores = 3;
         bool switch_lsfg_enabled = false;
+        std::string switch_lsfg_mode = "adaptive";
+        int switch_lsfg_multiplier = 2;
+        int switch_lsfg_target_fps = 0;
         float switch_lsfg_flow_scale = VITA3K_DEFAULT_LSFG_FLOW_SCALE;
         bool switch_lsfg_performance = true;
+        bool switch_lsfg_fp16 = false;
         bool switch_lsfg_120hz = false;
+        bool switch_mako_scaler = false;
+        int switch_mako_sharpness = 50;
+        bool switch_mako_smaa = false;
         int modules_mode = ModulesMode::AUTOMATIC;
         std::vector<std::string> lle_modules = {};
         std::string audio_backend = "SDL";

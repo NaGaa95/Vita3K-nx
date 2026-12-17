@@ -32,7 +32,7 @@ namespace lsfg {
 // output_120hz: allow the docked 120 Hz mode for 50/60 FPS games.
 // Ready when prepare (frame generation on in Settings, for every game or for this one, with
 // Lossless.dll on the card), and on from the start when start_on (turned on for this game with the
-// quick menu's button)
+// quick menu's button).
 void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz);
 void end_session();
 
@@ -49,6 +49,7 @@ vk::Result present(VKState &state, const vk::PresentInfoKHR &present_info);
 bool is_dll_installed();
 bool is_available();
 bool is_enabled();
+bool is_high_rate_passthrough();
 bool request_enabled(bool enabled);
 std::string get_status();
 

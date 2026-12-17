@@ -37,9 +37,16 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.preempt_on_wake_us = cfg.preempt_on_wake_us;
     current.guest_cores = cfg.guest_cores;
     current.switch_lsfg_enabled = cfg.switch_lsfg_enabled;
+    current.switch_lsfg_mode = cfg.switch_lsfg_mode;
+    current.switch_lsfg_multiplier = cfg.switch_lsfg_multiplier;
+    current.switch_lsfg_target_fps = cfg.switch_lsfg_target_fps;
     current.switch_lsfg_flow_scale = cfg.switch_lsfg_flow_scale;
     current.switch_lsfg_performance = cfg.switch_lsfg_performance;
+    current.switch_lsfg_fp16 = cfg.switch_lsfg_fp16;
     current.switch_lsfg_120hz = cfg.switch_lsfg_120hz;
+    current.switch_mako_scaler = cfg.switch_mako_scaler;
+    current.switch_mako_sharpness = cfg.switch_mako_sharpness;
+    current.switch_mako_smaa = cfg.switch_mako_smaa;
     current.modules_mode = cfg.modules_mode;
     current.lle_modules = cfg.lle_modules;
     current.backend_renderer = cfg.backend_renderer;
@@ -102,9 +109,16 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.preempt_on_wake_us = current.preempt_on_wake_us;
     cfg.guest_cores = current.guest_cores;
     cfg.switch_lsfg_enabled = current.switch_lsfg_enabled;
+    cfg.switch_lsfg_mode = current.switch_lsfg_mode;
+    cfg.switch_lsfg_multiplier = current.switch_lsfg_multiplier;
+    cfg.switch_lsfg_target_fps = current.switch_lsfg_target_fps;
     cfg.switch_lsfg_flow_scale = current.switch_lsfg_flow_scale;
     cfg.switch_lsfg_performance = current.switch_lsfg_performance;
+    cfg.switch_lsfg_fp16 = current.switch_lsfg_fp16;
     cfg.switch_lsfg_120hz = current.switch_lsfg_120hz;
+    cfg.switch_mako_scaler = current.switch_mako_scaler;
+    cfg.switch_mako_sharpness = current.switch_mako_sharpness;
+    cfg.switch_mako_smaa = current.switch_mako_smaa;
     cfg.modules_mode = current.modules_mode;
     cfg.lle_modules = current.lle_modules;
     cfg.backend_renderer = current.backend_renderer;
@@ -249,10 +263,18 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.cpu_opt = cpu.attribute("cpu-opt").as_bool();
         if (const auto value = cpu.attribute("switch-lsfg-enabled"); !value.empty())
             out.switch_lsfg_enabled = value.as_bool();
+        if (const auto value = cpu.attribute("switch-lsfg-mode"); !value.empty())
+            out.switch_lsfg_mode = value.as_string("adaptive");
+        if (const auto value = cpu.attribute("switch-lsfg-multiplier"); !value.empty())
+            out.switch_lsfg_multiplier = std::clamp(value.as_int(2), 2, 4);
+        if (const auto value = cpu.attribute("switch-lsfg-target-fps"); !value.empty())
+            out.switch_lsfg_target_fps = value.as_int(0);
         if (const auto value = cpu.attribute("switch-lsfg-flow-scale"); !value.empty())
             out.switch_lsfg_flow_scale = value.as_float(VITA3K_DEFAULT_LSFG_FLOW_SCALE);
         if (const auto value = cpu.attribute("switch-lsfg-performance"); !value.empty())
             out.switch_lsfg_performance = value.as_bool(true);
+        if (const auto value = cpu.attribute("switch-lsfg-fp16"); !value.empty())
+            out.switch_lsfg_fp16 = value.as_bool(false);
         if (const auto value = cpu.attribute("switch-lsfg-120hz"); !value.empty())
             out.switch_lsfg_120hz = value.as_bool(false);
     }
@@ -272,6 +294,12 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.surface_sync_max_pixels = gpu.attribute("surface-sync-max-pixels").as_int(0);
         out.screen_filter = gpu.attribute("screen-filter").as_string();
         out.fsr_sharpness = gpu.attribute("fsr-sharpness").as_float(out.fsr_sharpness);
+        if (const auto value = gpu.attribute("switch-mako-scaler"); !value.empty())
+            out.switch_mako_scaler = value.as_bool(false);
+        if (const auto value = gpu.attribute("switch-mako-sharpness"); !value.empty())
+            out.switch_mako_sharpness = std::clamp(value.as_int(50), 0, 100);
+        if (const auto value = gpu.attribute("switch-mako-smaa"); !value.empty())
+            out.switch_mako_smaa = value.as_bool(false);
         out.memory_mapping = gpu.attribute("memory-mapping").as_string();
 #if defined(__SWITCH__) && !defined(__SWITCH2__)
         out.memory_mapping = "double-buffer";
@@ -381,8 +409,12 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     auto cpu_child = config_child.append_child("cpu");
     cpu_child.append_attribute("cpu-opt") = cc.cpu_opt;
     cpu_child.append_attribute("switch-lsfg-enabled") = cc.switch_lsfg_enabled;
+    cpu_child.append_attribute("switch-lsfg-mode") = cc.switch_lsfg_mode.c_str();
+    cpu_child.append_attribute("switch-lsfg-multiplier") = cc.switch_lsfg_multiplier;
+    cpu_child.append_attribute("switch-lsfg-target-fps") = cc.switch_lsfg_target_fps;
     cpu_child.append_attribute("switch-lsfg-flow-scale") = cc.switch_lsfg_flow_scale;
     cpu_child.append_attribute("switch-lsfg-performance") = cc.switch_lsfg_performance;
+    cpu_child.append_attribute("switch-lsfg-fp16") = cc.switch_lsfg_fp16;
     cpu_child.append_attribute("switch-lsfg-120hz") = cc.switch_lsfg_120hz;
 
     auto gpu_child = config_child.append_child("gpu");
@@ -399,6 +431,9 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     gpu_child.append_attribute("surface-sync-max-pixels") = cc.surface_sync_max_pixels;
     gpu_child.append_attribute("screen-filter") = cc.screen_filter.c_str();
     gpu_child.append_attribute("fsr-sharpness") = cc.fsr_sharpness;
+    gpu_child.append_attribute("switch-mako-scaler") = cc.switch_mako_scaler;
+    gpu_child.append_attribute("switch-mako-sharpness") = cc.switch_mako_sharpness;
+    gpu_child.append_attribute("switch-mako-smaa") = cc.switch_mako_smaa;
     gpu_child.append_attribute("memory-mapping") = cc.memory_mapping.c_str();
     gpu_child.append_attribute("v-sync") = cc.v_sync;
     gpu_child.append_attribute("anisotropic-filtering") = cc.anisotropic_filtering;

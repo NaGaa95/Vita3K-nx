@@ -9,6 +9,7 @@
 #else
 #include <deko3d.hpp>
 #endif
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -18,6 +19,8 @@ namespace Deko3DLSFG {
 struct Config {
 	bool performance = true;
 	unsigned flowDenominator = 4;
+	uint32_t generatedFrames = 1; // 1..3 (2x..4x)
+	bool useFp16 = false;
 };
 
 struct Services {
@@ -31,9 +34,13 @@ struct Services {
 class FrameGenerator {
 public:
 	virtual ~FrameGenerator() = default;
-	virtual bool Generate(DkCmdBuf commands, const DkImage &source, uint32_t width, uint32_t height) = 0;
+	// Generates up to `count` intermediate frames at the given normalized `timestamps` in (0, 1).
+	// Returns the number of generated frames ready for presentation (0 during warmup or when count == 0).
+	virtual uint32_t Generate(DkCmdBuf commands, const DkImage &source, uint32_t width, uint32_t height,
+							  const float *timestamps, uint32_t count) = 0;
 	virtual const DkImage *InputImage() const = 0;
-	virtual const DkImage *GeneratedImage() const = 0;
+	virtual const DkImage *GeneratedImage(uint32_t index = 0) const = 0;
+	virtual uint32_t MaxGeneratedFrames() const = 0;
 	virtual bool Failed() const = 0;
 	virtual void Reset() = 0;
 };

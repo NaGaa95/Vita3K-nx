@@ -17,16 +17,18 @@
 
 #pragma once
 
+#include <renderer/SwitchLSFGScheduler.h>
 #include <renderer/deko3d/lsfg_session.h>
 #include <renderer/deko3d/types.h>
 
 #include <LSFGFrameGenerator.h>
-#include <LSFGFramePacer.h>
 #include <LSFGShaders.h>
 
 #include <pthread.h>
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -34,27 +36,36 @@ namespace renderer::deko3d {
 
 struct DKState;
 
-// The part of LSFG 2x that runs on the render thread
+// The part of LSFG that runs on the render thread (supports Adaptive and Fixed 2x-4x).
 class FrameGeneration {
 public:
     explicit FrameGeneration(DKState &state)
         : state(state) {}
 
+    // Starts background shader compilation/cache validation early at boot when prepared.
+    void prewarm();
     // the image to draw the frame on, null when no frame is generated
     Image *begin_frame(uint32_t width, uint32_t height);
-    // shows the image, after a generated one for a new frame
+    // shows the image, after any generated ones (0..3) for a new frame
     template <typename Show>
     void present(bool new_frame, const Show &show) {
         const DkImage *const real = display_input;
-        const DkImage *const generated = generate(new_frame);
-        const uint64_t start = now_ns();
-        if (!generated || show(*generated)) {
-            if (generated)
+        const uint32_t generated_count = generate(new_frame);
+        bool ok = true;
+        if (generator) {
+            for (uint32_t i = 0; i < generated_count; ++i) {
+                const DkImage *const generated = generator->GeneratedImage(i);
+                if (!generated)
+                    break;
+                if (!show(*generated)) {
+                    ok = false;
+                    break;
+                }
                 count_generated();
-            if (real)
-                show(*real);
+            }
         }
-        pacer.PresentTime(now_ns() - start);
+        if (ok && real)
+            show(*real);
     }
     // for frames shown without it
     void observe_frame();
@@ -65,29 +76,44 @@ public:
     void cleanup();
 
 private:
+    struct PreparedShaderCacheEntry {
+        std::string directory;
+        bool used_fp16 = false;
+    };
+
     DKState &state;
 
     std::unique_ptr<Deko3DLSFG::FrameGenerator> generator;
-    Deko3DLSFG::FramePacer pacer;
+    SwitchLSFGScheduler scheduler;
+    Deko3DLSFG::Config active_config{};
+    bool active_req_fp16 = false;
+    bool was_enabled = false;
+    bool high_refresh_requested = false;
+    bool last_high_rate = false;
     Image display;
     const DkImage *display_input = nullptr;
     bool generating = false;
     bool failed = false;
 
-    // the shaders of Lossless.dll are compiled once and cached
+    // 4-slot in-memory shader directory cache indexed by (performance ? 1 : 0) | (fp16 ? 2 : 0)
+    std::array<PreparedShaderCacheEntry, 4> shader_cache{};
     std::string shader_directory;
+    bool prepared_fp16 = false;
     pthread_t preparation_thread{};
     bool is_preparing = false;
+    bool preparation_performance = true;
+    bool preparation_fp16 = false;
     std::atomic<bool> cancel_preparation{ false };
     std::atomic<bool> preparation_done{ false };
     Deko3DLSFG::PreparedShaders prepared;
 
-    static uint64_t now_ns();
+    static double now_sec();
+    static uint32_t current_refresh_hz();
     static void *prepare(void *self);
-    void update_shaders();
-    void update_display_rate(bool enabled);
-    const DkImage *generate(bool new_frame);
-    // for the performance overlay
+    void update_shaders(bool performance, bool request_fp16, bool enabled);
+    void update_display_rate(bool enabled, bool output_120hz);
+    uint32_t generate(bool new_frame);
+    // for the performance overlay and SaltyNX
     void count_generated();
 };
 

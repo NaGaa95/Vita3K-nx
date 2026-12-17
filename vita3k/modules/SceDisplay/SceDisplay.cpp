@@ -209,9 +209,11 @@ EXPORT(SceInt32, _sceDisplaySetFrameBuf, const SceDisplayFrameBuf *pFrameBuf, Sc
 #ifdef __SWITCH__
     if (emuenv.renderer) {
         const auto &renderer = *emuenv.renderer;
+        const uint32_t generated = renderer.take_saltynx_generated();
         switch_overlay::frame(uint32_t(pFrameBuf->width * renderer.res_multiplier),
             uint32_t(pFrameBuf->height * renderer.res_multiplier),
-            renderer.current_backend == renderer::Backend::Vulkan ? 3 : renderer.current_backend == renderer::Backend::OpenGL ? 2 : 1);
+            renderer.current_backend == renderer::Backend::Vulkan ? 3 : renderer.current_backend == renderer::Backend::OpenGL ? 2 : 1,
+            1u + std::min(generated, 15u));
     }
 #endif
 

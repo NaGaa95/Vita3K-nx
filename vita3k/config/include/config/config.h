@@ -233,9 +233,16 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(int, "log-level", VITA3K_DEFAULT_LOG_LEVEL, log_level)                                         \
     code(bool, "cpu-opt", true, cpu_opt)                                                                \
     code(bool, "switch-lsfg-enabled", false, switch_lsfg_enabled)                                       \
-    code(float, "switch-lsfg-flow-scale", VITA3K_DEFAULT_LSFG_FLOW_SCALE, switch_lsfg_flow_scale)                                \
+    code(std::string, "switch-lsfg-mode", "adaptive", switch_lsfg_mode)                                 \
+    code(int, "switch-lsfg-multiplier", 2, switch_lsfg_multiplier)                                      \
+    code(int, "switch-lsfg-target-fps", 0, switch_lsfg_target_fps)                                      \
+    code(float, "switch-lsfg-flow-scale", VITA3K_DEFAULT_LSFG_FLOW_SCALE, switch_lsfg_flow_scale)       \
     code(bool, "switch-lsfg-performance", true, switch_lsfg_performance)                                \
+    code(bool, "switch-lsfg-fp16", false, switch_lsfg_fp16)                                             \
     code(bool, "switch-lsfg-120hz", false, switch_lsfg_120hz)                                           \
+    code(bool, "switch-mako-scaler", false, switch_mako_scaler)                                         \
+    code(int, "switch-mako-sharpness", 50, switch_mako_sharpness)                                       \
+    code(bool, "switch-mako-smaa", false, switch_mako_smaa)                                             \
     code(std::string, "pref-path", std::string{}, vita_fs_path)                                         \
     code(bool, "discord-rich-presence", true, discord_rich_presence)                                    \
     code(bool, "wait-for-debugger", false, wait_for_debugger)                                           \

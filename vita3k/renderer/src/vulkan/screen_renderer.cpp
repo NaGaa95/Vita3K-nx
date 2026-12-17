@@ -78,7 +78,8 @@ bool has_android_surface() {
 #endif
 
 ScreenRenderer::ScreenRenderer(VKState &state)
-    : state(state) {
+    : state(state)
+    , mako_post(*this) {
 }
 
 bool ScreenRenderer::create() {
@@ -396,6 +397,8 @@ void ScreenRenderer::create_swapchain() {
         }
     }
 
+    mako_post.reset_swapchain();
+
     create_layout_sync();
     create_surface_image();
 
@@ -409,6 +412,7 @@ void ScreenRenderer::destroy_swapchain() {
 #ifdef __SWITCH__
     lsfg::unregister_swapchain();
 #endif
+    mako_post.reset_swapchain();
     for (vk::Framebuffer framebuffer : swapchain_framebuffers)
         state.device.destroy(framebuffer);
     swapchain_framebuffers.clear();
@@ -430,6 +434,7 @@ void ScreenRenderer::cleanup() {
     lsfg::unregister_swapchain();
 #endif
 
+    mako_post.cleanup();
     filter.reset();
 
     for (auto &img : vita_surface)
@@ -583,10 +588,22 @@ void ScreenRenderer::render(vk::ImageView image_view, vk::ImageLayout layout, co
     if (swapchain_image_idx == ~0 && !acquire_swapchain_image())
         return;
 
-    // we need to apply the screen filter at the right moment (before or after we start the render pass depending on it)
-    filter->render(true, image_view, layout, viewport);
+    vk::ImageView active_view = image_view;
+    vk::ImageLayout active_layout = layout;
+    Viewport active_viewport = viewport;
+    bool mako_rendered = false;
+    const bool use_mako_smaa = state.mako_smaa_enabled.load(std::memory_order_relaxed);
+    const bool use_mako_scaler = state.mako_scaler_enabled.load(std::memory_order_relaxed);
+    if (use_mako_smaa || use_mako_scaler) {
+        const float sharpness = static_cast<float>(state.mako_scaler_sharpness.load(std::memory_order_relaxed)) / 100.0f;
+        mako_rendered = mako_post.apply(use_mako_smaa, use_mako_scaler, sharpness, active_view, active_layout, active_viewport);
+    }
 
-    const auto render_pass = filter->need_post_processing_render_pass() ? post_filter_render_pass : default_render_pass;
+    // we need to apply the screen filter at the right moment (before or after we start the render pass depending on it)
+    if (!mako_rendered)
+        filter->render(true, active_view, active_layout, active_viewport);
+
+    const auto render_pass = (mako_rendered || filter->need_post_processing_render_pass()) ? post_filter_render_pass : default_render_pass;
     vk::RenderPassBeginInfo pass_info{
         .renderPass = render_pass,
         .framebuffer = swapchain_framebuffers[swapchain_image_idx],
@@ -600,7 +617,8 @@ void ScreenRenderer::render(vk::ImageView image_view, vk::ImageLayout layout, co
     pass_info.setClearValues(clear_color);
     current_cmd_buffer.beginRenderPass(pass_info, vk::SubpassContents::eInline);
 
-    filter->render(false, image_view, layout, viewport);
+    if (!mako_rendered)
+        filter->render(false, active_view, active_layout, active_viewport);
 
 #ifdef __ANDROID__
     // stock adreno driver bug

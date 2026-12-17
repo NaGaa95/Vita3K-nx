@@ -269,7 +269,8 @@ static bool is_much_larger(const Viewport &viewport, float width, float height) 
 
 ScreenRenderer::ScreenRenderer(DKState &state)
     : state(state)
-    , frame_generation(state) {}
+    , frame_generation(state)
+    , mako_post(state) {}
 
 void ScreenRenderer::load_fsr_shaders() {
     const fs::path folder = state.static_assets / "shaders-builtin";
@@ -388,12 +389,14 @@ bool ScreenRenderer::create() {
     }
     // the first frame makes it when there is no window yet
     create_swapchain();
+    frame_generation.prewarm();
     return true;
 }
 
 void ScreenRenderer::cleanup() {
     frame_generation.cleanup();
     destroy_swapchain();
+    mako_post.cleanup();
     if (fsr_image)
         state.image_heap.free(fsr_image.memory);
     fsr_image = {};
@@ -611,7 +614,24 @@ void ScreenRenderer::render(uint32_t slot, const Viewport &viewport) {
     if (!target || !shaders_loaded || viewport.texture_width == 0 || viewport.texture_height == 0)
         return;
 
-    if (filter == Filter::Fsr && render_fsr(slot, viewport))
+    uint32_t src_slot = slot;
+    Viewport src_viewport = viewport;
+    const bool use_mako_smaa = state.mako_smaa_enabled.load(std::memory_order_relaxed);
+    const bool use_mako_scaler = state.mako_scaler_enabled.load(std::memory_order_relaxed);
+    if (use_mako_smaa || use_mako_scaler) {
+        const DisplayRect rect = frame_rect();
+        const uint32_t out_w = std::clamp(static_cast<uint32_t>(std::lround(rect.w)), 1U, width);
+        const uint32_t out_h = std::clamp(static_cast<uint32_t>(std::lround(rect.h)), 1U, height);
+        const float sharpness = static_cast<float>(state.mako_scaler_sharpness.load(std::memory_order_relaxed)) / 100.0f;
+        if (mako_post.apply(use_mako_smaa, use_mako_scaler, sharpness, out_w, out_h, src_slot, src_viewport)) {
+            const Area out_area{ static_cast<float>((width - out_w) / 2), static_cast<float>((height - out_h) / 2),
+                static_cast<float>(out_w), static_cast<float>(out_h) };
+            draw(fragment_shaders[0], src_slot, NEAREST_SAMPLER_SLOT, src_viewport, out_area, width, height);
+            return;
+        }
+    }
+
+    if (filter == Filter::Fsr && render_fsr(src_slot, src_viewport))
         return;
 
     const Shader *fragment_shader = &fragment_shaders[0];
@@ -620,9 +640,9 @@ void ScreenRenderer::render(uint32_t slot, const Viewport &viewport) {
     else if (filter == Filter::Fxaa && fragment_shaders[2].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
         fragment_shader = &fragment_shaders[2];
     const DisplayRect rect = frame_rect();
-    if (filter == Filter::Bilinear && is_much_larger(viewport, rect.w, rect.h) && fragment_shaders[3].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
+    if (filter == Filter::Bilinear && is_much_larger(src_viewport, rect.w, rect.h) && fragment_shaders[3].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
         fragment_shader = &fragment_shaders[3];
-    draw(*fragment_shader, slot, filter == Filter::Nearest ? NEAREST_SAMPLER_SLOT : LINEAR_SAMPLER_SLOT, viewport, { rect.x, rect.y, rect.w, rect.h }, width, height);
+    draw(*fragment_shader, src_slot, filter == Filter::Nearest ? NEAREST_SAMPLER_SLOT : LINEAR_SAMPLER_SLOT, src_viewport, { rect.x, rect.y, rect.w, rect.h }, width, height);
 }
 
 uint32_t ScreenRenderer::upload_frame(const void *pixels, uint32_t frame_width, uint32_t frame_height, uint32_t pitch) {

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <renderer/deko3d/lsfg.h>
+#include <renderer/deko3d/mako_post.h>
 #include <renderer/deko3d/shader_cache.h>
 #include <renderer/deko3d/surface_cache.h>
 #include <renderer/deko3d/types.h>
@@ -88,6 +89,7 @@ private:
     Image fsr_image;
 
     FrameGeneration frame_generation;
+    MakoPostProcessor mako_post;
     int applied_swap_interval = 1;
 
     bool create_swapchain();

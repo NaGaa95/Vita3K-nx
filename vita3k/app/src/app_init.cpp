@@ -43,6 +43,9 @@
 #include <ngs/state.h>
 #include <np/functions.h>
 #include <np/state.h>
+#ifdef __SWITCH__
+#include <renderer/lsfg_config.h>
+#endif
 #include <np/trophy/context.h>
 #include <overlay/display_manager.h>
 #include <overlay/input.h>
@@ -691,6 +694,12 @@ void apply_renderer_config(EmuEnvState &emuenv) {
     r.set_surface_sync_max_pixels(cc.surface_sync_max_pixels);
     r.set_screen_filter(cc.screen_filter);
     r.set_fsr_sharpness(cc.fsr_sharpness);
+    r.set_mako_scaler(cc.switch_mako_scaler);
+    r.set_mako_sharpness(cc.switch_mako_sharpness);
+    r.set_mako_smaa(cc.switch_mako_smaa);
+#ifdef __SWITCH__
+    renderer::lsfg_config::set_from_config(cc);
+#endif
     r.set_anisotropic_filtering(cc.anisotropic_filtering);
     r.set_stretch_display(cc.stretch_the_display_area);
     r.stretch_hd_pixel_perfect(cc.fullscreen_hd_res_pixel_perfect);
@@ -786,6 +795,12 @@ void apply_runtime_settings(EmuEnvState &emuenv) {
     r.set_surface_sync_max_pixels(cc.surface_sync_max_pixels);
     r.set_screen_filter(cc.screen_filter);
     r.set_fsr_sharpness(cc.fsr_sharpness);
+    r.set_mako_scaler(cc.switch_mako_scaler);
+    r.set_mako_sharpness(cc.switch_mako_sharpness);
+    r.set_mako_smaa(cc.switch_mako_smaa);
+#ifdef __SWITCH__
+    renderer::lsfg_config::set_from_config(cc);
+#endif
     r.set_anisotropic_filtering(cc.anisotropic_filtering);
     r.set_stretch_display(cc.stretch_the_display_area);
     r.stretch_hd_pixel_perfect(cc.fullscreen_hd_res_pixel_perfect);

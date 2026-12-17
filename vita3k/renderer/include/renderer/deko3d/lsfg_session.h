@@ -19,18 +19,20 @@
 
 namespace renderer::deko3d {
 
-// LSFG 2x shows a generated frame between two frames of the game. Any thread can call these.
+// LSFG frame generation (Adaptive / Fixed 2x-4x) for Deko3D / Drako3D. Any thread can call these.
 namespace lsfg {
 
 // Ready when prepare (frame generation on in Settings, for every game or for this one, with
 // Lossless.dll on the card), and on from the start when start_on (turned on for this game with the
-// quick menu's button)
+// quick menu's button).
 void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz);
 void end_session();
 // the game was started with it
 bool is_session_prepared();
 bool is_available();
 bool is_enabled();
+bool is_preparing();
+bool is_high_rate_passthrough();
 bool request_enabled(bool enabled);
 
 } // namespace lsfg

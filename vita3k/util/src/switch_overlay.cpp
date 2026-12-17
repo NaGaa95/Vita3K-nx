@@ -404,12 +404,17 @@ void stop() {
     running = false;
 }
 
-void frame(uint32_t width, uint32_t height, uint8_t api) {
+void frame(uint32_t width, uint32_t height, uint8_t api, uint32_t count) {
+    const uint32_t frames = std::max(count, 1u);
     const auto now = armGetSystemTick();
     const auto previous = previous_tick.exchange(now, std::memory_order_relaxed);
-    const auto index = frame_count.fetch_add(1, std::memory_order_acq_rel);
-    if (previous && now > previous)
-        frame_ticks[index % frame_ticks.size()].store(uint32_t(std::min(now - previous, uint64_t(UINT32_MAX))), std::memory_order_relaxed);
+    const auto index = frame_count.fetch_add(frames, std::memory_order_acq_rel);
+    if (previous && now > previous) {
+        const uint64_t delta = now - previous;
+        const uint32_t per_frame = static_cast<uint32_t>(std::clamp<uint64_t>(delta / frames, 1u, UINT32_MAX));
+        for (uint32_t i = 0; i < frames; ++i)
+            frame_ticks[(index + i) % frame_ticks.size()].store(per_frame, std::memory_order_relaxed);
+    }
     resolution.store(std::min(width, 65535u) | (std::min(height, 65535u) << 16), std::memory_order_relaxed);
     graphics_api.store(api, std::memory_order_relaxed);
     // Every frame marks the block active, as NX-FPS does: the overlay shows the

@@ -542,6 +542,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                     shown = std::max(shown, std::min<uint64_t>(part * 1000 / whole, 999));
                 if (progress_overlay && state.set_current()) {
                     progress_overlay->set_progress(translated, static_cast<int>(found), shown / 1000.f);
+                    state.last_present_is_new_frame = state.should_display;
                     state.render_frame(display, gxm, mem);
                     state.swap_window();
                 } else {
@@ -598,6 +599,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                 last_frame = now;
                 choice_made();
                 progress_overlay->set_progress(prepare_total + i + 1, total);
+                state.last_present_is_new_frame = state.should_display;
                 state.render_frame(display, gxm, mem);
                 state.swap_window();
             }
@@ -614,6 +616,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                 return;
             }
             progress_overlay->set_background_only();
+            state.last_present_is_new_frame = state.should_display;
             state.render_frame(display, gxm, mem);
             state.swap_window();
         }
@@ -635,6 +638,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
             if (bg->get_data())
                 loading->set_background_image(std::move(bg));
             loading->set_background_only();
+            state.last_present_is_new_frame = state.should_display;
             state.render_frame(display, gxm, mem);
             state.swap_window();
         }
@@ -677,6 +681,7 @@ static void render_loop(renderer::State &state, DisplayState &display, GxmState 
                 }
             }
 
+            state.last_present_is_new_frame = state.should_display;
             state.render_frame(display, gxm, mem);
             state.swap_window();
             state.async_flip_requested.store(false, std::memory_order_relaxed);

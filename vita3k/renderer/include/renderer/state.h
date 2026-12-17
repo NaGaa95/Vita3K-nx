@@ -23,6 +23,7 @@
 #include <renderer/types.h>
 #include <threads/queue.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -232,6 +233,9 @@ struct State {
     std::atomic<bool> async_flip_requested{ false };
     std::atomic<int> pending_vsync{ -1 };
     std::atomic<float> fsr_sharpness{ 0.8f };
+    std::atomic<bool> mako_scaler_enabled{ false };
+    std::atomic<uint32_t> mako_scaler_sharpness{ 50 };
+    std::atomic<bool> mako_smaa_enabled{ false };
 
     std::unique_ptr<std::thread> render_thread;
     // Set by the render loop itself, so that other threads can tell whether they are on it without
@@ -306,6 +310,10 @@ struct State {
     PerformanceOverlayState perf_overlay;
     // The frames frame generation (LSFG) has shown, for the performance overlay
     std::atomic<uint64_t> generated_frames{ 0 };
+    // Delta of generated frames presented since the last SaltyNX report (Switch 1)
+    mutable std::atomic<uint32_t> saltynx_generated_frames{ 0 };
+    // Set by the render loop before render_frame/swap_window so Vulkan LSFG distinguishes new game frames
+    bool last_present_is_new_frame = false;
 
     void update_overlays();
     void init_overlay_font_dirs();
@@ -330,6 +338,22 @@ struct State {
     virtual int get_supported_filters() = 0;
     virtual void set_screen_filter(const std::string_view &filter) = 0;
     void set_fsr_sharpness(float sharpness);
+    void set_mako_scaler(bool enable) {
+        mako_scaler_enabled.store(enable, std::memory_order_relaxed);
+    }
+    void set_mako_sharpness(int sharpness) {
+        mako_scaler_sharpness.store(static_cast<uint32_t>(std::clamp(sharpness, 0, 100)), std::memory_order_relaxed);
+    }
+    void set_mako_smaa(bool enable) {
+        mako_smaa_enabled.store(enable, std::memory_order_relaxed);
+    }
+    void record_saltynx_generated(uint32_t count) {
+        if (count > 0)
+            saltynx_generated_frames.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint32_t take_saltynx_generated() const {
+        return saltynx_generated_frames.exchange(0, std::memory_order_relaxed);
+    }
     virtual int get_max_anisotropic_filtering() = 0;
     virtual void set_anisotropic_filtering(int anisotropic_filtering) = 0;
     virtual int get_max_2d_texture_width() = 0;

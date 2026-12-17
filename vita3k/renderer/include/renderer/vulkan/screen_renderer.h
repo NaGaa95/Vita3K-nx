@@ -19,6 +19,7 @@
 
 #include <vkutil/objects.h>
 
+#include "mako_post.h"
 #include "screen_filters.h"
 
 #include <array>
@@ -69,6 +70,7 @@ public:
 #endif
 
     std::unique_ptr<ScreenFilter> filter;
+    MakoPostProcessor mako_post;
 
     std::vector<vkutil::Image> vita_surface;
     std::vector<vkutil::Buffer> vita_surface_staging;
