@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -93,10 +94,23 @@ uint32_t twiddle(uint32_t nx, uint32_t ny, uint32_t x, uint32_t y) {
     return out | rest << (2 * shift);
 }
 
+int next_pow2_min2(int v) {
+    int p = 2;
+    while (p < v)
+        p <<= 1;
+    return p;
+}
+
 // A PVRTC1 image of w x h to RGBA8888 rows (top first). bpp2: the 2 bpp format.
-bool pvrtc_decode(const uint8_t *data, int w, int h, bool bpp2, uint8_t *out) {
+bool pvrtc_decode(const uint8_t *data, int image_size, int w, int h, bool bpp2, uint8_t *out) {
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || image_size < 0)
+        return false;
     const int bw = bpp2 ? 8 : 4, bh = 4;
-    const int nx = w / bw > 2 ? w / bw : 2, ny = h / bh > 2 ? h / bh : 2;
+    // Round up to a power of two so twiddle() stays in [0, nx * ny) and W >= w, H >= h.
+    const int nx = next_pow2_min2((w + bw - 1) / bw);
+    const int ny = next_pow2_min2((h + bh - 1) / bh);
+    if (static_cast<size_t>(image_size) < 8 * static_cast<size_t>(nx) * static_cast<size_t>(ny))
+        return false;
     const int W = nx * bw, H = ny * bh;
     std::vector<Col> ca(static_cast<size_t>(nx) * ny), cb(static_cast<size_t>(nx) * ny);
     std::vector<uint8_t> mode(static_cast<size_t>(nx) * ny);
@@ -212,13 +226,13 @@ struct Plain {
     unsigned format = 0, type = 0;
 };
 
-bool decode(unsigned format, int w, int h, const void *data, Plain &out) {
+bool decode(unsigned format, int w, int h, int image_size, const void *data, Plain &out) {
     if (w <= 0 || h <= 0 || !data)
         return false;
     const bool bpp2 = format == PVRTC_RGB_2BPP || format == PVRTC_RGBA_2BPP;
     const bool opaque = format == PVRTC_RGB_4BPP || format == PVRTC_RGB_2BPP;
     out.pixels.resize(static_cast<size_t>(w) * h * 4);
-    if (!pvrtc_decode(static_cast<const uint8_t *>(data), w, h, bpp2, out.pixels.data()))
+    if (!pvrtc_decode(static_cast<const uint8_t *>(data), image_size, w, h, bpp2, out.pixels.data()))
         return false;
     if (opaque) { // RGB565, packed in place
         uint16_t *p16 = reinterpret_cast<uint16_t *>(out.pixels.data());
@@ -236,11 +250,15 @@ bool decode(unsigned format, int w, int h, const void *data, Plain &out) {
 }
 
 void log_format(unsigned format, int w, int h) {
+    static std::mutex mutex;
     static std::vector<unsigned> seen;
-    for (const unsigned f : seen)
-        if (f == format)
-            return;
-    seen.push_back(format);
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (const unsigned f : seen)
+            if (f == format)
+                return;
+        seen.push_back(format);
+    }
     if (is_pvrtc(format))
         LOG_INFO("PowerVR port: PVRTC textures (format {:#x}, first {}x{}): decoded for Mesa", format, w, h);
     else if (format == PVRTC2_2BPP || format == PVRTC2_4BPP)
@@ -255,7 +273,8 @@ struct UnpackAlignment {
     int was = 4;
     UnpackAlignment() {
         static const auto get = gl<GetIntegerv>("glGetIntegerv");
-        store = gl<PixelStorei>("glPixelStorei");
+        static const auto cached_store = gl<PixelStorei>("glPixelStorei");
+        store = cached_store;
         if (get)
             get(GL_UNPACK_ALIGNMENT_, &was);
         if (store)
@@ -280,8 +299,17 @@ EXPORT(void, glCompressedTexImage2D, unsigned int target, int level, unsigned in
     log_format(internalformat, width, height);
     if (!is_pvrtc(internalformat))
         return compressed(target, level, internalformat, width, height, border, imageSize, data);
+    if (!data) {
+        if (width < 0 || height < 0)
+            return;
+        const bool opaque = internalformat == PVRTC_RGB_4BPP || internalformat == PVRTC_RGB_2BPP;
+        const unsigned fmt = opaque ? GL_RGB_ : GL_RGBA_;
+        const unsigned type = opaque ? GL_UNSIGNED_SHORT_5_6_5_ : GL_UNSIGNED_BYTE_;
+        tex_image(target, level, static_cast<int>(fmt), width, height, 0, fmt, type, nullptr);
+        return;
+    }
     Plain plain;
-    if (!decode(internalformat, width, height, data, plain))
+    if (!decode(internalformat, width, height, imageSize, data, plain))
         return;
     const UnpackAlignment alignment;
     tex_image(target, level, static_cast<int>(plain.format), width, height, 0, plain.format, plain.type, plain.pixels.data());
@@ -299,7 +327,7 @@ EXPORT(void, glCompressedTexSubImage2D, unsigned int target, int level, int xoff
     if (!is_pvrtc(format))
         return compressed(target, level, xoffset, yoffset, width, height, format, imageSize, data);
     Plain plain;
-    if (!decode(format, width, height, data, plain))
+    if (!decode(format, width, height, imageSize, data, plain))
         return;
     const UnpackAlignment alignment;
     tex_sub_image(target, level, xoffset, yoffset, width, height, plain.format, plain.type, plain.pixels.data());

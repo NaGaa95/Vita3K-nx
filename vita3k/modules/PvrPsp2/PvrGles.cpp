@@ -950,7 +950,7 @@ EXPORT(int32_t, glGetAttribLocation, unsigned int program, const char * name) {
     static const Fn fn = reinterpret_cast<Fn>(pvr_gl_proc("glGetAttribLocation"));
     if (!fn) {
         pvr_gl_missing(export_name);
-        return 0;
+        return -1;
     }
     return static_cast<int32_t>(fn(program, name));
 }
@@ -1277,7 +1277,7 @@ EXPORT(int32_t, glGetUniformLocation, unsigned int program, const char * name) {
     static const Fn fn = reinterpret_cast<Fn>(pvr_gl_proc("glGetUniformLocation"));
     if (!fn) {
         pvr_gl_missing(export_name);
-        return 0;
+        return -1;
     }
     return static_cast<int32_t>(fn(program, name));
 }
