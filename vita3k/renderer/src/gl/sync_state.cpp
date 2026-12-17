@@ -183,8 +183,8 @@ void sync_clipping(const GLState &state, GLContext &context) {
     else
         scissor_y = display_h - context.record.region_clip_max.y - 1;
 
-    const GLsizei scissor_w = context.record.region_clip_max.x - context.record.region_clip_min.x + 1;
-    const GLsizei scissor_h = context.record.region_clip_max.y - context.record.region_clip_min.y + 1;
+    const GLsizei scissor_w = std::max<GLsizei>(context.record.region_clip_max.x - context.record.region_clip_min.x + 1, 0);
+    const GLsizei scissor_h = std::max<GLsizei>(context.record.region_clip_max.y - context.record.region_clip_min.y + 1, 0);
 
     switch (context.record.region_clip_mode) {
     case SCE_GXM_REGION_CLIP_NONE:
