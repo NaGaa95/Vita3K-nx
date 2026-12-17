@@ -158,6 +158,7 @@ public:
     Shader word_copy_vertex;
     std::array<Shader, 2> word_copy_fragment;
     Shader p8_fragment;
+    Shader pvrt_fragment;
 
 private:
     struct Job;

@@ -469,8 +469,243 @@ void main() {
     color = colors[index];
 }
 )";
-    // The CPU conversion remains available if this optional shader fails to compile.
+    // The CPU conversion remains available if these optional shaders fail to compile.
     load_builtin(p8_fragment, "p8.frag", p8_source, DkStage_Fragment);
+    // PVRTC-I and PVRTC-II (4bpp and 2bpp) decoder matching pvr::PVRTDecompressPVRTC bit-for-bit.
+    static const char *const pvrt_source = R"(#version 460
+layout(std430, binding = 0) readonly buffer Params {
+    uint num_x_words;
+    uint num_y_words;
+    uint word_offset;
+    uint flags;
+};
+layout(std430, binding = 1) readonly buffer Data { uint words[]; };
+layout(location = 0) out uint color;
+
+const uint PAL_TABLE[16] = uint[16](
+    0x000u, 0x688u, 0x688u, 0x688u,
+    0xb08u, 0xa88u, 0x688u, 0x68eu,
+    0xb08u, 0xb08u, 0x738u, 0x6beu,
+    0xb08u, 0xb38u, 0xb3eu, 0x73eu
+);
+
+uint twiddle(uint x, uint y, uint nx, uint ny) {
+    uint min_dim = min(nx, ny);
+    uint max_val = (ny < nx) ? x : y;
+    uint res = 0u;
+    uint sb = 1u;
+    uint db = 1u;
+    uint sh = 0u;
+    while (sb < min_dim) {
+        if ((y & sb) != 0u)
+            res |= db;
+        if ((x & sb) != 0u)
+            res |= (db << 1u);
+        sb <<= 1u;
+        db <<= 2u;
+        sh += 1u;
+    }
+    return res | ((max_val >> sh) << (sh << 1u));
+}
+
+uvec2 fetch_word(uint bx, uint by) {
+    uint idx = word_offset + (twiddle(bx, by, num_x_words, num_y_words) << 1u);
+    return uvec2(words[idx], words[idx + 1u]);
+}
+
+uvec4 get_color_a(uint c, uint is_pvrt2) {
+    uint opaque_mask = (is_pvrt2 != 0u) ? 0x80000000u : 0x8000u;
+    if ((c & opaque_mask) != 0u) {
+        return uvec4(
+            (c & 0x7c00u) >> 10u,
+            (c & 0x03e0u) >> 5u,
+            (c & 0x001eu) | ((c & 0x001eu) >> 4u),
+            15u);
+    }
+    return uvec4(
+        ((c & 0x0f00u) >> 7u) | ((c & 0x0f00u) >> 11u),
+        ((c & 0x00f0u) >> 3u) | ((c & 0x00f0u) >> 7u),
+        ((c & 0x000eu) << 1u) | ((c & 0x000eu) >> 2u),
+        (c & 0x7000u) >> 11u);
+}
+
+uvec4 get_color_b(uint c, uint is_pvrt2) {
+    if ((c & 0x80000000u) != 0u) {
+        return uvec4(
+            (c & 0x7c000000u) >> 26u,
+            (c & 0x03e00000u) >> 21u,
+            (c & 0x001f0000u) >> 16u,
+            15u);
+    }
+    return uvec4(
+        ((c & 0x0f000000u) >> 23u) | ((c & 0x0f000000u) >> 27u),
+        ((c & 0x00f00000u) >> 19u) | ((c & 0x00f00000u) >> 23u),
+        ((c & 0x000f0000u) >> 15u) | ((c & 0x000f0000u) >> 19u),
+        ((c & 0x70000000u) >> 27u) | is_pvrt2);
+}
+
+uvec4 expand_color(uvec4 c) {
+    return uvec4((c.rgb << 3u) + (c.rgb >> 2u), (c.a << 4u) + c.a);
+}
+
+uint rep_val0(uint v) {
+    return (v == 0u) ? 0u : ((v == 1u) ? 3u : ((v == 2u) ? 5u : 8u));
+}
+
+uint stored_mod_2bpp(uint x, uint y, uint x_mask, uint y_mask) {
+    uint wx = x & x_mask;
+    uint wy = y & y_mask;
+    uvec2 w = fetch_word(wx >> 3u, wy >> 2u);
+    uint ox = wx & 7u;
+    uint oy = wy & 3u;
+    if ((w.y & 1u) == 0u) {
+        return (((w.x >> (oy * 8u + ox)) & 1u) != 0u) ? 8u : 0u;
+    }
+    uint mb = w.x;
+    if ((mb & 1u) != 0u) {
+        if ((mb & (1u << 21u)) != 0u)
+            mb |= (1u << 20u);
+        else
+            mb &= ~(1u << 20u);
+    }
+    if ((mb & 2u) != 0u)
+        mb |= 1u;
+    else
+        mb &= ~1u;
+    uint cell = (oy << 2u) + (ox >> 1u);
+    return rep_val0((mb >> (cell << 1u)) & 3u);
+}
+
+void main() {
+    uvec2 p = uvec2(gl_FragCoord.xy);
+    uint is_2bpp = flags & 1u;
+    uint is_pvrt2 = (flags >> 1u) & 1u;
+    uint ww = (is_2bpp != 0u) ? 8u : 4u;
+    uint hw = ww >> 1u;
+    uint x_true = num_x_words * ww;
+    uint y_true = num_y_words << 2u;
+    uint nx_mask = num_x_words - 1u;
+    uint ny_mask = num_y_words - 1u;
+
+    uint wx0 = (((p.x + x_true - hw) >> ((is_2bpp != 0u) ? 3u : 2u))) & nx_mask;
+    uint wy0 = ((p.y + y_true - 2u) >> 2u) & ny_mask;
+    uint wx1 = (wx0 + 1u) & nx_mask;
+    uint wy1 = (wy0 + 1u) & ny_mask;
+    uint lx = (p.x + hw) & (ww - 1u);
+    uint ly = (p.y + 2u) & 3u;
+
+    uvec2 wP = fetch_word(wx0, wy0);
+    uvec2 wQ = fetch_word(wx1, wy0);
+    uvec2 wR = fetch_word(wx0, wy1);
+    uvec2 wS = fetch_word(wx1, wy1);
+
+    uvec2 own = (lx < hw) ? ((ly < 2u) ? wP : wR) : ((ly < 2u) ? wQ : wS);
+    bool hard = (is_pvrt2 != 0u) && ((wP.y & 0x8000u) != 0u);
+
+    if (is_2bpp == 0u && hard && ((own.y & 1u) != 0u)) {
+        uint mb = (own.x >> ((((p.y & 3u) << 2u) + (p.x & 3u)) << 1u)) & 3u;
+        uint pidx = (lx << 2u) + ly;
+        uvec4 out_rgba;
+        if (pidx == 0u) {
+            uvec4 cPA = expand_color(get_color_a(wP.y, 1u));
+            uvec4 cPB = expand_color(get_color_b(wP.y, 1u));
+            if (mb == 0u) {
+                out_rgba = cPA;
+            } else if (mb == 1u) {
+                out_rgba = (cPA * 5u + cPB * 3u) >> 3u;
+            } else if (mb == 2u) {
+                out_rgba = (cPA * 3u + cPB * 5u) >> 3u;
+            } else {
+                out_rgba = cPB;
+            }
+        } else {
+            uint sel = (PAL_TABLE[pidx] >> (mb * 3u)) & 7u;
+            uint w_idx = sel >> 1u;
+            uint wc = (w_idx == 0u) ? wP.y : ((w_idx == 1u) ? wQ.y : ((w_idx == 2u) ? wR.y : wS.y));
+            out_rgba = expand_color(((sel & 1u) != 0u) ? get_color_b(wc, 1u) : get_color_a(wc, 1u));
+        }
+        color = out_rgba.r | (out_rgba.g << 8u) | (out_rgba.b << 16u) | (out_rgba.a << 24u);
+        return;
+    }
+
+    uvec4 cA;
+    uvec4 cB;
+    if (hard && (is_2bpp == 0u || (lx >= 2u && lx <= 5u))) {
+        uint wc;
+        if (is_2bpp == 0u) {
+            wc = own.y;
+        } else {
+            wc = (lx < 4u) ? ((ly < 2u) ? wP.y : wQ.y) : ((ly < 2u) ? wR.y : wS.y);
+        }
+        cA = expand_color(get_color_a(wc, 1u));
+        cB = expand_color(get_color_b(wc, 1u));
+    } else {
+        uint wtP = (ww - lx) * (4u - ly);
+        uint wtQ = lx * (4u - ly);
+        uint wtR = (ww - lx) * ly;
+        uint wtS = lx * ly;
+
+        uvec4 rawA = get_color_a(wP.y, is_pvrt2) * wtP + get_color_a(wQ.y, is_pvrt2) * wtQ + get_color_a(wR.y, is_pvrt2) * wtR + get_color_a(wS.y, is_pvrt2) * wtS;
+        uvec4 rawB = get_color_b(wP.y, is_pvrt2) * wtP + get_color_b(wQ.y, is_pvrt2) * wtQ + get_color_b(wR.y, is_pvrt2) * wtR + get_color_b(wS.y, is_pvrt2) * wtS;
+
+        if (is_2bpp != 0u) {
+            cA = uvec4((rawA.rgb >> 7u) + (rawA.rgb >> 2u), (rawA.a >> 5u) + (rawA.a >> 1u));
+            cB = uvec4((rawB.rgb >> 7u) + (rawB.rgb >> 2u), (rawB.a >> 5u) + (rawB.a >> 1u));
+        } else {
+            cA = uvec4((rawA.rgb >> 6u) + (rawA.rgb >> 1u), (rawA.a >> 4u) + rawA.a);
+            cB = uvec4((rawB.rgb >> 6u) + (rawB.rgb >> 1u), (rawB.a >> 4u) + rawB.a);
+        }
+    }
+
+    uint mod = 0u;
+    bool punchthrough = false;
+    if (is_2bpp == 0u) {
+        uint mb = (own.x >> ((((p.y & 3u) << 2u) + (p.x & 3u)) << 1u)) & 3u;
+        if ((own.y & 1u) != 0u) {
+            if (mb == 0u) {
+                mod = 0u;
+            } else if (mb == 1u) {
+                mod = 4u;
+            } else if (mb == 2u) {
+                mod = 4u;
+                punchthrough = true;
+            } else {
+                mod = 8u;
+            }
+        } else {
+            mod = rep_val0(mb);
+        }
+    } else {
+        uint x_mask = x_true - 1u;
+        uint y_mask = y_true - 1u;
+        if ((own.y & 1u) == 0u) {
+            mod = (((own.x >> ((p.y & 3u) * 8u + (p.x & 7u))) & 1u) != 0u) ? 8u : 0u;
+        } else if (((p.x ^ p.y) & 1u) == 0u) {
+            mod = stored_mod_2bpp(p.x, p.y, x_mask, y_mask);
+        } else if ((own.x & 1u) == 0u) {
+            uint sum = stored_mod_2bpp(p.x, p.y - 1u, x_mask, y_mask)
+                + stored_mod_2bpp(p.x, p.y + 1u, x_mask, y_mask)
+                + stored_mod_2bpp(p.x - 1u, p.y, x_mask, y_mask)
+                + stored_mod_2bpp(p.x + 1u, p.y, x_mask, y_mask);
+            mod = (sum + 2u) >> 2u;
+        } else if ((own.x & (1u << 20u)) != 0u) {
+            uint sum = stored_mod_2bpp(p.x, p.y - 1u, x_mask, y_mask)
+                + stored_mod_2bpp(p.x, p.y + 1u, x_mask, y_mask);
+            mod = (sum + 1u) >> 1u;
+        } else {
+            uint sum = stored_mod_2bpp(p.x - 1u, p.y, x_mask, y_mask)
+                + stored_mod_2bpp(p.x + 1u, p.y, x_mask, y_mask);
+            mod = (sum + 1u) >> 1u;
+        }
+    }
+
+    uvec4 out_rgba = (cA * (8u - mod) + cB * mod) >> 3u;
+    if (punchthrough)
+        out_rgba.a = 0u;
+    color = out_rgba.r | (out_rgba.g << 8u) | (out_rgba.b << 16u) | (out_rgba.a << 24u);
+}
+)";
+    load_builtin(pvrt_fragment, "pvrt.frag", pvrt_source, DkStage_Fragment);
     return load_builtin(mask_test_shader, "mask_test.frag", mask_test_source, DkStage_Fragment) && loaded;
 }
 

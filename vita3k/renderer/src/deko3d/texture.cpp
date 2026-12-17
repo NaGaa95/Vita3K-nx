@@ -235,6 +235,23 @@ static bool can_decode_p8(const SceGxmTexture &texture) {
         && gxm::get_width(texture) >= 256 && gxm::get_width(texture) == gxm::get_height(texture);
 }
 
+static bool can_decode_pvrt(const SceGxmTexture &texture) {
+    const auto type = texture.texture_type();
+    if (type != SCE_GXM_TEXTURE_SWIZZLED && type != SCE_GXM_TEXTURE_SWIZZLED_ARBITRARY)
+        return false;
+    const auto base = gxm::get_base_format(gxm::get_format(texture));
+    if (base != SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP && base != SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP
+        && base != SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP && base != SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP)
+        return false;
+    const uint32_t width = gxm::get_width(texture);
+    const uint32_t height = gxm::get_height(texture);
+    if (width == 0 || height == 0)
+        return false;
+    if (type == SCE_GXM_TEXTURE_SWIZZLED && ((width & (width - 1u)) != 0 || (height & (height - 1u)) != 0))
+        return false;
+    return true;
+}
+
 void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
     const SceGxmTextureFormat format = gxm::get_format(gxm_texture);
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
@@ -256,7 +273,7 @@ void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         // formats without an sRGB sibling stay linear
         dk_format = linear_to_srgb(dk_format);
 
-    const uint32_t flags = can_decode_p8(gxm_texture) ? DkImageFlags_UsageRender : 0;
+    const uint32_t flags = (can_decode_p8(gxm_texture) || can_decode_pvrt(gxm_texture)) ? DkImageFlags_UsageRender : 0;
     create_texture_image(dk_format, width, height, mip_count, is_cube, texture::translate_swizzle(format), flags);
 
     if (!gxm_texture.normalize_mode)
@@ -264,6 +281,91 @@ void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
 }
 
 bool DKTextureCache::upload_texture_direct(const SceGxmTexture &texture, const MemState &mem) {
+    if (can_decode_pvrt(texture) && state.shader_cache.pvrt_fragment.status.load() == ShaderStatus::Ready) {
+        const Image &image = current_texture->image;
+        const bool is_rgba8 = image.format == DkImageFormat_RGBA8_Unorm || image.format == DkImageFormat_RGBA8_Unorm_sRGB;
+        const uint32_t bytes = renderer::texture::texture_source_size(texture);
+        if (!image || image.is_cube || !is_rgba8 || image.mip_levels == 0 || bytes == 0
+            || !is_valid_addr_range_size(mem, texture.data_addr << 2, bytes))
+            return false;
+
+        const auto base_format = gxm::get_base_format(gxm::get_format(texture));
+        const bool is_2bpp = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP || base_format == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP;
+        const bool is_pvrt2 = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP || base_format == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP;
+        const uint32_t pvrt_flags = (is_2bpp ? 1u : 0u) | (is_pvrt2 ? 2u : 0u);
+        const bool is_arb = texture.texture_type() == SCE_GXM_TEXTURE_SWIZZLED_ARBITRARY;
+        const uint32_t block_width = is_2bpp ? 8u : 4u;
+        const uint32_t block_height = 4u;
+        const uint32_t block_shift = is_2bpp ? 5u : 4u;
+        const uint32_t min_x = is_2bpp ? 16u : 8u;
+
+        // Precompute mip offsets and ensure trailing small mips (< 8x8 or < 16x8) stay in-bounds.
+        struct MipParams {
+            uint32_t num_x_words;
+            uint32_t num_y_words;
+            uint32_t word_offset;
+            uint32_t flags;
+        };
+        std::array<MipParams, 16> mip_params{};
+        if (image.mip_levels > mip_params.size())
+            return false;
+
+        uint32_t w = image.width;
+        uint32_t h = image.height;
+        uint32_t lw = next_power_of_two(w);
+        uint32_t lh = next_power_of_two(h);
+        uint32_t offset = 0;
+        uint32_t required_end = bytes;
+        for (uint32_t mip = 0; mip < image.mip_levels; ++mip) {
+            const uint32_t mem_w = align(is_arb ? next_power_of_two(w) : w, block_width);
+            const uint32_t mem_h = align(is_arb ? next_power_of_two(h) : h, block_height);
+            const uint32_t x_true = std::max(mem_w, min_x);
+            const uint32_t y_true = std::max(mem_h, 8u);
+            const uint32_t nx = x_true / block_width;
+            const uint32_t ny = y_true / block_height;
+            mip_params[mip] = { nx, ny, offset >> 2, pvrt_flags };
+            required_end = std::max(required_end, offset + nx * ny * 8u);
+
+            const uint32_t nb_pixels = align(lw, block_width) * align(lh, block_height);
+            offset += (nb_pixels >> block_shift) * 8u;
+            w /= 2;
+            h /= 2;
+            lw /= 2;
+            lh /= 2;
+        }
+
+        constexpr uint32_t params_stride = 32u;
+        const uint32_t params_total = image.mip_levels * params_stride;
+        const uint32_t data_bytes = align(required_end, 4u);
+        const uint32_t total_alloc = params_total + data_bytes;
+        auto &staging = state.rings[RING_STAGING];
+        if (total_alloc > staging.size() / 2)
+            return false;
+
+        DkGpuAddr address;
+        uint8_t *const snapshot = staging.allocate(total_alloc, address);
+        if (!snapshot)
+            return false;
+        LOG_INFO_ONCE("DK GPU PVRTC{} upload: {}x{} {}, {} mips, {} bytes", is_pvrt2 ? "-II" : "", image.width, image.height, is_2bpp ? "2bpp" : "4bpp", image.mip_levels, bytes);
+        for (uint32_t mip = 0; mip < image.mip_levels; ++mip)
+            memcpy(snapshot + mip * params_stride, &mip_params[mip], sizeof(MipParams));
+        memcpy(snapshot + params_total, Ptr<const uint8_t>(texture.data_addr << 2).get(mem), bytes);
+        if (data_bytes > bytes)
+            memset(snapshot + params_total + bytes, 0, data_bytes - bytes);
+
+        const DkCmdBuf cmd = state.pre_cmd;
+        state.pre_draw_barrier();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Shader);
+        for (uint32_t mip = 0; mip < image.mip_levels; ++mip) {
+            state.bind_word_copy(image, mip, state.shader_cache.pvrt_fragment.handle);
+            const DkBufExtents buffers[] = { { address + mip * params_stride, sizeof(MipParams) }, { address + params_total, data_bytes } };
+            dkCmdBufBindStorageBuffers(cmd, DkStage_Fragment, 0, buffers, 2);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        }
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+        return true;
+    }
+
     if (!can_decode_p8(texture) || state.shader_cache.p8_fragment.status.load() != ShaderStatus::Ready)
         return false;
 
