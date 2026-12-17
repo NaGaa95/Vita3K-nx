@@ -95,8 +95,10 @@ struct GxmState {
     std::mutex sync_objects_mutex;
     std::unordered_set<SceGxmSyncObject *> sync_objects;
 
+    std::mutex memory_map_mutex;
     std::map<Address, MemoryMapInfo> memory_mapped_regions;
     std::mutex callback_lock;
+    std::mutex objects_mutex;
     std::unordered_map<SceGxmContext *, Address> immediate_contexts;
     Address last_immediate_context = 0;
     std::unordered_map<SceGxmContext *, Address> deferred_contexts;
@@ -107,15 +109,20 @@ struct GxmState {
             const std::lock_guard<std::mutex> lock(sync_objects_mutex);
             sync_objects.clear();
         }
-
-        memory_mapped_regions.clear();
+        {
+            const std::lock_guard<std::mutex> lock(memory_map_mutex);
+            memory_mapped_regions.clear();
+        }
         display_queue.thread = 0;
         params = {};
         notification_region = Ptr<uint32_t>(0);
         initialized = false;
-        immediate_contexts.clear();
-        last_immediate_context = 0;
-        deferred_contexts.clear();
-        render_targets.clear();
+        {
+            const std::lock_guard<std::mutex> lock(objects_mutex);
+            immediate_contexts.clear();
+            last_immediate_context = 0;
+            deferred_contexts.clear();
+            render_targets.clear();
+        }
     }
 };
