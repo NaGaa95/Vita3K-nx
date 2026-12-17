@@ -464,7 +464,7 @@ bool is_lle_module(SceSysmoduleModuleId module_id, EmuEnvState &emuenv) {
 static constexpr auto auto_lle_module_names = {
     "libc", "libSceFt2", "libpvf", "libfiber", "libhttp", "libssl", "libult", "libsas", "libpgf", "libfios2",
     "libsystemgesture", "libSceXml", "libSceSqlite", "librudp", "adhoc_matching", "libscemp4", "libatrac", "libface",
-    "libsmart", "libsceavplayer", "libSceJson"
+    "libsmart", "libsceavplayer", "libSceJson", "libshacccg"
 };
 
 bool is_lle_module(const std::string &module_name, EmuEnvState &emuenv) {

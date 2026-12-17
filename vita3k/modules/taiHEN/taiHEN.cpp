@@ -1376,12 +1376,13 @@ void load_taihen_plugins_for_title(EmuEnvState &emuenv, const std::string &title
         auto kernel_it = state->config.find("KERNEL");
         if (kernel_it != state->config.end()) {
             for (const auto &plugin_path : kernel_it->second) {
-                // Plugins that tune the Vita's own I/O (ioPlus, FdFix) have
-                // nothing to do here; the configs games' guides give list them.
+                // Skip Vita-only kernel plugins: ioPlus/FdFix tune Vita I/O,
+                // kubridge is HLE-provided, and CapUnlocker patches Vita kernel
+                // offsets that do not apply here.
                 std::string leaf = plugin_path.substr(plugin_path.find_last_of("/:") + 1);
                 for (char &c : leaf)
                     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (leaf == "ioplus.skprx" || leaf == "fd_fix.skprx") {
+                if (leaf == "ioplus.skprx" || leaf == "fd_fix.skprx" || leaf == "kubridge.skprx" || leaf == "capunlocker.skprx") {
                     LOG_INFO("taiHEN: {} is not needed in Vita3K, skipped", plugin_path);
                     continue;
                 }

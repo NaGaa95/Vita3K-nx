@@ -263,7 +263,7 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path, uint16_t
     const bool pvr_driver = pvr_psp2_is_driver_module(module_path);
     if (pvr_driver)
         LOG_INFO("Module {} is the PowerVR driver: answered with the host's OpenGL ES, not loaded", module_path);
-    if (pvr_driver || module_path.starts_with("vs0:sys/external/")) {
+    if (pvr_driver || module_path.starts_with("vs0:sys/external/") || module_path.starts_with("vs0:/sys/external/")) {
         // check if module is LLEd or not
         // check only for this path because app modules are always LLEd and os0 modules can be loaded only by developer.
         const auto module_name = fs::path(module_path).stem().string();
@@ -309,6 +309,22 @@ SceUID load_module(EmuEnvState &emuenv, const std::string &module_path, uint16_t
     auto device_for_icase = device;
     fs::path translated_module_path = translate_path(module_path.c_str(), device, emuenv.io.device_paths);
     auto system_path = device::construct_emulated_path(device, translated_module_path, emuenv.vita_fs_path, emuenv.io.redirect_stdio);
+
+    if (!fs::exists(system_path)) {
+        const std::string lower_path = string_utils::tolower(module_path);
+        if (lower_path == "ur0:data/external/libshacccg.suprx" || lower_path == "ur0:/data/external/libshacccg.suprx"
+            || lower_path == "vs0:sys/external/libshacccg.suprx" || lower_path == "vs0:/sys/external/libshacccg.suprx") {
+            VitaIoDevice fallback_device = VitaIoDevice::ur0;
+            const fs::path fallback_translated = translate_path("ur0:data/libshacccg.suprx", fallback_device, emuenv.io.device_paths);
+            const fs::path fallback_system = device::construct_emulated_path(fallback_device, fallback_translated, emuenv.vita_fs_path, emuenv.io.redirect_stdio);
+            if (fs::exists(fallback_system)) {
+                device = fallback_device;
+                device_for_icase = fallback_device;
+                translated_module_path = fallback_translated;
+                system_path = fallback_system;
+            }
+        }
+    }
 
     if (module_path.starts_with("os0:kd/")) {
         if (!fs::exists(system_path)) {
@@ -435,7 +451,7 @@ static ModuleStatus run_module_entry(EmuEnvState &emuenv, const KernelModule &mo
             affinity = param.cpu_affinity_mask;
             if (!is_user_priority(priority))
                 return std::unexpected(SCE_KERNEL_ERROR_ILLEGAL_PRIORITY);
-            if (affinity & ~SCE_KERNEL_CPU_MASK_USER_ALL)
+            if (affinity & ~SCE_KERNEL_CPU_MASK_USER_ALLOWED)
                 return std::unexpected(SCE_KERNEL_ERROR_ILLEGAL_CPU_AFFINITY_MASK);
             if (stack_size == 0 || stack_size > SCE_KERNEL_THREAD_STACK_SIZE_MAX)
                 return std::unexpected(SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE);
