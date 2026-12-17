@@ -39,6 +39,7 @@
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -227,9 +228,21 @@ EXPORT(int, sceClibMemsetChk) {
 
 namespace {
 
+struct SceClibMspaceStats {
+    SceSize capacity;
+    SceSize unk;
+    SceSize peak_in_use;
+    SceSize current_in_use;
+};
+static_assert(sizeof(SceClibMspaceStats) == 0x10);
+
 struct ClibMspaceInfo {
     Address base = 0;
     uint32_t capacity = 0;
+    uint32_t base_in_use = 0;
+    uint32_t usable_capacity = 0;
+    uint32_t current_in_use = 0;
+    uint32_t peak_in_use = 0;
 };
 
 // Track live sceClibMspaceCreate handles (protected by emuenv.kernel.mutex).
@@ -250,7 +263,7 @@ std::unordered_map<Address, ClibMspaceInfo> &get_clib_mspaces(const EmuEnvState 
     return g_clib_mspaces;
 }
 
-const ClibMspaceInfo *find_clib_mspace(const EmuEnvState &emuenv, Ptr<void> space, const char *caller, SceUID thread_id) {
+ClibMspaceInfo *find_clib_mspace(const EmuEnvState &emuenv, Ptr<void> space, const char *caller, SceUID thread_id) {
     if (!space)
         return nullptr;
     auto &mspaces = get_clib_mspaces(emuenv);
@@ -262,6 +275,18 @@ const ClibMspaceInfo *find_clib_mspace(const EmuEnvState &emuenv, Ptr<void> spac
     return &it->second;
 }
 
+void track_mspace_alloc(ClibMspaceInfo &info, const void *ptr) {
+    if (!ptr)
+        return;
+    const uint32_t usable = static_cast<uint32_t>(mspace_usable_size(ptr));
+    info.current_in_use += usable;
+    info.peak_in_use = std::max(info.peak_in_use, info.current_in_use);
+}
+
+void track_mspace_free(ClibMspaceInfo &info, uint32_t usable) {
+    info.current_in_use = info.current_in_use > usable ? info.current_in_use - usable : 0;
+}
+
 bool addr_in_mspace(const ClibMspaceInfo &info, Address addr) {
     return addr >= info.base && (addr - info.base) < info.capacity;
 }
@@ -271,10 +296,12 @@ bool addr_in_mspace(const ClibMspaceInfo &info, Address addr) {
 EXPORT(Ptr<void>, sceClibMspaceCalloc, Ptr<void> space, uint32_t elements, uint32_t size) {
     TRACY_FUNC(sceClibMspaceCalloc, space, elements, size);
     const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
-    if (!find_clib_mspace(emuenv, space, "sceClibMspaceCalloc", thread_id))
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceCalloc", thread_id);
+    if (!info)
         return Ptr<void>(0);
 
     void *address = mspace_calloc(space.get(emuenv.mem), elements, size);
+    track_mspace_alloc(*info, address);
     return Ptr<void>(address, emuenv.mem);
 }
 
@@ -287,7 +314,15 @@ EXPORT(Ptr<void>, sceClibMspaceCreate, Ptr<void> base, uint32_t capacity) {
     mspace space = create_mspace_with_base(base.get(emuenv.mem), capacity, 0);
     Ptr<void> handle(space, emuenv.mem);
     if (handle) {
-        get_clib_mspaces(emuenv)[handle.address()] = ClibMspaceInfo{ base.address(), capacity };
+        const struct mallinfo init_info = mspace_mallinfo(space);
+        get_clib_mspaces(emuenv)[handle.address()] = ClibMspaceInfo{
+            base.address(),
+            capacity,
+            static_cast<uint32_t>(init_info.uordblks),
+            static_cast<uint32_t>(init_info.fordblks),
+            0,
+            0,
+        };
     }
     return handle;
 }
@@ -319,7 +354,7 @@ EXPORT(void, sceClibMspaceFree, Ptr<void> space, Ptr<void> address) {
     const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
     if (!address)
         return;
-    const ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceFree", thread_id);
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceFree", thread_id);
     if (!info)
         return;
     if (!addr_in_mspace(*info, address.address())) {
@@ -343,53 +378,104 @@ EXPORT(void, sceClibMspaceFree, Ptr<void> space, Ptr<void> address) {
         }
     }
 
+    track_mspace_free(*info, static_cast<uint32_t>(usable));
     mspace_free(space.get(emuenv.mem), host_addr);
 }
 
-EXPORT(int, sceClibMspaceIsHeapEmpty) {
-    TRACY_FUNC(sceClibMspaceIsHeapEmpty);
-    return UNIMPLEMENTED();
+EXPORT(int, sceClibMspaceIsHeapEmpty, Ptr<void> space) {
+    TRACY_FUNC(sceClibMspaceIsHeapEmpty, space);
+    const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+    const ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceIsHeapEmpty", thread_id);
+    if (!info)
+        return 1;
+    const struct mallinfo mi = mspace_mallinfo(space.get(emuenv.mem));
+    return mi.uordblks <= info->base_in_use ? 1 : 0;
 }
 
 EXPORT(Ptr<void>, sceClibMspaceMalloc, Ptr<void> space, uint32_t size) {
     TRACY_FUNC(sceClibMspaceMalloc, space, size);
     const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
-    if (!find_clib_mspace(emuenv, space, "sceClibMspaceMalloc", thread_id))
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceMalloc", thread_id);
+    if (!info)
         return Ptr<void>(0);
 
     void *address = mspace_malloc(space.get(emuenv.mem), size);
+    track_mspace_alloc(*info, address);
     return Ptr<void>(address, emuenv.mem);
 }
 
-EXPORT(int, sceClibMspaceMallocStats) {
-    TRACY_FUNC(sceClibMspaceMallocStats);
-    return UNIMPLEMENTED();
+EXPORT(void, sceClibMspaceMallocStats, Ptr<void> space, Ptr<SceClibMspaceStats> stats) {
+    TRACY_FUNC(sceClibMspaceMallocStats, space, stats);
+    if (!stats || !is_valid_addr_len(emuenv.mem, stats.address(), sizeof(SceClibMspaceStats)))
+        return;
+    const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+    SceClibMspaceStats out{};
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceMallocStats", thread_id);
+    if (info) {
+        const struct mallinfo mi = mspace_mallinfo(space.get(emuenv.mem));
+        const uint32_t raw_used = mi.uordblks > info->base_in_use ? static_cast<uint32_t>(mi.uordblks - info->base_in_use) : 0;
+        const uint32_t used = std::min(raw_used, info->usable_capacity);
+        info->peak_in_use = std::min(std::max(info->peak_in_use, used), info->usable_capacity);
+        out.capacity = info->usable_capacity;
+        out.unk = info->usable_capacity;
+        out.peak_in_use = info->peak_in_use;
+        out.current_in_use = used;
+    }
+    *stats.get(emuenv.mem) = out;
 }
 
-EXPORT(int, sceClibMspaceMallocStatsFast) {
-    TRACY_FUNC(sceClibMspaceMallocStatsFast);
-    return UNIMPLEMENTED();
+EXPORT(void, sceClibMspaceMallocStatsFast, Ptr<void> space, Ptr<SceClibMspaceStats> stats) {
+    TRACY_FUNC(sceClibMspaceMallocStatsFast, space, stats);
+    if (!stats || !is_valid_addr_len(emuenv.mem, stats.address(), sizeof(SceClibMspaceStats)))
+        return;
+    const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+    SceClibMspaceStats out{};
+    const ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceMallocStatsFast", thread_id);
+    if (info) {
+        const uint32_t used = std::min(info->current_in_use, info->usable_capacity);
+        out.capacity = info->usable_capacity;
+        out.unk = info->usable_capacity;
+        out.peak_in_use = std::min(std::max(info->peak_in_use, used), info->usable_capacity);
+        out.current_in_use = used;
+    }
+    *stats.get(emuenv.mem) = out;
 }
 
-EXPORT(int, sceClibMspaceMallocUsableSize) {
-    TRACY_FUNC(sceClibMspaceMallocUsableSize);
-    return UNIMPLEMENTED();
+EXPORT(SceSize, sceClibMspaceMallocUsableSize, Ptr<void> ptr) {
+    TRACY_FUNC(sceClibMspaceMallocUsableSize, ptr);
+    if (!ptr)
+        return 0;
+    const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+    const Address addr = ptr.address();
+    const auto &mspaces = get_clib_mspaces(emuenv);
+    bool in_any = false;
+    for (const auto &[_, info] : mspaces) {
+        if (addr >= info.base + 2 * sizeof(size_t) && (addr - info.base) < info.capacity) {
+            in_any = true;
+            break;
+        }
+    }
+    if (!in_any)
+        return 0;
+    return static_cast<SceSize>(mspace_usable_size(ptr.get(emuenv.mem)));
 }
 
 EXPORT(Ptr<void>, sceClibMspaceMemalign, Ptr<void> space, uint32_t alignment, uint32_t size) {
     TRACY_FUNC(sceClibMspaceMemalign, space, alignment, size);
     const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
-    if (!find_clib_mspace(emuenv, space, "sceClibMspaceMemalign", thread_id))
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceMemalign", thread_id);
+    if (!info)
         return Ptr<void>(0);
 
     void *address = mspace_memalign(space.get(emuenv.mem), alignment, size);
+    track_mspace_alloc(*info, address);
     return Ptr<void>(address, emuenv.mem);
 }
 
 EXPORT(Ptr<void>, sceClibMspaceRealloc, Ptr<void> space, Ptr<void> address, uint32_t size) {
     TRACY_FUNC(sceClibMspaceRealloc, space, address, size);
     const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
-    const ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceRealloc", thread_id);
+    ClibMspaceInfo *info = find_clib_mspace(emuenv, space, "sceClibMspaceRealloc", thread_id);
     if (!info)
         return Ptr<void>(0);
     if (address && !addr_in_mspace(*info, address.address())) {
@@ -398,7 +484,13 @@ EXPORT(Ptr<void>, sceClibMspaceRealloc, Ptr<void> space, Ptr<void> address, uint
         return Ptr<void>(0);
     }
 
-    void *new_address = mspace_realloc(space.get(emuenv.mem), address.get(emuenv.mem), size);
+    void *host_addr = address.get(emuenv.mem);
+    const uint32_t old_usable = address ? static_cast<uint32_t>(mspace_usable_size(host_addr)) : 0;
+    void *new_address = mspace_realloc(space.get(emuenv.mem), host_addr, size);
+    if (new_address || size == 0) {
+        track_mspace_free(*info, old_usable);
+        track_mspace_alloc(*info, new_address);
+    }
     return Ptr<void>(new_address, emuenv.mem);
 }
 
