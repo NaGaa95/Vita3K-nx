@@ -192,7 +192,7 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
         services.retire = [](dk::UniqueMemBlock) {};
         services.log = [](const std::string &message) { LOG_INFO("{}", message); };
         generator = Deko3DLSFG::CreateFrameGenerator(std::move(services), lsfg::session_config, shader_directory, width, height);
-        if (!generator || !state.create_image(display, DkImageFormat_RGBA8_Unorm, width, height, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)) {
+        if (!generator || !generator->InputImage()) {
             LOG_ERROR("LSFG: the frame generator could not be created at {}x{}", width, height);
             destroy();
             failed = true;
@@ -203,7 +203,17 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
         destroy();
         return nullptr;
     }
-    return generator ? &display : nullptr;
+    if (!generator)
+        return nullptr;
+    const DkImage *const input = generator->InputImage();
+    if (!input)
+        return nullptr;
+    display_input = input;
+    display.handle = *input;
+    display.format = DkImageFormat_RGBA8_Unorm;
+    display.width = width;
+    display.height = height;
+    return &display;
 }
 
 void FrameGeneration::observe_frame() {
@@ -227,7 +237,9 @@ const DkImage *FrameGeneration::generate(bool new_frame) {
     if (!decision.generate)
         return nullptr;
 
-    const bool generated = generator->Generate(state.cmd, display.handle, display.width, display.height);
+    if (!display_input)
+        return nullptr;
+    const bool generated = generator->Generate(state.cmd, *display_input, display.width, display.height);
     // it binds its own descriptor tables and state
     state.bind_descriptor_tables();
     state.queue_state_generation++;
@@ -245,14 +257,13 @@ void FrameGeneration::count_generated() {
 
 void FrameGeneration::destroy() {
     generating = false;
-    if (!generator && !display)
+    if (!generator && !display_input)
         return;
 
     state.wait_idle();
     generator.reset();
-    if (display)
-        state.image_heap.free(display.memory);
     display = {};
+    display_input = nullptr;
     pacer.Reset();
 }
 

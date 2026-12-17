@@ -32,6 +32,7 @@ class FrameGenerator {
 public:
 	virtual ~FrameGenerator() = default;
 	virtual bool Generate(DkCmdBuf commands, const DkImage &source, uint32_t width, uint32_t height) = 0;
+	virtual const DkImage *InputImage() const = 0;
 	virtual const DkImage *GeneratedImage() const = 0;
 	virtual bool Failed() const = 0;
 	virtual void Reset() = 0;

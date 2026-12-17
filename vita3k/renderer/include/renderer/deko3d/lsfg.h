@@ -45,12 +45,14 @@ public:
     // shows the image, after a generated one for a new frame
     template <typename Show>
     void present(bool new_frame, const Show &show) {
+        const DkImage *const real = display_input;
         const DkImage *const generated = generate(new_frame);
         const uint64_t start = now_ns();
         if (!generated || show(*generated)) {
             if (generated)
                 count_generated();
-            show(display.handle);
+            if (real)
+                show(*real);
         }
         pacer.PresentTime(now_ns() - start);
     }
@@ -68,6 +70,7 @@ private:
     std::unique_ptr<Deko3DLSFG::FrameGenerator> generator;
     Deko3DLSFG::FramePacer pacer;
     Image display;
+    const DkImage *display_input = nullptr;
     bool generating = false;
     bool failed = false;
 
