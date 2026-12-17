@@ -3299,6 +3299,203 @@ void fix_uncached_draw_checks(EmuEnvState &emuenv, const SceKernelModuleInfo &mo
     if (patched)
         LOG_INFO("{}: patched {} uncached-region draw checks for identity memory", module.module_name, patched);
 }
+
+// On ARMv7 (PS Vita), Thumb-2 LDR.W PC, [Rn, Rm, LSL #2] tolerates a 2-byte-aligned
+// jump-table base (e.g. GameMonkey Script's bytecode VM in PixelJunk Shooter Ultimate,
+// where ADDW R8, PC, #50 sets R8 to a % 4 == 2 address). On ARMv8 AArch32 (Switch 1),
+// LDR PC from an unaligned address strictly raises an Alignment Fault. While
+// native_cpu.cpp emulates those faults as a fallback, hot interpreter loops trap on
+// every opcode and waste >50% of a CPU core. At module load time, detect unaligned
+// Thumb-2 ADDW Rd, PC, #imm12 jump-table bases feeding LDR.W PC, [Rd, Rm, LSL #2],
+// copy each table to 4-byte-aligned guest memory, store that pointer in the 4-byte-
+// aligned slot at (table + 2) inside the now-unused old table, and rewrite ADDW to
+// LDR.W Rd, [PC, #(imm12 + 2)] so every dispatch runs natively with zero traps.
+void fix_unaligned_jump_tables(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
+    struct Candidate {
+        Address seg_start = 0;
+        uint32_t addw_off = 0;
+        uint32_t table_off = 0;
+        uint16_t rd = 0;
+        uint16_t literal_off = 0;
+        uint32_t ldr_pc_count = 0;
+        std::vector<uint32_t> targets;
+    };
+
+    MemState &mem = emuenv.mem;
+    std::vector<Candidate> candidates;
+
+    for (const SceKernelSegmentInfo &segment : module.segments) {
+        if ((segment.perms & 1) == 0 || !segment.vaddr || segment.memsz < 24)
+            continue;
+        const Address seg_start = segment.vaddr.address();
+        const uint32_t seg_size = segment.memsz;
+        const Address seg_end = seg_start + seg_size;
+        const uint8_t *const code = segment.vaddr.cast<const uint8_t>().get(mem);
+
+        for (uint32_t off = 0; off + 4 <= seg_size; off += 2) {
+            uint16_t hw0, hw1;
+            std::memcpy(&hw0, code + off, sizeof(hw0));
+            std::memcpy(&hw1, code + off + 2, sizeof(hw1));
+            // Thumb-2 ADDW Rd, PC, #imm12: 1111 0 i 10 0000 1111 | 0 imm3 Rd imm8
+            if ((hw0 & 0xFBFFu) != 0xF20Fu || (hw1 & 0x8000u) != 0u)
+                continue;
+            const uint16_t rd = (hw1 >> 8) & 0xFu;
+            if (rd > 12u)
+                continue;
+            const uint32_t imm12 = (static_cast<uint32_t>((hw0 >> 10) & 1u) << 11)
+                | (static_cast<uint32_t>((hw1 >> 12) & 7u) << 8)
+                | static_cast<uint32_t>(hw1 & 0xFFu);
+            const Address pc = seg_start + off;
+            const Address aligned_pc = (pc + 4u) & ~3u;
+            const Address table_addr = aligned_pc + imm12;
+            if ((table_addr & 3u) != 2u || imm12 + 2u > 4095u)
+                continue;
+            if (table_addr < seg_start || table_addr + 16u > seg_end)
+                continue;
+            const uint32_t table_off = table_addr - seg_start;
+
+            // Collect contiguous odd Thumb target pointers starting at table_addr.
+            uint32_t max_end = seg_size;
+            std::vector<uint32_t> targets;
+            Address max_target_addr = table_addr;
+            for (uint32_t pos = table_off; pos + 4 <= max_end && targets.size() < 2048; pos += 4) {
+                uint32_t target;
+                std::memcpy(&target, code + pos, sizeof(target));
+                if ((target & 1u) == 0u)
+                    break;
+                const Address target_addr = target & ~1u;
+                if (target_addr < seg_start || target_addr >= seg_end)
+                    break;
+                const uint32_t dist = target_addr >= table_addr ? target_addr - table_addr : table_addr - target_addr;
+                if (dist > 0x10000u)
+                    break;
+                if (target_addr > table_addr)
+                    max_end = std::min<uint32_t>(max_end, target_addr - seg_start);
+                if (target_addr > max_target_addr)
+                    max_target_addr = target_addr;
+                targets.push_back(target);
+            }
+            if (targets.size() < 4)
+                continue;
+
+            // Require at least one Thumb-2 LDR.W PC, [Rd, Rm, LSL #2] within the target span.
+            const uint32_t scan_end = std::min<uint32_t>(seg_size, (max_target_addr - seg_start) + 0x100u);
+            uint32_t ldr_pc_count = 0;
+            for (uint32_t q = off + 4; q + 4 <= scan_end; q += 2) {
+                uint16_t a, b;
+                std::memcpy(&a, code + q, sizeof(a));
+                std::memcpy(&b, code + q + 2, sizeof(b));
+                if (a == static_cast<uint16_t>(0xF850u | rd) && (b & 0xFFF0u) == 0xF020u)
+                    ldr_pc_count++;
+            }
+            if (ldr_pc_count == 0)
+                continue;
+
+            // Ensure no other PC-relative address or literal in this segment points into
+            // the old unaligned table before we reuse (table_addr + 2) for the pointer literal.
+            const Address table_end = table_addr + static_cast<uint32_t>(targets.size() * 4);
+            bool aliased = false;
+            for (uint32_t q = 0; q + 4 <= seg_size; q += 2) {
+                if (q == off)
+                    continue;
+                uint16_t a, b;
+                std::memcpy(&a, code + q, sizeof(a));
+                std::memcpy(&b, code + q + 2, sizeof(b));
+                const Address q_pc = seg_start + q;
+                const Address q_aligned = (q_pc + 4u) & ~3u;
+                // 32-bit ADDW/SUBW Rd, PC, #imm12
+                if (((a & 0xFBFFu) == 0xF20Fu || (a & 0xFBFFu) == 0xF2AFu) && (b & 0x8000u) == 0u) {
+                    const uint32_t q_imm = (static_cast<uint32_t>((a >> 10) & 1u) << 11)
+                        | (static_cast<uint32_t>((b >> 12) & 7u) << 8)
+                        | static_cast<uint32_t>(b & 0xFFu);
+                    const Address dst = (a & 0x00A0u) == 0x00A0u ? q_aligned - q_imm : q_aligned + q_imm;
+                    if (dst >= table_addr && dst < table_end) {
+                        aliased = true;
+                        break;
+                    }
+                }
+                // 16-bit ADR Rd, #imm8*4
+                if ((a & 0xF800u) == 0xA000u) {
+                    const Address dst = q_aligned + static_cast<uint32_t>(a & 0xFFu) * 4u;
+                    if (dst >= table_addr && dst < table_end) {
+                        aliased = true;
+                        break;
+                    }
+                }
+                // Aligned 32-bit literal pool word
+                if ((q & 3u) == 0u) {
+                    uint32_t word;
+                    std::memcpy(&word, code + q, sizeof(word));
+                    if (word >= table_addr && word < table_end) {
+                        aliased = true;
+                        break;
+                    }
+                }
+            }
+            if (aliased)
+                continue;
+
+            // Skip overlapping candidates.
+            const bool overlaps = std::ranges::any_of(candidates, [&](const Candidate &c) {
+                if (c.seg_start != seg_start)
+                    return false;
+                const uint32_t c_end = c.table_off + static_cast<uint32_t>(c.targets.size() * 4);
+                const uint32_t my_end = table_off + static_cast<uint32_t>(targets.size() * 4);
+                return table_off < c_end && my_end > c.table_off;
+            });
+            if (overlaps)
+                continue;
+
+            candidates.push_back(Candidate{
+                seg_start,
+                off,
+                table_off,
+                rd,
+                static_cast<uint16_t>(imm12 + 2u),
+                ldr_pc_count,
+                std::move(targets),
+            });
+        }
+    }
+
+    if (candidates.empty())
+        return;
+
+    uint32_t total_bytes = 0;
+    for (const Candidate &c : candidates)
+        total_bytes += static_cast<uint32_t>(c.targets.size() * sizeof(uint32_t));
+
+    const Address pool = alloc(mem, total_bytes, "aligned_jump_tables");
+    if (!pool || (pool & 3u) != 0u) {
+        LOG_WARN("{}: could not allocate {} bytes for aligned jump tables", module.module_name, total_bytes);
+        return;
+    }
+
+    uint32_t cursor = 0;
+    for (const Candidate &c : candidates) {
+        const uint32_t table_bytes = static_cast<uint32_t>(c.targets.size() * sizeof(uint32_t));
+        const Address aligned_table = pool + cursor;
+        cursor += table_bytes;
+
+        std::memcpy(Ptr<uint8_t>(aligned_table).get(mem), c.targets.data(), table_bytes);
+
+        const Address addw_at = c.seg_start + c.addw_off;
+        const Address table_at = c.seg_start + c.table_off;
+        const Address literal_at = table_at + 2u;
+        // Thumb-2 LDR.W Rd, [PC, #+imm12]: F8DF | (Rd << 12) | imm12
+        const uint16_t ldr_w[2] = {
+            0xF8DFu,
+            static_cast<uint16_t>((c.rd << 12) | (c.literal_off & 0xFFFu)),
+        };
+        if (write_guest_code(mem, literal_at, &aligned_table, sizeof(aligned_table))
+            && write_guest_code(mem, addw_at, ldr_w, sizeof(ldr_w))) {
+            LOG_INFO("{}: aligned unaligned jump table 0x{:08X} ({} entries, {} dispatches) -> 0x{:08X} at 0x{:08X}",
+                module.module_name, table_at, c.targets.size(), c.ldr_pc_count, aligned_table, addw_at);
+        } else {
+            LOG_ERROR("{}: failed to redirect unaligned jump table at 0x{:08X}", module.module_name, addw_at);
+        }
+    }
+}
 #endif
 
 void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &module) {
@@ -3335,6 +3532,7 @@ void apply_guest_code_fixes(EmuEnvState &emuenv, const SceKernelModuleInfo &modu
         find_one_piece_bb_frame_rate(emuenv, module);
 #ifdef VITA3K_IDENTITY_MEMORY
     fix_uncached_draw_checks(emuenv, module);
+    fix_unaligned_jump_tables(emuenv, module);
 #endif
     if (std::strcmp(module.module_name, "BootVita") == 0 || std::strcmp(module.module_name, "NetBootVita") == 0)
         find_ratchet_ticks(emuenv, module);

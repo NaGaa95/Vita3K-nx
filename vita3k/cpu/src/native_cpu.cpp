@@ -246,6 +246,97 @@ static uint32_t emulate_privileged(NativeContext *ctx, ThreadExceptionInfo32 *in
     return 0;
 }
 
+// Reads the guest instruction at pc (which the CPU just fetched, so its page is
+// readable). Returns 0 if outside the guest window.
+static uint32_t read_guest_instruction(uint32_t pc, bool thumb) {
+    if (pc < GUEST_WINDOW_START || pc > GUEST_WINDOW_END - 2)
+        return 0;
+    if (thumb) {
+        const uint16_t hw1 = *reinterpret_cast<const uint16_t *>(static_cast<uintptr_t>(pc));
+        const bool wide = (hw1 & 0xE000u) == 0xE000u && (hw1 & 0x1800u) != 0;
+        if (!wide || pc > GUEST_WINDOW_END - 4)
+            return hw1;
+        const uint16_t hw2 = *reinterpret_cast<const uint16_t *>(static_cast<uintptr_t>(pc + 2));
+        return (static_cast<uint32_t>(hw1) << 16) | hw2;
+    }
+    if (pc > GUEST_WINDOW_END - 4)
+        return 0;
+    return *reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(pc));
+}
+
+// Emulates an unaligned LDR PC (Thumb-2 or ARM) that ARMv7 Cortex-A9 tolerated
+// (e.g. a 2-byte-aligned jump table) but ARMv8 AArch32 traps with DFSC 0x21.
+static bool emulate_unaligned_ldr_pc(ThreadExceptionInfo32 *info, ThreadExceptionFrame32 *frame,
+    bool thumb, uint32_t &instruction) {
+    const uint32_t far = info->far;
+    if (far < GUEST_WINDOW_START || far > GUEST_WINDOW_END - 4)
+        return false;
+    instruction = read_guest_instruction(info->pc, thumb);
+
+    bool matched = false;
+    uint32_t *wb_reg = nullptr;
+    uint32_t wb_val = 0;
+
+    if (thumb) {
+        const uint16_t hw1 = static_cast<uint16_t>(instruction >> 16);
+        const uint16_t hw2 = static_cast<uint16_t>(instruction & 0xFFFFu);
+        const unsigned rn = hw1 & 0xFu;
+        if (rn != 15) {
+            if ((hw1 & 0xFFF0u) == 0xF850u && (hw2 & 0xFFC0u) == 0xF000u) {
+                // T2: LDR.W PC, [Rn, Rm, LSL #imm2]
+                matched = true;
+            } else if ((hw1 & 0xFFF0u) == 0xF8D0u && (hw2 & 0xF000u) == 0xF000u) {
+                // T3: LDR.W PC, [Rn, #imm12]
+                matched = true;
+            } else if ((hw1 & 0xFFF0u) == 0xF850u && (hw2 & 0xF800u) == 0xF800u) {
+                // T4: LDR.W PC, [Rn, #+/-imm8] (including pre/post-indexed writeback)
+                const bool p = (hw2 & 0x0400u) != 0;
+                const bool u = (hw2 & 0x0200u) != 0;
+                const bool w = (hw2 & 0x0100u) != 0;
+                if (w || (p && !u)) {
+                    matched = true;
+                    if (w) {
+                        wb_reg = trap_register(info, frame, rn);
+                        if (!wb_reg)
+                            return false;
+                        const uint32_t imm8 = hw2 & 0xFFu;
+                        wb_val = u ? (*wb_reg + imm8) : (*wb_reg - imm8);
+                    }
+                }
+            }
+        }
+    } else if ((instruction >> 28) != 0xFu) {
+        // A1/A2: LDR PC, [Rn, #+/-imm12] or [Rn, +/-Rm, shift] (non-writeback, P=1, W=0)
+        if ((instruction & 0x0D70F000u) == 0x0510F000u
+            && (((instruction & 0x02000000u) == 0) || ((instruction & 0x00000010u) == 0))) {
+            matched = true;
+        }
+    }
+
+    if (!matched)
+        return false;
+
+    // Alignment fault has higher priority than translation fault on ARMv8, so verify
+    // the guest address (and the next page if crossing a mapping boundary) is readable.
+    MemoryInfo mem_info = {};
+    u32 page_info = 0;
+    if (R_FAILED(svcQueryMemory(&mem_info, &page_info, far)) || !(mem_info.perm & Perm_R))
+        return false;
+    if (static_cast<uint64_t>(far) + 4 > mem_info.addr + mem_info.size) {
+        const uint64_t next_page = (static_cast<uint64_t>(far) + 4) & ~0xFFFull;
+        if (R_FAILED(svcQueryMemory(&mem_info, &page_info, next_page)) || !(mem_info.perm & Perm_R))
+            return false;
+    }
+
+    uint32_t target = 0;
+    std::memcpy(&target, reinterpret_cast<const void *>(static_cast<uintptr_t>(far)), sizeof(target));
+    if (wb_reg)
+        *wb_reg = wb_val;
+    info->pc = target & ~1u;
+    info->pstate = (info->pstate & ~(0x20u | 0x0600FC00u)) | ((target & 1u) ? 0x20u : 0u);
+    return true;
+}
+
 extern "C" Result __libnx_exception_handler32(u32 type, ThreadExceptionInfo32 *info, ThreadExceptionFrame32 *frame) {
     // Mesosphère reports an undefined instruction and a trapped coprocessor
     // access from AArch32 as an "instruction abort" too: the syndrome's
@@ -287,6 +378,13 @@ extern "C" Result __libnx_exception_handler32(u32 type, ThreadExceptionInfo32 *i
             info->pc += size;
             return 0;
         }
+    } else if (exception_class == 0x24) {
+        if ((info->esr & (1u << 6)) == 0 && (info->esr & 0x3Fu) == 0x21u
+            && emulate_unaligned_ldr_pc(info, frame, thumb, instruction)) {
+            return 0;
+        }
+        if (instruction == 0)
+            instruction = read_guest_instruction(info->pc, thumb);
     }
 
     // A guest fault: end this run of guest code (native_fault_entry saves the
