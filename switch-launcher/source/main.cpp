@@ -3445,22 +3445,34 @@ static void runSettings(int scr,const char *ctx) {
   std::vector<Opt> options;
   std::string shownBackend;
   std::string shownFgMode;
+  bool shownLsfgOn=false;
+  bool shownMakoScalerOn=false;
   int &sel=s_setSel[g_active==&g_global?0:1][scr];
   auto refreshOptions=[&]{
     const char *backend=iniGet("backend-renderer",DEFAULT_BACKEND);
+    const bool lsfgOn=!strcmp(iniGet("switch-lsfg-enabled","false"),"true");
+    const bool makoScalerOn=!strcmp(iniGet("switch-mako-scaler","false"),"true");
     const char *fgMode=!strcmp(iniGet("switch-lsfg-mode","adaptive"),"fixed")?"fixed":"adaptive";
-    if(!options.empty() && shownBackend==backend && shownFgMode==fgMode) return;
+    if(!options.empty() && shownBackend==backend && shownFgMode==fgMode
+       && shownLsfgOn==lsfgOn && shownMakoScalerOn==makoScalerOn) return;
     const char *selectedKey=sel>=0 && sel<(int)options.size()?options[sel].key:nullptr;
     shownBackend=backend;
     shownFgMode=fgMode;
+    shownLsfgOn=lsfgOn;
+    shownMakoScalerOn=makoScalerOn;
     options.clear();
     for(int i=0;i<source.n;i++){
       const Opt &o=source.opts[i];
       if(g_active!=&g_global && isCpuBoostOption(o)) continue;
       if(o.key && !strcmp(o.key,"switch-gl-thread") &&
          shownBackend!="OpenGL" && shownBackend!="Zink") continue;
+      if(o.key && (!strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
+                   !strcmp(o.key,"switch-lsfg-target-fps") || !strcmp(o.key,"switch-lsfg-flow-scale") ||
+                   !strcmp(o.key,"switch-lsfg-performance") || !strcmp(o.key,"switch-lsfg-fp16") ||
+                   !strcmp(o.key,"switch-lsfg-120hz")) && !shownLsfgOn) continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-multiplier") && shownFgMode!="fixed") continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-target-fps") && shownFgMode=="fixed") continue;
+      if(o.key && !strcmp(o.key,"switch-mako-sharpness") && !shownMakoScalerOn) continue;
       options.push_back(o);
     }
     if(selectedKey) for(int i=0;i<(int)options.size();i++)

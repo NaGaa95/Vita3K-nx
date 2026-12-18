@@ -371,9 +371,9 @@ void pause_overlay::refresh_elements() {
 
 void pause_overlay::update_frame_generation(bool available, bool enabled) {
     auto &entry = m_menu_slots[QUICK_MENU_FRAME_GEN];
-    entry.toggle = available ? std::optional{ enabled } : std::nullopt;
+    entry.toggle = std::nullopt;
     entry.name.fore_color = available ? k_text : k_text_disabled;
-    entry.value.set_text(available ? "" : "Unavailable");
+    entry.value.set_text(!available ? "Unavailable" : enabled ? "On >" : ">");
 }
 
 void pause_overlay::update_virtual_mouse(int mode) {

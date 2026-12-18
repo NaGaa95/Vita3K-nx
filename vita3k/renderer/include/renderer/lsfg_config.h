@@ -18,7 +18,7 @@ namespace renderer::lsfg_config {
 struct RuntimeOptions {
     SwitchLSFGMode mode = SwitchLSFGMode::Adaptive;
     uint32_t multiplier = 2; // 2..4
-    uint32_t target_fps = 0; // 0 = auto display refresh, else 50/60 (or 50/60/90/120 on Switch 2)
+    uint32_t target_fps = 0; // 0 = auto display refresh, else 60 (or 60/90/120 on Switch 2)
 #ifdef __SWITCH2__
     float flow_scale = 0.5f;
 #else
