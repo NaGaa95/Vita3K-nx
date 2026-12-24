@@ -144,7 +144,7 @@ struct DKState : public renderer::State {
     bool surface_sync_clamp_rt = true;
 
     // Zcull cannot follow a depth written by the shader (Switch 1): it is off for those draws, and invalidated after them
-    bool zcull_region_off = false;
+    bool zcull_off = false;
     bool zcull_stale = false;
 
     DKState();

@@ -1293,13 +1293,6 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     dkCmdBufBindVtxAttribState(capture_cmd, pipeline.input.attributes.data(), pipeline.input.attribute_count);
     dkCmdBufBindVtxBufferState(capture_cmd, pipeline.input.buffers.data(), pipeline.input.buffer_count);
     pipeline.words.resize(dkCmdBufEndCaptureCmds(capture_cmd));
-
-#ifndef __SWITCH2__
-    // deko3d writes the destination color factor where the destination alpha factor goes
-    const uint32_t factor = blend.dstAlphaBlendFactor;
-    pipeline.words.push_back(METHOD_BLEND_ALPHA_DST);
-    pipeline.words.push_back((factor & 0x1F) | ((factor & 0x20) ? 0xC000 : 0));
-#endif
 }
 
 const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimitiveType type, bool consider_for_async, MemState &mem) {
@@ -1385,9 +1378,7 @@ void bind_pipeline(DKState &state, const Pipeline &pipeline) {
     const DkShader *shaders[2] = { &pipeline.vertex->handle, pipeline.fragment ? &pipeline.fragment->handle : nullptr };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, pipeline.fragment ? 2 : 1);
 
-    // the library enables every clip distance, even those the shader does not write
-    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, (1U << std::min(pipeline.vertex->clip_distances, 8U)) - 1 };
-    dkCmdBufReplayCmds(cmd, clip_words, 2);
+    dkCmdBufSetClipDistances(cmd, (1U << std::min(pipeline.vertex->clip_distances, 8U)) - 1, 0);
 }
 
 } // namespace renderer::deko3d

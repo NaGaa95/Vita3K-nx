@@ -64,14 +64,8 @@ enum RingIndex : size_t {
     RING_COUNT
 };
 
-// 3D engine methods written directly, as the library sets these two wrong
-constexpr uint32_t METHOD_BLEND_ALPHA_DST = 0x20010786;
-constexpr uint32_t METHOD_USER_CLIP_ENABLE = 0x20010544;
-
 constexpr uint32_t MAX_SUBMISSIONS = 128;
 constexpr uint32_t COMMAND_CHUNK_SIZE = 64 * 1024;
-// dkCmdBufBindVtxBuffers reserves 5 words a buffer and writes 6, past the end of the chunk
-constexpr uint32_t COMMAND_CHUNK_SLACK = 256;
 
 struct Image {
     DkImage handle{};

@@ -277,23 +277,19 @@ static IndexRange index_range_of(const void *indices, size_t count, SceGxmIndexF
 }
 
 #ifndef __SWITCH2__
-// Zcull rejects whole tiles from a coarse depth, which does not follow a depth written by the shader. Its region is
-// turned off for those draws, and invalidated before the next one (0x19, as deko3d does for a new depth target).
+// Zcull rejects whole tiles from a coarse depth, which does not follow a depth written by the shader. It is turned off
+// for those draws, and invalidated before the next one.
 static void set_zcull_for_draw(DKState &state, bool shader_depth) {
-    uint32_t words[2];
-    uint32_t count = 0;
-    if (shader_depth != state.zcull_region_off) {
-        state.zcull_region_off = shader_depth;
-        words[count++] = (4U << 29) | ((shader_depth ? 0x3FU : 0U) << 16) | 0x564U;
+    if (shader_depth != state.zcull_off) {
+        state.zcull_off = shader_depth;
+        dkCmdBufSetZcullEnable(state.cmd, !shader_depth);
     }
     if (!shader_depth && state.zcull_stale) {
         state.zcull_stale = false;
-        words[count++] = (4U << 29) | (0x19U << 16) | 0x4B2U;
+        dkCmdBufBarrier(state.cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
     }
     if (shader_depth)
         state.zcull_stale = true;
-    if (count)
-        dkCmdBufReplayCmds(state.cmd, words, count);
 }
 #endif
 

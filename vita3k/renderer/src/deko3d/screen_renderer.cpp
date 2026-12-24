@@ -513,8 +513,7 @@ void ScreenRenderer::draw(const Shader &fragment_shader, uint32_t slot, uint32_t
 
     const DkShader *const shaders[2] = { &vertex_shader.handle, &fragment_shader.handle };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
-    dkCmdBufReplayCmds(cmd, clip_words, 2);
+    dkCmdBufSetClipDistances(cmd, 0, 0);
 
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, SCREEN_PARAMS_BINDING, params_address, params_size);
     if (fragment_params)

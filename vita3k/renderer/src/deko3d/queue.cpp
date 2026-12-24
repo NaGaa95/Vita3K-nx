@@ -45,7 +45,7 @@ bool DKState::queue_usable() {
 }
 
 bool DKState::add_command_memory(DkCmdBuf list, size_t min_size) {
-    if (min_size > COMMAND_CHUNK_SIZE - COMMAND_CHUNK_SLACK) {
+    if (min_size > COMMAND_CHUNK_SIZE) {
         LOG_CRITICAL("A command of {} bytes does not fit in a chunk of command memory", min_size);
         return false;
     }
@@ -71,7 +71,7 @@ bool DKState::add_command_memory(DkCmdBuf list, size_t min_size) {
 
     const auto [block_index, offset] = free_command_chunks.back();
     free_command_chunks.pop_back();
-    dkCmdBufAddMemory(list, command_blocks[block_index].handle, offset, COMMAND_CHUNK_SIZE - COMMAND_CHUNK_SLACK);
+    dkCmdBufAddMemory(list, command_blocks[block_index].handle, offset, COMMAND_CHUNK_SIZE);
     if (list == pre_cmd) {
         // the old chunk goes with the submission that has its commands
         if (has_pre_chunk)

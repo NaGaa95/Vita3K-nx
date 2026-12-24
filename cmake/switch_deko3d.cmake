@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # For the Deko3D renderer:
-#   deko3d  deko3d, or drako3d on the Switch 2
+#   deko3d  mesa-nx's deko3d, or its drako3d on the Switch 2
 #   uam     the shader compiler (renderer/deko3d/uam_bridge.h), VITA3K_UAM_REVISION is part of the name of the shader caches
 set(VITA3K_DEKO3D_DIR "${CMAKE_SOURCE_DIR}/vita3k/renderer")
 
@@ -46,20 +46,6 @@ if(NINTENDO_SWITCH2)
   target_include_directories(uam PRIVATE "${VITA3K_DEKO3D_DIR}/include")
   target_link_libraries(uam PUBLIC uam2rt::uam2rt)
   set(VITA3K_UAM_REVISION "uam2rt-${uam2rt_VERSION}")
-
-  set(DEKO3D_INCLUDE_DIR "${DEVKITPRO}/libounce/include")
-  set(DEKO3D_LIBRARY "${DEVKITPRO}/libounce/lib/libdrako3d.a")
-  foreach(_drako3d_file "${DEKO3D_INCLUDE_DIR}/drako3d.h" "${DEKO3D_INCLUDE_DIR}/drako3d.hpp" "${DEKO3D_LIBRARY}")
-    if(NOT EXISTS "${_drako3d_file}")
-      message(FATAL_ERROR "drako3d not found: ${_drako3d_file} (install ouncebrew's ounce-devkit)")
-    endif()
-  endforeach()
-  add_library(deko3d INTERFACE)
-  target_include_directories(deko3d BEFORE INTERFACE
-    "${VITA3K_DEKO3D_DIR}/include/renderer/deko3d/switch2")
-  target_include_directories(deko3d INTERFACE "${DEKO3D_INCLUDE_DIR}")
-  target_compile_definitions(deko3d INTERFACE DK_HPP_SUPPORT_VECTOR)
-  target_link_libraries(deko3d INTERFACE "${DEKO3D_LIBRARY}")
 else()
 FetchContent_Declare(vita3k_uam
   GIT_REPOSITORY https://github.com/PalindromicBreadLoaf/uam.git
@@ -429,8 +415,25 @@ add_custom_target(uam_isolate DEPENDS ${_uam_copies})
 add_library(uam INTERFACE)
 add_dependencies(uam uam_isolate)
 target_link_libraries(uam INTERFACE ${_uam_copies})
-
-# devkitPro's library leaks memory, among other bugs
-add_subdirectory("${CMAKE_SOURCE_DIR}/external/deko3d" "${CMAKE_BINARY_DIR}/external/deko3d")
 endif()
+
+if(NINTENDO_SWITCH2)
+  set(_deko3d_console switch2)
+  set(_deko3d_root "${DEVKITPRO}/libounce")
+  set(_deko3d_name drako3d)
+else()
+  set(_deko3d_console switch)
+  set(_deko3d_root "${DEVKITPRO}/libnx")
+  set(_deko3d_name deko3d)
+endif()
+execute_process(COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/install-deko3d-sdk.sh" ${_deko3d_console}
+  COMMAND_ERROR_IS_FATAL ANY)
+add_library(deko3d INTERFACE)
+if(NINTENDO_SWITCH2)
+  target_include_directories(deko3d BEFORE INTERFACE
+    "${VITA3K_DEKO3D_DIR}/include/renderer/deko3d/switch2")
+endif()
+target_include_directories(deko3d INTERFACE "${_deko3d_root}/include")
+target_compile_definitions(deko3d INTERFACE DK_HPP_SUPPORT_VECTOR)
+target_link_libraries(deko3d INTERFACE "${_deko3d_root}/lib/lib${_deko3d_name}.a")
 

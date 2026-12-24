@@ -125,8 +125,7 @@ void DKState::bind_word_copy(const Image &destination, const uint32_t mip, const
 
     const DkShader *const shaders[2] = { &shader_cache.word_copy_vertex.handle, &fragment };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
-    dkCmdBufReplayCmds(cmd, clip_words, 2);
+    dkCmdBufSetClipDistances(cmd, 0, 0);
 }
 
 void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {

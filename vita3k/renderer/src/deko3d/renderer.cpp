@@ -319,31 +319,17 @@ void DKState::cleanup() {
     device = nullptr;
 }
 
-// deko3d lays out images of 6 to 8 block rows with one-gob tiles, but describes them with two-gob tiles
-static DkTileSize pick_tile_size(uint32_t height, uint32_t block_height) {
-    const uint32_t rows = (height + block_height - 1) / block_height;
-    const uint32_t gobs = (rows + rows / 2 + 7) / 8;
-    uint32_t tile = gobs >= 16 ? 4 : gobs >= 8 ? 3
-        : gobs >= 4                            ? 2
-        : gobs >= 2                            ? 1
-                                               : 0;
-    while (tile != 0 && rows <= (8U << (tile - 1)))
-        tile--;
-    return static_cast<DkTileSize>(tile);
-}
-
 bool DKState::create_image(Image &image, DkImageFormat format, uint32_t width, uint32_t height, uint32_t flags, uint32_t mip_levels, bool is_cube, uint32_t array_layers) {
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, device);
     maker.type = is_cube ? DkImageType_Cubemap : array_layers ? DkImageType_2DArray
                                                               : DkImageType_2D;
-    maker.flags = flags | DkImageFlags_CustomTileSize;
+    maker.flags = flags;
     maker.format = format;
     maker.dimensions[0] = width;
     maker.dimensions[1] = height;
     maker.dimensions[2] = is_cube ? 6 : array_layers;
     maker.mipLevels = mip_levels;
-    maker.tileSize = pick_tile_size(height, get_block_height(format));
 
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &maker);
