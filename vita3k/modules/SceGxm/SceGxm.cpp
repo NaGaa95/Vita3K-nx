@@ -2194,8 +2194,9 @@ EXPORT(int, sceGxmBeginScene, SceGxmContext *context, uint32_t flags, const SceG
 
         // Wait for the display queue to be done.
         // If it's offline render, the sync object already has the display queue subject done, so don't worry.
-        renderer::add_command(context->renderer.get(), renderer::CommandOpcode::WaitSyncObject,
-            nullptr, fragmentSyncObject, sync->last_display.load());
+        // The state set since the last scene is in the list already, and is_cmd_ready looks at the first command only.
+        renderer::add_command_first(context->renderer.get(), renderer::CommandOpcode::WaitSyncObject,
+            fragmentSyncObject, sync->last_display.load());
     }
 
     // It's legal to set at client.

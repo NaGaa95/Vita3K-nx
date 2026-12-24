@@ -236,6 +236,7 @@ void OverlayRenderer::ensure_frame_resources(uint32_t frame_count) {
     m_desc_pools.resize(frame_count);
     m_vertex_buffers.resize(frame_count);
     m_staging_garbage.resize(frame_count);
+    m_image_garbage.resize(frame_count);
 
     for (size_t index = previous_size; index < frame_count; ++index) {
         m_desc_pools[index] = device.createDescriptorPool(pool_info);
@@ -433,6 +434,7 @@ void OverlayRenderer::destroy() {
         garbage.clear();
     }
     m_staging_garbage.clear();
+    m_image_garbage.clear();
 
     for (auto &img : m_icon_images)
         img.destroy();
@@ -465,7 +467,8 @@ vk::ImageView OverlayRenderer::upload_font(vk::CommandBuffer cmd, const overlay:
 
     vk::Device device = m_state->device;
 
-    entry.image.destroy();
+    if (entry.image.image)
+        m_image_garbage[m_active_frame_slot].push_back(std::move(entry.image));
 
     vk::ImageCreateInfo image_info{
         .imageType = vk::ImageType::e2D,
@@ -570,7 +573,7 @@ void OverlayRenderer::upload_image(vk::CommandBuffer cmd, const overlay::image_i
         : 1;
 
     if (dst.image && (dst.width != w || dst.height != h || dst.format != fmt)) {
-        dst.destroy();
+        m_image_garbage[m_active_frame_slot].push_back(std::move(dst));
     }
 
     if (!dst.image) {
@@ -777,7 +780,8 @@ void OverlayRenderer::draw_command(vk::CommandBuffer cmd,
 
     auto &vb = m_vertex_buffers[m_active_frame_slot];
     if (!vb.buffer || required > vb.size) {
-        vb.destroy();
+        if (vb.buffer)
+            m_staging_garbage[m_active_frame_slot].push_back(std::move(vb));
         vb = vkutil::Buffer(std::max(required * 2, vk::DeviceSize(256 * 1024)));
         vb.init_buffer(
             vk::BufferUsageFlagBits::eVertexBuffer,
@@ -963,6 +967,7 @@ void OverlayRenderer::prepare(vk::CommandBuffer cmd_buffer,
     for (auto &buf : garbage)
         buf.destroy();
     garbage.clear();
+    m_image_garbage[m_active_frame_slot].clear();
 
     m_state->device.resetDescriptorPool(m_desc_pools[m_active_frame_slot]);
 

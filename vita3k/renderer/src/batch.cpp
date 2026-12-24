@@ -254,6 +254,15 @@ static size_t process_batches_until_display(renderer::State &state, const Featur
         // before the next command, which may wait for the thread that reads
         run_cpu_reads(state);
         state.completions.run(state, mem, false);
+
+        // The guest is stopped, so what the next commands wait for cannot happen: they stay in the queue
+        if (state.paused.load(std::memory_order_relaxed)) {
+            if (duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() >= max_time)
+                return batches_processed;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            continue;
+        }
+
         if (!state.completions.has_thread() && !state.completions.empty()) {
             // nothing else to do, so waiting for the GPU costs nothing
             auto next = state.command_buffer_queue.top(1);

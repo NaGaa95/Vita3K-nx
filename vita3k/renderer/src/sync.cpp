@@ -115,11 +115,8 @@ COMMAND(handle_wait_sync_object) {
     const int32_t wait_micros = renderer.completions.has_thread() ? 2000 : 500;
     while (renderer::wishlist(sync, timestamp, wait_micros) == SyncWaitResult::TimedOut) {
 #ifdef __SWITCH__
-        // Guest threads are suspended while the quick menu is open, so nothing can
-        // signal this object. Give the wait up while paused so the render thread can
-        // draw the menu; the guest resubmits on resume.
-        if (renderer.paused.load(std::memory_order_relaxed)
-            || renderer.render_abort.load(std::memory_order_relaxed))
+        // The list was only taken once the object was ready (is_cmd_ready)
+        if (renderer.render_abort.load(std::memory_order_relaxed))
             break;
 #endif
         run_cpu_reads(renderer);

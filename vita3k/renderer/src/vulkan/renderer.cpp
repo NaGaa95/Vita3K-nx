@@ -1866,13 +1866,16 @@ int VKState::get_supported_filters() {
 }
 
 void VKState::set_screen_filter(const std::string_view &filter) {
+    std::string name(filter);
     if (filter == "FSR" && !support_fsr) {
         LOG_WARN("Trying to enable FSR but the GPU does not support it");
-        renderer::send_single_command(*this, nullptr, renderer::CommandOpcode::SetScreenFilter, false, new std::string());
-        return;
+        name.clear();
     }
 
-    renderer::send_single_command(*this, nullptr, renderer::CommandOpcode::SetScreenFilter, false, new std::string(filter));
+    // A command would wait until a paused game goes on
+    const std::lock_guard<std::mutex> guard(render_tasks_mutex);
+    render_tasks.push_back([this, name = std::move(name)] { screen_renderer.set_filter(name); });
+    render_tasks_pending = true;
 }
 
 #ifdef __SWITCH__

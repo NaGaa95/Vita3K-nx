@@ -165,6 +165,19 @@ bool add_command(Context *ctx, const CommandOpcode opcode, int *status, Args... 
     return true;
 }
 
+// Not from the context's allocator, which counts on its commands being freed in order
+template <typename... Args>
+void add_command_first(Context *ctx, const CommandOpcode opcode, Args... arguments) {
+    Command *const cmd = make_command(generic_command_allocate, generic_command_free, opcode, nullptr, arguments...);
+    if (!cmd)
+        return;
+    cmd->flags = Command::FLAG_FROM_HOST;
+    cmd->next = ctx->command_list.first;
+    ctx->command_list.first = cmd;
+    if (!ctx->command_list.last)
+        ctx->command_list.last = cmd;
+}
+
 template <typename... Args>
 bool add_state_set_command(Context *ctx, const GXMState state, Args... arguments) {
     return add_command(ctx, CommandOpcode::SetState, nullptr, state, arguments...);
