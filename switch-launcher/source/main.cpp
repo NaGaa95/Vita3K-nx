@@ -9,7 +9,6 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <SDL2/SDL_image.h>
-#include <curl/curl.h>
 
 #include <cstdio>
 #include <cstring>
@@ -39,7 +38,6 @@
 #include <utility>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <dirent.h>
 #include <unistd.h>
 
 #include "archivescan.h"
@@ -134,22 +132,16 @@ static std::string trim(const std::string &s) {
 // intentionally discards the old process/argv, so this is the only state carried
 // into the pristine launcher process. Always remove a file we opened: malformed
 // or stale requests must never become a permanent startup action.
-struct FrontendRequest {
-  bool present = false;
-};
 
-static FrontendRequest consumeFrontendRequest() {
-  FrontendRequest request;
+// Left by the emulator before it restarts the program: the library, not the shortcut's game again.
+static bool consumeFrontendRequest() {
   FILE *f = fopen(FRONTEND_REQUEST, "r");
-  if (!f) return request;
-  char magic[64] = {0}, action[32] = {0}, title[64] = {0};
-  bool ok = fgets(magic,sizeof(magic),f) && fgets(action,sizeof(action),f) && fgets(title,sizeof(title),f);
+  if (!f) return false;
+  char magic[64] = {0}, action[32] = {0};
+  const bool read = fgets(magic,sizeof(magic),f) && fgets(action,sizeof(action),f);
   fclose(f);
   remove(FRONTEND_REQUEST);
-  if (!ok || trim(magic)!="VITA3K_FRONTEND_REQUEST_V1") return request;
-  if (trim(action)!="launcher") return request;
-  request.present=true;
-  return request;
+  return read && trim(magic)=="VITA3K_FRONTEND_REQUEST_V1" && trim(action)=="launcher";
 }
 static void ensureStoreIndex(const Store &s){
   if(s.indexedSize==s.kv.size())return;
@@ -728,7 +720,6 @@ static bool g_ttfReady = false;
 static bool g_imgReady = false;
 static bool g_plReady = false;
 static bool g_networkReady = false;
-static bool g_griddbReady = false;
 
 static std::atomic_bool g_storageWorkerCancel{false};
 static std::thread g_storageWorker;
@@ -5662,24 +5653,36 @@ static void downloadAllCovers() {
   toast(message);
 }
 
+#ifndef __SWITCH2__
 // Pick an image for the forwarder icon: the game's Vita icon, its cover, or SteamGridDB icons.
 static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   std::string base = std::string(DATA_DIR) + "/forwarders", tmp = base + "/iconpick";
   mkdir(base.c_str(),0777); mkdir(tmp.c_str(),0777);
-  if(DIR*d=opendir(tmp.c_str())){ struct dirent*e; while((e=readdir(d))) if(e->d_name[0]!='.') remove((tmp+"/"+std::string(e->d_name)).c_str()); closedir(d); }
-  std::vector<std::string> paths; struct stat st;
-  if(!g.iconPath.empty() && stat(g.iconPath.c_str(),&st)==0) paths.push_back(g.iconPath);
-  { std::string cp=coverPath(g); if(stat(cp.c_str(),&st)==0) paths.push_back(cp); }
-  std::string key = storeGet(g_global,"Wrapper/SteamGridDBKey","");
+  std::vector<FolderEntry> previous;
+  ListFolder(tmp,previous);
+  for(const FolderEntry &entry:previous) remove((tmp+"/"+entry.name).c_str());
+  std::vector<std::string> paths;
+  for(const std::string &path:{g.iconPath,coverPath(g)}) if(regularFileExists(path)) paths.push_back(path);
+  const std::string key=steamGridDbKey();
   if(!key.empty()){
-    int nf=0;
-    runCancellableTask("Choose an icon","Fetching icons for "+g.title,
-      [&](const std::atomic_bool &cancel){nf=griddb_fetch_icons(key,g.title,tmp,14,&cancel);});
-    for(int i=0;i<nf;i++){ char p[300]; snprintf(p,sizeof(p),"%s/gicon_%d.png",tmp.c_str(),i); paths.push_back(p); }
+    int result=GRIDDB_OK;
+    long id=strtol(storeGet(g_global,artworkKey(g,"GameId").c_str(),"0"),nullptr,10);
+    std::vector<std::string> icons;
+    const bool finished=runCancellableTask("Choose an icon","Fetching icons from SteamGridDB...",[&](const std::atomic_bool &cancel){
+      if(id<=0){
+        std::vector<GridDbGameResult> matches;
+        result=griddb_search_games(key,g.title,matches,&cancel);
+        if(result==GRIDDB_OK) id=matches.front().id;
+      }
+      if(result==GRIDDB_OK) result=griddb_fetch_icons(key,id,tmp,14,icons,&cancel);
+    });
+    paths.insert(paths.end(),icons.begin(),icons.end());
+    if(finished&&result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND) toastStatic(gridDbErrorText(result));
   }
   if(paths.empty()){ toastStatic("No icon found - add a SteamGridDB key or download a cover first"); return false; }
-  int n=(int)paths.size(); std::vector<SDL_Texture*> tex(n,nullptr);
-  for(int i=0;i<n;i++) tex[i]=IMG_LoadTexture(g_ren,paths[i].c_str());
+  const int n=(int)paths.size();
+  std::vector<SDL_Texture*> tex(n,nullptr);
+  for(int i=0;i<n;i++) tex[i]=takeTexture(ui::HomeMenuIcon(paths[i]));
   const int cols=std::max(1,std::min(n,g_launcherPortrait?3:5)),rows=(n+cols-1)/cols;
   const SDL_FRect area{ui::Margin(),ui::TOP+8,SW-ui::Margin()*2,pageBottom()-ui::TOP-8};
   const float gap=24,cell=std::max(72.f,std::min({200.f,(area.w-(cols-1)*gap)/cols,(area.h-(rows-1)*gap)/rows}));
@@ -5726,24 +5729,13 @@ static bool pickIcon(Game &g, char *outPath, size_t outSize) {
 // name on the right (auto-filled, A edits), and a Create button. Author and
 // version are preserved from the launcher's bundled NACP.
 static void forwarderWizard(Game &g) {
-#ifdef __SWITCH2__
-  // Installing a forwarder needs ns, ncm and spl, which kaiHEN does not provide (forwarder.cpp).
-  modalMessage("Shortcut unavailable", { g.title, "", uiText("HOME menu shortcuts are not available on the Switch 2.") });
-  return;
-#endif
   char name[256]; snprintf(name,sizeof(name),"%s",g.title.c_str());
   char icon[300]={0};
-  // Same candidates and the same rule the library grid uses: take the first
-  // image that actually decodes, not merely the first that exists. A cover that
-  // is present but unreadable would otherwise reach the icon converter.
-  for(const std::string &candidate:coverCandidatePaths(g)){
-    if(SDL_Surface *probe=IMG_Load(candidate.c_str())){
-      SDL_FreeSurface(probe);
-      snprintf(icon,sizeof(icon),"%s",candidate.c_str());
-      break;
-    }
+  SDL_Texture *iconTex=nullptr;
+  for(const std::string &candidate:coverCandidatePaths(g)) if((iconTex=takeTexture(ui::HomeMenuIcon(candidate)))){
+    snprintf(icon,sizeof(icon),"%s",candidate.c_str());
+    break;
   }
-  SDL_Texture *iconTex = icon[0] ? IMG_LoadTexture(g_ren, icon) : nullptr;
 
   const SDL_FRect iconPanel{ui::Margin(),ui::TOP,g_launcherPortrait?SW-ui::Margin()*2:300,300};
   const SDL_FRect content=contentPanel(iconPanel);
@@ -5766,17 +5758,14 @@ static void forwarderWizard(Game &g) {
   auto edit=[&](const char *hdr, char *buf, size_t sz){ char b[256]; if(promptText(hdr, buf, b, sizeof(b)) && b[0]) snprintf(buf,sz,"%.*s",(int)sz-1,b); };
   auto build=[&](){
     if(!icon[0]){ toastStatic("Pick an icon first"); return; }
-    drawStatus(uiText("Creating HOME shortcut"),g.title);
-    drawLauncherMark();
-    presentUi();
-    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-    char err[256]={0}; bool ok=forwarder_create(g.key,name,icon,err,sizeof(err));
-    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    char err[256]={0};
+    bool ok=false;
+    runBusyTask("Creating HOME shortcut",g.title,[&]{ ok=forwarder_create(g.key,name,icon,err,sizeof(err)); });
     if(ok){ toastStatic("HOME shortcut installed"); done=true; }
-    else modalMessage("Shortcut failed", { err[0]?err:uiText("Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
+    else modalMessage("Shortcut failed", { uiText(err[0]?err:"Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
   };
   auto activate=[&](){
-    if(sel==0){ char p[300]; if(pickIcon(g,p,sizeof(p))){ snprintf(icon,sizeof(icon),"%s",p); if(iconTex)SDL_DestroyTexture(iconTex); iconTex=IMG_LoadTexture(g_ren,icon); } beginScreenFx(); }
+    if(sel==0){ char p[300]; if(pickIcon(g,p,sizeof(p))){ snprintf(icon,sizeof(icon),"%s",p); if(iconTex)SDL_DestroyTexture(iconTex); iconTex=takeTexture(ui::HomeMenuIcon(icon)); } beginScreenFx(); }
     else if(sel==1) edit("Shortcut name", name, sizeof(name));
     else build();
   };
@@ -5809,6 +5798,11 @@ static void forwarderWizard(Game &g) {
   }
   if(iconTex) SDL_DestroyTexture(iconTex);
 }
+#else
+static void forwarderWizard(Game &game) {
+  modalMessage("Shortcut unavailable",{game.title,"",uiText("HOME menu shortcuts are not available on the Switch 2.")});
+}
+#endif
 
 // The picture of a game's card: its background, or else its cover out of focus.
 static ui::Card gameCard(Game &game){
@@ -6620,9 +6614,7 @@ static void cleanupLauncher() {
   if (g_ttfReady) TTF_Quit();
   if (g_sdlReady) SDL_Quit();
   g_imgReady=g_ttfReady=g_sdlReady=false;
-  if (g_griddbReady) griddb_global_exit();
-  g_griddbReady=false;
-  if(g_networkReady){ curl_global_cleanup(); socketExit(); }
+  if (g_networkReady) griddb_global_exit();
   g_networkReady=false;
   if (g_romfsReady) romfsExit();
   g_romfsReady=false;
@@ -6646,46 +6638,34 @@ static int startupFailure(const char *message) {
   return 0;
 }
 
+#ifndef __SWITCH2__
 static bool isAppletMode(){
-#ifdef __SWITCH2__
-  return false; // (its only use is offering a HOME forwarder)
-#else
   const AppletType type=appletGetAppletType();
   return type!=AppletType_Application&&type!=AppletType_SystemApplication;
-#endif
 }
 
 static void runAppletInstaller(){
-  enum class State{Ready,Installing,Installed,Failed};
-  State state=State::Ready;std::string error,workerError;bool workerOk=false;
-  std::atomic_bool complete{false};std::thread worker;
-  auto finishWorker=[&]{if(worker.joinable())worker.join();};
-  auto install=[&]{
-    if(state==State::Installing)return;
-    finishWorker();complete.store(false,std::memory_order_release);error.clear();state=State::Installing;
-    worker=std::thread([&]{char message[512]{};workerOk=forwarder_create_launcher("romfs:/logo.png",message,sizeof(message));
-      workerError=workerOk?std::string{}:(message[0]?message:"Unknown installation error");
-      complete.store(true,std::memory_order_release);
-      wakeUi();});
+  enum class State{Ready,Installed,Failed};
+  State state=State::Ready;
+  std::string error;
+  const auto install=[&]{
+    char message[512]{};
+    bool installed=false;
+    runBusyTask("Installing HOME Menu shortcut...","Please wait while the shortcut is committed safely.",
+                [&]{ installed=forwarder_create_launcher("romfs:/logo.png",message,sizeof(message)); });
+    error=uiText(message[0]?message:"Unknown installation error");
+    state=installed?State::Installed:State::Failed;
   };
   beginScreenFx();
   const SDL_FRect box=ui::PopupRect(ui::PopupWidth(900),g_launcherPortrait?500:430);
   const SDL_FRect button{box.x+60,box.y+box.h-64-44,box.w-120,64};
   while(beginUiFrame()){
-    if(complete.exchange(false,std::memory_order_acq_rel)){finishWorker();error=std::move(workerError);state=workerOk?State::Installed:State::Failed;}
     SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;
       const bool touched=touchFeed(event,&x,&y)==TOUCH_TAP&&ui::Contains(button,(float)x,(float)y);
       const bool confirm=touched||(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CONFIRM);
-      if(state==State::Installing)continue;
-      if(confirm&&state==State::Installed){finishWorker();return;}
+      if(confirm&&state==State::Installed) return;
       if(confirm)install();
-      else if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL){finishWorker();return;}
-    }
-    if(state==State::Installing){
-      drawStatus(uiText("Installing HOME Menu shortcut..."),uiText("Please wait while the shortcut is committed safely."));
-      drawLauncherMark();
-      presentUi();waitForNextFrame();
-      continue;
+      else if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL) return;
     }
     const bool installed=state==State::Installed,failed=state==State::Failed;
     clearUiBackground();
@@ -6706,8 +6686,8 @@ static void runAppletInstaller(){
     else drawFooterHints({{"A",failed?"Try again":"Install"},{"B","Exit"}});
     drawFadeIn();presentUi();waitForNextFrame();
   }
-  finishWorker();
 }
+#endif
 
 // Closed from the HOME Menu, a program ends where it is, with settings that aren't saved yet. With the lock, appletMainLoop()
 // says so and the console waits for main() to return.
@@ -6727,19 +6707,27 @@ int main(int argc, char **argv){
 #ifdef __SWITCH2__
   nx2DisplayInit();
 #endif
-  std::string positionalForwarderArgument,directGameArgument;
-  if(argc>=2&&argv[1]&&argv[1][0]&&argv[1][0]!='-')
-    positionalForwarderArgument=argv[1];
-  for(int index=1;index+1<argc;index++) if(!strcmp(argv[index],"-g")){
-    directGameArgument=argv[index+1];
-    break;
-  }
-  g_directForwarderBoot=!positionalForwarderArgument.empty()||!directGameArgument.empty();
-
-  // Remember where this launcher was actually launched from, so HOME forwarders chainload the
-  // real launcher location instead of a hardcoded path.
+  // The core names this launcher without quotes: a path with spaces arrives in pieces.
   extern std::string g_forwarderSelfPath;
-  if(argc>=1 && argv[0] && argv[0][0]) g_forwarderSelfPath=argv[0];
+  g_forwarderSelfPath=argc?argv[0]:"";
+  int next=1;
+  struct stat self{};
+  if(stat(g_forwarderSelfPath.c_str(),&self)!=0){
+    std::string joined=g_forwarderSelfPath;
+    for(int index=1;index<argc;index++){
+      joined+=std::string(" ")+argv[index];
+      if(stat(joined.c_str(),&self)!=0) continue;
+      g_forwarderSelfPath=joined;
+      next=index+1;
+      break;
+    }
+  }
+  std::string directGameArgument;   // from a HOME shortcut: -g and a title ID, or a path
+  if(next<argc&&argv[next][0]&&argv[next][0]!='-') directGameArgument=argv[next];
+  for(int index=next;index+1<argc;index++) if(!strcmp(argv[index],"-g")){ directGameArgument=argv[index+1]; break; }
+  if(consumeFrontendRequest()) directGameArgument.clear();
+  g_directForwarderBoot=!directGameArgument.empty();
+
   g_launcherNroPath=LauncherUpdate_ResolveLauncherPath(g_forwarderSelfPath);
   std::string updateRecoveryError;
   const bool updateRecoveryOk=LauncherUpdate_RecoverInstallation(g_launcherNroPath,updateRecoveryError);
@@ -6752,14 +6740,9 @@ int main(int argc, char **argv){
   LauncherLocalization::SetLanguage(storeGet(g_global,"Wrapper/Language","system"));
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"linear");
-  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER|SDL_INIT_AUDIO)!=0){ return startupFailure("SDL initialization failed."); }
+  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0) return startupFailure("SDL initialization failed.");
   g_sdlReady=true;
-  // Opening audio before applet focus can stall audren and hang SDL_CloseAudioDevice.
-  for(int i=0;i<200&&appletGetFocusState()!=AppletFocusState_InFocus;i++){
-    if(!appletMainLoop())break;
-    svcSleepThread(10000000ULL);
-  }
-  uiAudioInit();
+  if(!g_directForwarderBoot) uiAudioInit();
   if(TTF_Init()!=0) return startupFailure("Font initialization failed.");
   g_ttfReady=true;
   const int imageFlags=IMG_INIT_PNG|IMG_INIT_JPG;
@@ -6788,24 +6771,27 @@ int main(int argc, char **argv){
   g_outputW=SW;g_outputH=SH;
   if(!configureLauncherOrientation(0)) return startupFailure("Could not configure the launcher display.");
   ui::Init(g_ren);
-  { SDL_Surface *ls=IMG_Load("romfs:/logo.png"); if(ls){ g_logo=SDL_CreateTextureFromSurface(g_ren,ls); SDL_FreeSurface(ls); } }
-  makeFlags();   // region-flag badges (rendered once, reused per game)
+  g_logo=takeTexture(ui::LoadPicture("romfs:/logo.png"));
+  makeFlags();
 
   for(int i=0;i<SDL_NumJoysticks();i++) if(SDL_IsGameController(i)){ openController(i); break; }
 
   if(R_FAILED(plInitialize(PlServiceType_User))) return startupFailure("System font service initialization failed.");
   g_plReady=true;
   if(!loadUiFonts()) return startupFailure("Could not load the system font.");
+#ifndef __SWITCH2__
   if(isAppletMode()){
-    applyLauncherAppearance();runAppletInstaller();cleanupLauncher();return 0;
+    applyLauncherAppearance();
+    runAppletInstaller();
+    cleanupLauncher();
+    return 0;
   }
-  if(R_SUCCEEDED(socketInitializeDefault())){
-    if(curl_global_init(CURL_GLOBAL_ALL)==CURLE_OK) g_networkReady=true;
-    else socketExit();
+#endif
+  if(!g_directForwarderBoot){
+    g_networkReady=griddb_global_init();
+    Vita3KLauncher::Storage::SetUsbStatusCallback(storageStatusWake,nullptr);
+    LauncherUpdate_SetWakeCallback(storageStatusWake,nullptr);
   }
-  g_griddbReady=g_networkReady&&griddb_global_init();
-  Vita3KLauncher::Storage::SetUsbStatusCallback(storageStatusWake,nullptr);
-  LauncherUpdate_SetWakeCallback(storageStatusWake,nullptr);
 
   // First-launch bootstrap: create and validate the SD folder skeleton.
   const char *directories[]={
@@ -6816,8 +6802,10 @@ int main(int argc, char **argv){
   for(const char *directory:directories)
     if(!ensureDirectory(directory)) return startupFailure("Could not create the Vita3K data directories.");
   shareLsfgDll();
-  compatdb_load(CACHE_DIR);
-  cleanInstallFolder();
+  if(!g_directForwarderBoot){
+    compatdb_load(CACHE_DIR);
+    cleanInstallFolder();
+  }
 
   storeLoad(g_titles, TITLES_INI);
   storeLoad(g_recent, RECENT_INI);
@@ -6892,24 +6880,15 @@ int main(int argc, char **argv){
   LauncherLocalization::SetLanguage(storeGet(g_global,"Wrapper/Language","system"));
   applyLauncherAppearance();
   uiAudioSetEnabled(strcmp(storeGet(g_global,"Wrapper/UiSounds","true"),"false")!=0);
-  FrontendRequest frontendRequest=consumeFrontendRequest();
-  if(frontendRequest.present){
-    positionalForwarderArgument.clear();
-    directGameArgument.clear();
-    g_directForwarderBoot=false;
-  }
-  std::string directGameKey;
-  if(!directGameArgument.empty()) directGameKey=forwarderTitleId(directGameArgument);
-  else if(!positionalForwarderArgument.empty()) directGameKey=forwarderTitleId(positionalForwarderArgument);
-  const bool directGameRequested=!directGameArgument.empty()||!positionalForwarderArgument.empty();
-  if(directGameRequested&&directGameKey.empty()){
+  const std::string directGameKey=g_directForwarderBoot?forwarderTitleId(directGameArgument):std::string{};
+  if(g_directForwarderBoot&&directGameKey.empty()){
     modalMessageStatic("Game not found",{
       "The shortcut does not point to an installed Vita title.",
       "Reinstall the game or recreate the HOME shortcut."});
     cleanupLauncher();
     return 1;
   }
-  if(!directGameRequested){
+  if(!g_directForwarderBoot){
     startCoverDecodeWorker();
     startStorageWorker();
   }
@@ -6920,7 +6899,7 @@ int main(int argc, char **argv){
     storeSave(g_global,LAUNCHER_INI);
   }
   loadLibraryOrganization();
-  if(!directGameRequested) startGameScan();
+  if(!g_directForwarderBoot) startGameScan();
 
   int sel=0;
   bool keepLibrarySelection=false;
@@ -6933,7 +6912,7 @@ int main(int argc, char **argv){
     launch=true;
     running=false;
   }
-  if(!launch&&g_griddbReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
+  if(!launch&&g_networkReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
     LauncherUpdate_StartCheck(installedReleaseTag());
 
 #ifndef __SWITCH2__

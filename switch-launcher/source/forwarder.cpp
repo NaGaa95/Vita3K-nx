@@ -1,8 +1,8 @@
 #include "forwarder.h"
+#include "ui_image.h"
 #include "forwarder_structs.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <cctype>
 #include <cerrno>
@@ -11,13 +11,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <switch.h>
 #include <SDL2/SDL.h>
-#include <SDL2/SDL_image.h>
 #include <turbojpeg.h>
 
 #ifndef VITA3K_NX_VERSION
@@ -27,9 +25,7 @@
 std::string g_forwarderSelfPath;
 
 #ifdef __SWITCH2__
-// The Switch 2 (kaiHEN) has no HOME menu forwarders: installing one needs ns, ncm
-// and spl, which kaiHEN does not provide, and kaiHEN starts homebrew only from
-// its loader. Both entry points refuse with a message.
+// (kaiHEN gives homebrew no ns, ncm or spl)
 namespace {
 bool forwarder_refuse(char *err, std::size_t errSize)
 {
@@ -649,23 +645,14 @@ bool patch_npdm(std::vector<u8> &npdm, u64 tid)
     acid.program_id_min = tid;
     acid.program_id_max = tid;
 
-    // Kernel flags, four-core form: cpu ids 0..3 and a thread-priority ceiling
-    // of 63, which is core 3's preemption priority (cores 0..2 use 59). Both
-    // halves are required - granting the core without the ceiling leaves core 3
-    // unable to preempt, which is what starves system services there. Written
-    // here as well as in the manifest so a shortcut is correct even if the
-    // prebuilt hbl.npdm in romfs was produced from an older one. The low nibble
-    // marks the capability and npdm_patch_kc restores it.
+    // All four cores, and priorities down to 63, which core 3 needs for its preemption. (Also when hbl.npdm is an older one.)
     constexpr u32 kernel_flags_four_core = ((((3u << 8) | 0u) << 6 | 28u) << 6 | 63u) << 4;
     static_assert((kernel_flags_four_core | 0x7) == 0x030073F7);
     if (!npdm_patch_kc(npdm, static_cast<u32>(aciKacOffset), aci0.kac_size, 3, kernel_flags_four_core) ||
         !npdm_patch_kc(npdm, static_cast<u32>(acidKacOffset), acid.kac_size, 3, kernel_flags_four_core))
         return false;
 
-    // Atmosphere 1.8+ requires bit 19 in both KAC sections. If the version cannot
-    // be read we must not guess: a shortcut built with the wrong capability set
-    // installs cleanly and then crashes the console when it is launched, so fail
-    // the install here instead.
+    // Atmosphere 1.8 and newer need bit 19. With the wrong one the shortcut crashes: none is made if the version is unknown.
     u64 raw_ver = 0;
     Result spl_rc = splInitialize();
     if (R_SUCCEEDED(spl_rc)) {
@@ -759,34 +746,19 @@ bool readFile(const std::string &path, std::vector<u8> &out)
 
 bool makeNacpIcon(const std::string &src, std::vector<u8> &out)
 {
-    SDL_Surface *img = IMG_Load(src.c_str());
-    if (!img) return false;
-
-    // SDL cannot scale and convert from 32-bit to 24-bit in the same blit.
-    SDL_Surface *src32 = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
-    SDL_FreeSurface(img);
-    if (!src32) return false;
-
-    SDL_Surface *rgba = SDL_CreateRGBSurfaceWithFormat(0, 256, 256, 32, SDL_PIXELFORMAT_RGBA32);
-    if (!rgba) { SDL_FreeSurface(src32); return false; }
-    // Composite transparent icons onto the HOME menu's black background.
-    SDL_FillRect(rgba, nullptr, SDL_MapRGBA(rgba->format, 0, 0, 0, 255));
-    SDL_SetSurfaceBlendMode(src32, SDL_BLENDMODE_BLEND);
-    SDL_Rect d{0, 0, 256, 256};
-    const bool blitted = SDL_BlitScaled(src32, nullptr, rgba, &d) == 0;
-    SDL_FreeSurface(src32);
-    if (!blitted) { SDL_FreeSurface(rgba); return false; }
+    SDL_Surface *rgb = ui::HomeMenuIcon(src);
+    if (!rgb) return false;
 
     tjhandle tj = tjInitCompress();
-    if (!tj) { SDL_FreeSurface(rgba); return false; }
+    if (!tj) { SDL_FreeSurface(rgb); return false; }
     unsigned char *jpg = nullptr; unsigned long jpgSize = 0;
-    int rc = tjCompress2(tj, (unsigned char *)rgba->pixels, 256, rgba->pitch, 256, TJPF_RGBA,
+    int rc = tjCompress2(tj, (unsigned char *)rgb->pixels, 256, rgb->pitch, 256, TJPF_RGB,
                          &jpg, &jpgSize, TJSAMP_420, 90, 0);
     bool ok = (rc == 0) && jpgSize > 0 && jpgSize < 0x20000;
     if (ok) { out.assign(jpg, jpg + jpgSize); }
     if (jpg) tjFree(jpg);
     tjDestroy(tj);
-    SDL_FreeSurface(rgba);
+    SDL_FreeSurface(rgb);
     return ok;
 }
 
@@ -838,7 +810,6 @@ bool validateForwarderConfig(const std::string &path)
     const auto second = std::find(first + 1, data.end(), '\0');
     return second != data.end() && second == data.end() - 1 && second != first + 1;
 }
-
 
 std::string resolveLauncherPath()
 {
