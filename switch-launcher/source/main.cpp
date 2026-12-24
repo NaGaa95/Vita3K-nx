@@ -2706,7 +2706,9 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"backend-renderer","Display backend","Chooses the Switch renderer. " DEKO3D_NAME " uses the console's native graphics library and is often the fastest. Vulkan (NVK) can help with games that have graphics issues. Both support LSFG and FSR. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
   {"switch-gl-thread","Graphics","Runs OpenGL commands on a Mesa worker thread. Applies on next game launch."},
   {"resolution-multiplier","Graphics","Scales the Vita render resolution. Higher values sharpen the image but increase GPU and memory cost."},
+#ifdef __SWITCH2__
   {"memory-mapping","Compatibility","Selects how Vulkan sees Vita GPU memory. External host maps the Vita's own memory straight to the GPU (fastest, default). Double buffer keeps a checked copy instead. Disabled turns mapping off entirely, which some games need."},
+#endif
   {"high-accuracy","Compatibility","Uses more accurate GPU behavior for games that render incorrectly, at a possible performance cost."},
   {"force-full-precision","Compatibility","Uses full precision for Vulkan shader inputs and outputs, and the Vita's limit for very bright values. It may fix rendering errors, such as the black bike in MotoGP 14, at a performance cost."},
   {"screen-filter","Graphics","Chooses the final image scaling filter. Nearest is sharp, Bilinear is inexpensive, and advanced filters cost more GPU time."},
@@ -2715,10 +2717,14 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"v-sync","Graphics","Synchronizes presentation to the display refresh to avoid visible tearing. On drivers that expose only FIFO presentation this remains enabled by the driver."},
   {"anisotropic-filtering","Graphics","Improves texture clarity at oblique angles. Higher levels use additional GPU bandwidth."},
   {"disable-surface-sync","Performance","Skips expensive surface synchronization. The Switch default favors performance, but a game with missing or stale graphics may need it enabled."},
+#ifdef __SWITCH2__
   {"texture-cache","Performance","Caches decoded and uploaded textures. Disabling is intended only for graphics troubleshooting."},
+#endif
   {"async-pipeline-compilation","Performance","Compiles Vulkan pipelines asynchronously to reduce stalls. Newly encountered effects can appear briefly after compilation."},
   {"show-compile-shaders","Interface","Shows Vita3K's shader compilation indicator while new graphics pipelines are prepared."},
+#ifdef __SWITCH2__
   {"shader-cache","Performance","Reuses compiled shaders between sessions to reduce later stutter. Clearing a broken cache is available from the game menu."},
+#endif
   {"spirv-shader","Graphics","Uses SPIR-V directly on OpenGL and Zink instead of converting shaders to GLSL."},
   {"import-textures","Modding","Loads replacement textures from Vita3K's texture import directory."},
   {"export-textures","Modding","Dumps textures used by the game for replacement or inspection. This increases SD-card I/O."},
@@ -2817,11 +2823,9 @@ static void showHelpCard(const char *section,const char *title,const char *kind,
 static void showOptionHelp(const char *section,const Opt &option,const char *scope){
   char value[128];optValue(option,value,sizeof(value));
   const SettingHelpEntry *help=settingHelpFor(option);
-  const char *kind=help?help->kind:(option.type==OT_STATUS?"Required component":"Settings category");
+  const char *kind=help?help->kind:"Settings category";
   const std::string description=help?help->text:
-    (option.type==OT_STATUS
-      ?"Place Lossless.dll in sdmc:/config/lsfg/. The proprietary DLL is never bundled with Vita3K."
-      :"Opens this Vita3K settings category.");
+    "Opens this Vita3K settings category.";
   showHelpCard(section,option.label,kind,description,
                option.type==OT_SUBMENU?nullptr:value,scope);
 }
@@ -4448,11 +4452,7 @@ static void launcherSettingsScreen() {
       } else if(input.kind==RowInput::Button&&input.value==BTN_X){
         if(onOption) showOptionHelp("Launcher",S_launcher[sel],"Launcher setting");
         else showHelpCard("Launcher","Check for Updates","Launcher updates",
-#ifdef __SWITCH2__
-          "Checks NaGaa95/Vita3K-nx releases, displays their notes, verifies the exact Vita3K-NX2.nro asset (the Switch 2 build), and replaces this launcher transactionally.",nullptr,"Launcher action");
-#else
-          "Checks NaGaa95/Vita3K-nx releases, displays their notes, verifies the exact Vita3K.nro asset, and replaces this launcher transactionally.",nullptr,"Launcher action");
-#endif
+          "Checks the Vita3K-nx releases on GitHub, shows their notes, and replaces this launcher once the download is verified.",nullptr,"Launcher action");
       } else if(input.kind==RowInput::Button&&input.value==BTN_Y&&onOption&&resetOption(S_launcher[sel])){
         applyChange();
         toastStatic("Setting reset to default");
@@ -6854,8 +6854,6 @@ int main(int argc, char **argv){
     if(rotation<0||rotation>3){storeSet(g_global,"Wrapper/LauncherRotation","0");changed=true;}
     if(changed) storeSave(g_global,LAUNCHER_INI);
   }
-  if(LauncherLocalization::FindLanguage(storeGet(g_global,"Wrapper/Language","system"))<0)
-    storeSet(g_global,"Wrapper/Language","system");
   LauncherLocalization::SetLanguage(storeGet(g_global,"Wrapper/Language","system"));
   applyLauncherAppearance();
   uiAudioSetEnabled(strcmp(storeGet(g_global,"Wrapper/UiSounds","true"),"false")!=0);
@@ -6907,10 +6905,9 @@ int main(int argc, char **argv){
   if(!launch && !firmware_is_installed() && strcmp(storeGet(g_global,"Wrapper/FwPromptShown","0"),"1")!=0){
     storeSet(g_global,"Wrapper/FwPromptShown","1"); storeSave(g_global,LAUNCHER_INI);   // nag only once
     if(confirmBoxStatic("PS Vita firmware not installed", {
-          "Vita games need the PS Vita firmware installed for",
-          "fonts, video playback and system dialogs to work.",
+          "Vita games need the PS Vita firmware for fonts, videos and system dialogs.",
           "",
-          "Set it up now?  (downloads ~350 MB)" })){
+          "Set it up now? About 350 MB are downloaded." })){
       firmwareSetupFlow();
       if(g_pendingInstall) running=false;   // download done -> skip the grid, chainload Vita3K --install
     }
