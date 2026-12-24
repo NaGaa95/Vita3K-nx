@@ -1,250 +1,87 @@
-/* firmware.cpp -- PS Vita firmware presence check + downloader. See firmware.h.
- * Mirrors griddb.cpp's libcurl usage (libnx TLS backend, console CA store).
- * curl + sockets are owned by the launcher for its full lifetime, exactly as
- * the updater, SMB importer, and griddb_fetch_cover rely on -- so no re-init. */
 #include "firmware.h"
+#include "file_ops.h"
 
-#include <switch.h>          // armGetSystemTick / armTicksToNs for download-speed timing
+#include <switch.h>
 #include <curl/curl.h>
+
+#include <algorithm>
 #include <array>
-#include <cerrno>
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <limits>
-#include <string>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#ifdef __SWITCH__
+
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
-#endif
+#include <unistd.h>
 
 #ifndef VITA3K_NX_VERSION
 #error "VITA3K_NX_VERSION must come from switch-launcher/version.mk"
 #endif
 
-// All under sdmc:/switch/vita3k/ (matches main.cpp's DATA_DIR layout).
-static const char *FW_INSTALL_DIR = "sdmc:/switch/vita3k/install";
+static const char *FW_INSTALL_DIR = "sdmc:/switch/vita3k/install/";
 static const char *FW_VITA_DIR    = "sdmc:/switch/vita3k/vita";
 
-// The three PUP filenames written to install/ (single source of truth, shared by
-// the download table below and the local-file presence check). Order: pre-install,
-// firmware, system data/font -- distinct names so the emulator installs all three.
+// (the installer takes every .PUP file of install/)
 const char *const FIRMWARE_PUP_NAMES[3] = {
   "PSP2UPDAT_preinst.PUP", "PSVUPDAT.PUP", "PSP2UPDAT_font.PUP"
 };
 
-// --- presence check ---------------------------------------------------------
-// true if `dir` exists and holds at least one regular file; when `ext` is set
-// (e.g. ".suprx"), only files with that extension count.
-static bool dirHasFiles(const std::string &dir, const char *ext) {
-  DIR *d = opendir(dir.c_str());
-  if (!d) return false;
-  bool found = false;
-  struct dirent *e;
-  while ((e = readdir(d))) {
-    if (e->d_name[0] == '.') continue;
-    if (ext) {
-      const char *dot = strrchr(e->d_name, '.');
-      if (!dot || strcasecmp(dot, ext) != 0) continue;
-    }
-    struct stat info{};
-    const std::string path = dir + "/" + e->d_name;
-    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
-    found = true;
-    break;
-  }
-  closedir(d);
-  return found;
-}
-
-bool firmware_is_installed(void) {
-  // Fonts extract to sa0/data/font/pvf; the system modules to vs0/sys/external.
-  const std::string fontDir = std::string(FW_VITA_DIR) + "/sa0/data/font/pvf";
-  const std::string extDir  = std::string(FW_VITA_DIR) + "/vs0/sys/external";
-  return dirHasFiles(fontDir, nullptr) && dirHasFiles(extDir, ".suprx");
-}
-
-// --- download with per-file progress ---------------------------------------
 static constexpr std::uint64_t MIN_PUP_BYTES = 1ULL * 1024 * 1024;
 static constexpr std::uint64_t MAX_PUP_BYTES = 512ULL * 1024 * 1024;
 
-struct Prog {
-  void (*cb)(int, int, int, const char *, double, long long, long long);
-  int idx, total, lastPct;
-  const char *label;
-  std::uint64_t expectedBytes;
-  u64 lastTick;         // armGetSystemTick() at the last speed sample (0 = uninitialised)
-  long long lastBytes;  // dlnow at the last speed sample
-  double mbps;          // most recently computed download speed (MB/s)
+struct PupFile {
+  const char *url;
+  std::uint64_t size;
+  const char *sha256;
+};
+static const PupFile PUP_FILES[3] = {
+  {"http://dus01.psp2.update.playstation.net/update/psp2/image/2022_0209/pre_efd1ef6c1cc2fe92e72e9e783e421237/PSP2UPDAT.PUP?dest=us",
+   128798720, "339d1439eb329cfbd1a936f0a1563458e0555ef52975486b2844e24b6049e33e"},
+  {"http://dus01.psv.update.playstation.net/update/psv/image/2022_0209/rel_f2c7b12fe85496ec88a0391b514d6e3b/PSVUPDAT.PUP",
+   133834240, "6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf"},
+  {"http://dus01.psp2.update.playstation.net/update/psp2/image/2022_0209/sd_59dcf059d3328fb67be7e51f8aa33418/PSP2UPDAT.PUP?dest=us",
+   56778752, "c3c03fc7363dd573d90e5157629bf11551f434b283cc898d9ffc71dd716b791c"},
 };
 
-struct FileSink {
-  FILE *file;
-  std::uint64_t maximum;
-  std::uint64_t written;
-  bool failed;
-  Sha256Context hash;
-};
-
-// curl progress hook: fire on every whole-percent change AND ~twice a second so
-// the on-screen speed/size readout stays smooth without spamming the UI. Speed is
-// bytes-since-last-sample / elapsed, timed with libnx's monotonic system tick
-// (armGetSystemTick/armTicksToNs) -- no wall clock. Returning 0 keeps the transfer.
-static int xfer_cb(void *p, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
-  Prog *pr = (Prog *)p;
-  if (dlnow < 0 || static_cast<std::uint64_t>(dlnow) > pr->expectedBytes ||
-      (dltotal > 0 && static_cast<std::uint64_t>(dltotal) != pr->expectedBytes))
-    return 1;
-  int pct = (dltotal > 0) ? (int)(dlnow * 100 / dltotal) : 0;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-
-  const u64 now = armGetSystemTick();
-  if (pr->lastTick == 0) { pr->lastTick = now; pr->lastBytes = (long long)dlnow; }
-  const double dsec = (double)armTicksToNs(now - pr->lastTick) / 1.0e9;
-  const bool sample = dsec >= 0.5;      // recompute speed ~2x/sec
-  if (sample) {
-    pr->mbps = (dsec > 0.0) ? ((double)((long long)dlnow - pr->lastBytes) / dsec) / (1024.0 * 1024.0) : 0.0;
-    if (pr->mbps < 0.0) pr->mbps = 0.0; // guard against any counter reset
-    pr->lastTick = now;
-    pr->lastBytes = (long long)dlnow;
-  }
-  if (pct != pr->lastPct || sample) {
-    pr->lastPct = pct;
-    if (pr->cb) pr->cb(pr->idx, pr->total, pct, pr->label, pr->mbps, (long long)dlnow, (long long)dltotal);
-  }
-  return 0;
+static bool hasFiles(const std::string &folder, const std::string &ending) {
+  std::vector<FolderEntry> entries;
+  ListFolder(folder, entries);
+  return std::any_of(entries.begin(), entries.end(), [&](const FolderEntry &entry) {
+    return entry.file && entry.name[0] != '.' && entry.name.size() >= ending.size() &&
+           !strcasecmp(entry.name.c_str() + entry.name.size() - ending.size(), ending.c_str());
+  });
 }
 
-static size_t write_file_cb(void *ptr, size_t sz, size_t n, void *userp) {
-  FileSink *sink = static_cast<FileSink *>(userp);
-  if (sz != 0 && n > std::numeric_limits<size_t>::max() / sz) {
-    sink->failed = true;
-    return 0;
-  }
-  const size_t bytes = sz * n;
-  if (sink->written > sink->maximum || bytes > sink->maximum - sink->written) {
-    sink->failed = true;
-    return 0;
-  }
-  const size_t written = fwrite(ptr, 1, bytes, sink->file);
-  if (written != 0) {
-    sha256ContextUpdate(&sink->hash, ptr, written);
-    sink->written += written;
-  }
-  if (written != bytes) sink->failed = true;
-  return written;
+bool firmware_is_installed() {
+  return hasFiles(std::string(FW_VITA_DIR) + "/sa0/data/font/pvf", "") &&
+         hasFiles(std::string(FW_VITA_DIR) + "/vs0/sys/external", ".suprx");
 }
 
-static int hexDigit(char character) {
-  if (character >= '0' && character <= '9') return character - '0';
-  if (character >= 'a' && character <= 'f') return character - 'a' + 10;
-  if (character >= 'A' && character <= 'F') return character - 'A' + 10;
-  return -1;
-}
-
-static bool parseSha256(const char *text, std::array<u8, SHA256_HASH_SIZE> &hash) {
-  if (!text || strlen(text) != SHA256_HASH_SIZE * 2) return false;
-  for (size_t index = 0; index < hash.size(); ++index) {
-    const int high = hexDigit(text[index * 2]);
-    const int low = hexDigit(text[index * 2 + 1]);
-    if (high < 0 || low < 0) return false;
-    hash[index] = static_cast<u8>((high << 4) | low);
-  }
-  return true;
-}
-
-// A finished file must be a real SCE updater and stay within broad, sane PUP
-// bounds. Network downloads additionally require their exact trusted size and
-// SHA-256 pin; local imports remain compatible with other official versions.
+// (any official version can be installed from a file)
 static bool looksLikePup(const std::string &path) {
+  FILE *file = fopen(path.c_str(), "rb");
+  if (!file) return false;
   struct stat info{};
-  if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-      static_cast<std::uint64_t>(info.st_size) < MIN_PUP_BYTES ||
-      static_cast<std::uint64_t>(info.st_size) > MAX_PUP_BYTES)
-    return false;
-  FILE *f = fopen(path.c_str(), "rb");
-  if (!f) return false;
-  char magic[5] = {0};
-  size_t rd = fread(magic, 1, sizeof(magic), f);
-  const bool failed = ferror(f) != 0;
-  fclose(f);
-  bool sceuf = (rd == sizeof(magic) && memcmp(magic, "SCEUF", 5) == 0);
-  return !failed && sceuf;
+  char magic[5]{};
+  const bool pup = fstat(fileno(file), &info) == 0 && static_cast<std::uint64_t>(info.st_size) >= MIN_PUP_BYTES &&
+                   static_cast<std::uint64_t>(info.st_size) <= MAX_PUP_BYTES &&
+                   fread(magic, 1, sizeof(magic), file) == sizeof(magic) && !memcmp(magic, "SCEUF", 5);
+  fclose(file);
+  return pup;
 }
 
-static bool regularOrMissing(const std::string &path, bool &exists) {
-  struct stat info{};
-  if (stat(path.c_str(), &info) == 0) {
-    exists = true;
-    return S_ISREG(info.st_mode);
-  }
-  exists = false;
-  return errno == ENOENT;
+bool firmware_local_files_present(std::vector<std::string> *missing) {
+  missing->clear();
+  for (const char *name : FIRMWARE_PUP_NAMES)
+    if (!looksLikePup(std::string(FW_INSTALL_DIR) + name)) missing->push_back(name);
+  return missing->empty();
 }
 
-static bool activateDownloadedPup(const std::string &temporary, const std::string &destination,
-                                  std::uint64_t expectedBytes) {
-  const std::string backup = destination + ".old";
-  bool currentExists = false, backupExists = false;
-  if (!regularOrMissing(destination, currentExists) || !regularOrMissing(backup, backupExists))
-    return false;
-  if (!currentExists && backupExists) {
-    if (rename(backup.c_str(), destination.c_str()) != 0 ||
-        R_FAILED(fsdevCommitDevice("sdmc")))
-      return false;
-    currentExists = true;
-    backupExists = false;
-  }
-  if (currentExists && backupExists) {
-    if (remove(backup.c_str()) != 0 || R_FAILED(fsdevCommitDevice("sdmc")))
-      return false;
-    backupExists = false;
-  }
-  const bool hadCurrent = currentExists;
-  const auto restoreBackup = [&](bool removeCurrent) {
-    const bool removed = !removeCurrent || remove(destination.c_str()) == 0 || errno == ENOENT;
-    const bool restored = !hadCurrent || (removed && rename(backup.c_str(), destination.c_str()) == 0);
-    const bool committed = R_SUCCEEDED(fsdevCommitDevice("sdmc"));
-    return removed && restored && committed;
-  };
-  if (hadCurrent) {
-    if (rename(destination.c_str(), backup.c_str()) != 0 ||
-        R_FAILED(fsdevCommitDevice("sdmc"))) {
-      (void)restoreBackup(false);
-      return false;
-    }
-  }
-  if (rename(temporary.c_str(), destination.c_str()) != 0) {
-    (void)restoreBackup(false);
-    return false;
-  }
-  if (R_FAILED(fsdevCommitDevice("sdmc"))) {
-    (void)restoreBackup(true);
-    return false;
-  }
-  struct stat activated{};
-  if (stat(destination.c_str(), &activated) != 0 || !S_ISREG(activated.st_mode) ||
-      activated.st_size < 0 || static_cast<std::uint64_t>(activated.st_size) != expectedBytes ||
-      !looksLikePup(destination)) {
-    (void)restoreBackup(true);
-    return false;
-  }
-  if (hadCurrent && (remove(backup.c_str()) != 0 ||
-      R_FAILED(fsdevCommitDevice("sdmc"))))
-    return false;
-  return true;
-}
-
-#ifdef __SWITCH__
-// When the console's DNS blocks Sony's update hosts (90DNS, Pi-hole...), resolve them through public DNS for curl
-// (CURLOPT_RESOLVE); the pinned PUP size and SHA-256 still guard the data.
+// When the console's DNS blocks Sony's update hosts (90DNS, Pi-hole...), they are resolved by public DNS. The size and
+// the hash of the files are known.
 static std::string firmware_url_host(const std::string &url) {
   size_t start = url.find("://");
   start = start == std::string::npos ? 0 : start + 3;
@@ -361,41 +198,59 @@ static std::string firmware_dns_bypass(const std::string &url) {
   }
   return {};
 }
-#endif
 
-// GET `url` -> `destPath`. Streams to <destPath>.part and renames on success so a
-// partial/aborted transfer never looks like a complete PUP.
-static bool http_download_file(const std::string &url, const std::string &destPath,
-                               std::uint64_t expectedBytes, const char *expectedSha256,
-                               Prog *pr) {
-  if (expectedBytes < MIN_PUP_BYTES || expectedBytes > MAX_PUP_BYTES) return false;
-  std::array<u8, SHA256_HASH_SIZE> expectedHash{};
-  if (!parseSha256(expectedSha256, expectedHash)) return false;
-  const std::string tmp = destPath + ".part";
-  remove(tmp.c_str());
-  FILE *f = fopen(tmp.c_str(), "wb");
-  if (!f) return false;
-  // Combine curl's small chunks into larger SD writes.
-  setvbuf(f, nullptr, _IOFBF, 256 * 1024);
-  FileSink sink{f, expectedBytes, 0, false, {}};
-  sha256ContextCreate(&sink.hash);
+struct PupDownload {
+  FILE *file;
+  std::uint64_t size;
+  FirmwareProgress &progress;
+  std::uint64_t written = 0;   // and hashed
+  Sha256Context hash{};
+  bool failed = false;   // to be written, or more than there should be
+
+  void Restart() {
+    fseek(file, 0, SEEK_SET);
+    sha256ContextCreate(&hash);
+    progress.done = written = 0;
+  }
+  void Hash(const void *data, size_t bytes) {
+    sha256ContextUpdate(&hash, data, bytes);
+    progress.done = written += bytes;
+  }
+};
+
+static size_t write_pup(void *data, size_t size, size_t count, void *user) {
+  PupDownload &download = *static_cast<PupDownload *>(user);
+  const size_t bytes = size * count;
+  if (bytes > download.size - download.written || fwrite(data, 1, bytes, download.file) != bytes) {
+    download.failed = true;
+    return 0;
+  }
+  download.Hash(data, bytes);
+  return bytes;
+}
+
+static int pup_progress(void *user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  return static_cast<FirmwareProgress *>(user)->cancel ? 1 : 0;
+}
+
+enum class Attempt { Complete, Interrupted, Failed };
+
+// One attempt to get the rest of the file.
+static Attempt fetchRest(const char *url, PupDownload &download) {
   CURL *c = curl_easy_init();
-  if (!c) { fclose(f); remove(tmp.c_str()); return false; }
-#ifdef __SWITCH__
+  if (!c) return Attempt::Failed;
   struct curl_slist *resolve = nullptr;
   const std::string bypass = firmware_dns_bypass(url);
   if (!bypass.empty()) {
     resolve = curl_slist_append(nullptr, bypass.c_str());
     curl_easy_setopt(c, CURLOPT_RESOLVE, resolve);
   }
-#endif
-  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_file_cb);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+  curl_easy_setopt(c, CURLOPT_URL, url);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_pup);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &download);
   curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 128L * 1024);
-  // Sony serves these immutable blobs directly over HTTP; its CDN certificate
-  // does not match these legacy hostnames. Redirects are disabled and every byte
-  // is protected by an exact trusted size + SHA-256 content pin below.
+  curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(download.written));
+  // (Sony's certificates don't fit these old host names)
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
 #if LIBCURL_VERSION_NUM >= 0x075500
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http");
@@ -403,81 +258,98 @@ static bool http_download_file(const std::string &url, const std::string &destPa
   curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP);
 #endif
   curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
-  curl_easy_setopt(c, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(expectedBytes));
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-  curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_cb);
-  curl_easy_setopt(c, CURLOPT_XFERINFODATA, pr);
+  curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, pup_progress);
+  curl_easy_setopt(c, CURLOPT_XFERINFODATA, &download.progress);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 30L);
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);   // <1 KB/s ...
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);      // ... for 45 s -> give up (dead link)
+  curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
   curl_easy_setopt(c, CURLOPT_USERAGENT, "Vita3K-nx/" VITA3K_NX_VERSION);
-  // No CURLOPT_TIMEOUT: the firmware PUPs are large (hundreds of MB total).
-  CURLcode rc = curl_easy_perform(c);
+  const CURLcode result = curl_easy_perform(c);
   long code = 0;
   curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
   curl_easy_cleanup(c);
-#ifdef __SWITCH__
-  if (resolve) curl_slist_free_all(resolve);
-#endif
-  std::array<u8, SHA256_HASH_SIZE> actualHash{};
-  sha256ContextGetHash(&sink.hash, actualHash.data());
-  bool ok = (rc == CURLE_OK) && (code >= 200 && code < 300) && !sink.failed &&
-            sink.written == expectedBytes && actualHash == expectedHash;
-  if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = false;
-  if (fclose(f) != 0) ok = false;
-  if (ok && R_FAILED(fsdevCommitDevice("sdmc"))) ok = false;
-  if (ok && !looksLikePup(tmp)) ok = false;
-  if (!ok) { remove(tmp.c_str()); return false; }
-  if (!activateDownloadedPup(tmp, destPath, expectedBytes)) { remove(tmp.c_str()); return false; }
-  return true;
+  curl_slist_free_all(resolve);
+
+  if (result == CURLE_OK && !download.failed && download.written == download.size) return Attempt::Complete;
+  if (download.failed || download.progress.cancel) return Attempt::Failed;
+  if (result == CURLE_RANGE_ERROR || code == 416) {
+    // (the server only gives the whole file)
+    download.Restart();
+    return Attempt::Interrupted;
+  }
+  return result == CURLE_HTTP_RETURNED_ERROR && code < 500 ? Attempt::Failed : Attempt::Interrupted;
 }
 
-int firmware_download_all(void (*progress)(int idx, int total, int pct, const char *label,
-                                           double mbps, long long dlnow, long long dltotal)) {
-  mkdir(FW_INSTALL_DIR, 0777);
-  struct FwItem {
-    const char *url;
-    const char *name;
-    const char *label;
-    std::uint64_t size;
-    const char *sha256;
-  };
-  // Distinct destination names so the emulator installs all three (it installs
-  // every .pup found in install/, keyed by filename). Names come from the shared
-  // FIRMWARE_PUP_NAMES so the local-install check looks for the exact same files.
-  static const FwItem items[] = {
-    { "http://dus01.psp2.update.playstation.net/update/psp2/image/2022_0209/pre_efd1ef6c1cc2fe92e72e9e783e421237/PSP2UPDAT.PUP?dest=us",
-      FIRMWARE_PUP_NAMES[0], "pre-install firmware", 128798720,
-      "339d1439eb329cfbd1a936f0a1563458e0555ef52975486b2844e24b6049e33e" },
-    { "http://dus01.psv.update.playstation.net/update/psv/image/2022_0209/rel_f2c7b12fe85496ec88a0391b514d6e3b/PSVUPDAT.PUP",
-      FIRMWARE_PUP_NAMES[1], "firmware", 133834240,
-      "6ef6dc8da6db026f28647713e473486d770087a605c52a8d751bfca7478386cf" },
-    { "http://dus01.psp2.update.playstation.net/update/psp2/image/2022_0209/sd_59dcf059d3328fb67be7e51f8aa33418/PSP2UPDAT.PUP?dest=us",
-      FIRMWARE_PUP_NAMES[2], "firmware system data / font", 56778752,
-      "c3c03fc7363dd573d90e5157629bf11551f434b283cc898d9ffc71dd716b791c" },
-  };
-  const int total = (int)(sizeof(items) / sizeof(items[0]));
-  for (int i = 0; i < total; i++) {
-    Prog pr = { progress, i + 1, total, -1, items[i].label, items[i].size, 0, 0, 0.0 };
-    if (progress) progress(i + 1, total, 0, items[i].label, 0.0, 0, 0);   // show the file starting
-    const std::string dest = std::string(FW_INSTALL_DIR) + "/" + items[i].name;
-    if (!http_download_file(items[i].url, dest, items[i].size, items[i].sha256, &pr))
-      return i + 1;   // non-zero: the 1-based index of the file that failed
-  }
-  return 0;
+static bool hashMatches(PupDownload &download, const char *sha256) {
+  std::array<u8, SHA256_HASH_SIZE> hash{};
+  sha256ContextGetHash(&download.hash, hash.data());
+  char text[SHA256_HASH_SIZE * 2 + 1];
+  for (size_t index = 0; index < hash.size(); ++index) snprintf(text + index * 2, 3, "%02x", hash[index]);
+  return !strcmp(text, sha256);
 }
 
-// Local-install support: verify the three PUPs are already sitting in install/
-// (a user with no network can copy them there manually). Reuses looksLikePup so a
-// truncated/wrong file is rejected exactly like a bad download.
-bool firmware_local_files_present(std::vector<std::string> *missing) {
-  if (missing) missing->clear();
-  bool all = true;
-  for (int i = 0; i < 3; i++) {
-    const std::string path = std::string(FW_INSTALL_DIR) + "/" + FIRMWARE_PUP_NAMES[i];
-    struct stat st;
-    const bool ok = (stat(path.c_str(), &st) == 0) && S_ISREG(st.st_mode) && looksLikePup(path);
-    if (!ok) { all = false; if (missing) missing->push_back(FIRMWARE_PUP_NAMES[i]); }
+// Reads what the file has already. False when it is not the beginning of the wanted one, or it was cancelled.
+static bool hashExisting(PupDownload &download) {
+  std::vector<char> piece(1024 * 1024);
+  while (!download.progress.cancel) {
+    const size_t count = fread(piece.data(), 1, piece.size(), download.file);
+    if (!count) return !ferror(download.file);
+    if (count > download.size - download.written) return false;
+    download.Hash(piece.data(), count);
   }
-  return all;
+  return false;
+}
+
+static bool complete(const std::string &path, const PupFile &pup, FirmwareProgress &progress) {
+  struct stat info{};
+  if (stat(path.c_str(), &info) != 0 || static_cast<std::uint64_t>(info.st_size) != pup.size) return false;
+  FILE *file = fopen(path.c_str(), "rb");
+  if (!file) return false;
+  setvbuf(file, nullptr, _IONBF, 0);
+  PupDownload existing{file, pup.size, progress};
+  existing.Restart();
+  const bool whole = hashExisting(existing) && existing.written == pup.size && hashMatches(existing, pup.sha256);
+  fclose(file);
+  return whole;
+}
+
+const char *firmware_download(FirmwareProgress &progress) {
+  constexpr int MAXIMUM_ATTEMPTS = 8;   // in a row that bring nothing
+  static const char *const failures[3] = {"Could not download the pre-install firmware.", "Could not download the system firmware.",
+                                          "Could not download the firmware system data."};
+  for (int index = 0; index < 3; ++index) {
+    const PupFile &pup = PUP_FILES[index];
+    const std::string path = std::string(FW_INSTALL_DIR) + FIRMWARE_PUP_NAMES[index], partial = path + ".part";
+    progress.done = 0;
+    progress.total = pup.size;
+    progress.file = index;
+    if (complete(path, pup, progress)) continue;
+
+    FILE *file = fopen(partial.c_str(), "r+b");
+    if (!file) file = fopen(partial.c_str(), "w+b");
+    if (!file) return "The destination could not be written. Check its free space.";
+    setvbuf(file, nullptr, _IOFBF, 1024 * 1024);
+    PupDownload download{file, pup.size, progress};
+    download.Restart();
+    if (!hashExisting(download)) download.Restart();
+    fseek(file, 0, SEEK_CUR);   // (between reading and writing)
+    Attempt attempt = download.written == pup.size ? Attempt::Complete : Attempt::Interrupted;
+    for (int inVain = 0; attempt == Attempt::Interrupted && inVain < MAXIMUM_ATTEMPTS && !progress.cancel;) {
+      const std::uint64_t before = download.written;
+      attempt = fetchRest(pup.url, download);
+      inVain = download.written > before ? 1 : inVain + 1;
+      for (int tenths = attempt == Attempt::Interrupted ? inVain * 10 : 0; tenths > 0 && !progress.cancel; --tenths)
+        svcSleepThread(100'000'000);
+    }
+    const bool saved = fflush(file) == 0 && fsync(fileno(file)) == 0 && !download.failed;
+    fclose(file);
+    const bool whole = attempt == Attempt::Complete && saved && hashMatches(download, pup.sha256);
+    if (whole && RenameOver(partial, path)) continue;
+    // (what an interrupted download has is kept for the next try)
+    if (attempt != Attempt::Interrupted || progress.cancel) remove(partial.c_str());
+    return saved && !whole ? failures[index] : "The destination could not be written. Check its free space.";
+  }
+  return nullptr;
 }

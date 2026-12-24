@@ -1440,7 +1440,7 @@ void run_install(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &target = 
                     const std::string ext = lower(it->path().extension().string());
                     if (leaf == "work.bin" || ext == ".rif") {
                         license_beside = true;
-                        break;
+                        licenses.push_back(it->path());
                     }
                 }
                 if (!license_beside

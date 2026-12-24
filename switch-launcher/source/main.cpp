@@ -24,6 +24,7 @@
 #include <array>
 #include <climits>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -46,6 +47,7 @@
 #include "griddb.h"
 #include "tinyxml2.h"
 #include "forwarder.h"
+#include "file_ops.h"
 #include "firmware.h"
 #include "modules.h"
 #include "launcher_update.h"
@@ -154,7 +156,7 @@ static void ensureStoreIndex(const Store &s){
   s.indexedSize=s.kv.size();
 }
 static void invalidateStoreIndex(Store &s){s.index.clear();s.indexedSize=SIZE_MAX;}
-static const char *storeGet(Store &s, const char *key, const char *def) {
+static const char *storeGet(const Store &s, const char *key, const char *def) {
   ensureStoreIndex(s);const auto found=s.index.find(key);
   return found==s.index.end()?def:s.kv[found->second].v.c_str();
 }
@@ -186,6 +188,7 @@ static void storeLoad(Store &s, const char *path) {
   if (!f) return;
   // Whole-line reads: the module picker stores a comma-joined list that can run
   // past any fixed buffer, and a split line would corrupt the store.
+  setvbuf(f, nullptr, _IOFBF, 64 * 1024);
   std::string line;
   for (;;) {
     const int c = fgetc(f);
@@ -315,9 +318,10 @@ static bool writeAtomicText(const std::string &path, const std::string &text) {
   return true;
 }
 
+static constexpr std::string_view STORE_HEADER = "# Vita3K launcher\n";
 static bool storeSave(Store &s, const char *path) {
   mkdir(DATA_DIR, 0777);
-  std::string text = "# Vita3K launcher\n";
+  std::string text(STORE_HEADER);
   for (auto &e : s.kv) text += e.k + " = " + e.v + "\n";
   return writeAtomicText(path, text);
 }
@@ -1144,7 +1148,6 @@ static void clearUiBackground(){
 
 static void downloadAllCovers();
 static void downloadCompatibilityDatabase();
-static void rmrf(const std::string &path);
 static bool ensureDirectory(const char *path);
 static const char *tr(const char *text){return LauncherLocalization::Translate(text?text:"").data();}
 static std::string uiText(const char *text);
@@ -1195,7 +1198,6 @@ static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int
 static void beginScreenFx();
 static void drawFadeIn();
 static void firmwareSetupFlow();
-static void drawSetupProgress(int pct,const char *msg,const char *detail=nullptr,bool cancellable=false);
 static void runUpdateScreen();
 static std::string installedReleaseTag();
 static std::string launcherUpdateStatusText();
@@ -1623,22 +1625,22 @@ static constexpr size_t COVER_CACHE_LIMIT = 64;
 static Store g_recent;   // recent.ini: game key -> last-played sequence number
 static const char *RECENT_INI = "sdmc:/switch/vita3k/recent.ini";
 
-static std::string lowerLibraryText(std::string value){
-  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)std::tolower(c);});
+static std::string foldedKey(std::string value){
+  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)tolower(c);});
   return value;
 }
 
 static void rebuildVisibleGames(){
   g_visibleGames.clear();
-  const std::string query=lowerLibraryText(g_searchQuery);
+  const std::string query=foldedKey(g_searchQuery);
   for(Game &game:g_games){
     bool allowed=g_libraryFilter==0 ||
       (g_libraryFilter==1&&g_favoriteGames.find(game.key)!=g_favoriteGames.end());
     if(g_libraryFilter>=2){const size_t index=(size_t)(g_libraryFilter-2);
       allowed=index<g_collections.size()&&
         g_collections[index].members.find(game.key)!=g_collections[index].members.end();}
-    if(allowed&&!query.empty())allowed=lowerLibraryText(game.title).find(query)!=std::string::npos||
-      lowerLibraryText(game.title_id).find(query)!=std::string::npos;
+    if(allowed&&!query.empty())allowed=foldedKey(game.title).find(query)!=std::string::npos||
+      foldedKey(game.title_id).find(query)!=std::string::npos;
     if(g_libraryView==LibraryView::Recent&&game.played<=0)allowed=false;
     if(g_libraryView==LibraryView::Favorites&&!g_favoriteGames.count(game.key))allowed=false;
     if(allowed)g_visibleGames.push_back(&game);
@@ -1911,6 +1913,9 @@ static void manageCollections(){
           saveLibraryOrganization();
         } else if(input.value==BTN_Y&&confirmBox("Delete collection?",{collection.name,"",uiText("Games and files are not deleted.")},"Delete")){
           g_collections.erase(g_collections.begin()+sel-1);
+          if(g_libraryFilter==sel+1) g_libraryFilter=0;
+          else if(g_libraryFilter>sel+1) g_libraryFilter--;
+          rebuildVisibleGames();
           sel=std::min(sel,(int)g_collections.size());
           saveLibraryOrganization();
         }
@@ -2035,7 +2040,6 @@ static std::string sfoString(const std::string &path, const char *want) {
 }
 // Scanning never touches SDL objects or the mutable stores off the main thread.
 // Results are published progressively and wake the event-driven UI.
-static constexpr Uint32 LIBRARY_READY_EVENT = SDL_USEREVENT + 1;
 struct LibraryScanState {
   std::atomic<bool> cancel{false};
   std::atomic<bool> complete{true};
@@ -2043,7 +2047,6 @@ struct LibraryScanState {
   std::deque<Game> ready;
   std::thread worker;
   bool cacheDirty=false;
-  bool firstBatch=true;
   bool finalized=true;
   size_t unsortedPublished=0;
 };
@@ -2054,100 +2057,115 @@ static std::string metadataCacheKey(const std::string &tid,const char *field){
 }
 
 static void stopGameScan(){
-  g_libraryScan.cancel.store(true,std::memory_order_release);
+  g_libraryScan.cancel=true;
   if(g_libraryScan.worker.joinable())g_libraryScan.worker.join();
   std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-  g_libraryScan.ready.clear();g_libraryScan.complete.store(true,std::memory_order_release);
+  g_libraryScan.ready.clear();g_libraryScan.complete=true;
+}
+
+// 1 American, 2 European, 3 Japanese, as the flags. 0: Asian, or not from a card or the store.
+static int regionOf(const std::string &titleId){
+  if(titleId.size()<4||titleId.compare(0,3,"PCS")) return 0;
+  switch(titleId[3]){
+    case 'A': case 'E': return 1;
+    case 'B': case 'F': return 2;
+    case 'C': case 'G': return 3;
+  }
+  return 0;
+}
+
+// The names of a folder's files that are larger than least bytes, in lower case.
+static std::unordered_set<std::string> listFileNames(const char *folder,uint64_t least){
+  std::vector<FolderEntry> entries;
+  ListFolder(folder,entries);
+  std::unordered_set<std::string> names;
+  for(const FolderEntry &entry:entries) if(entry.file&&entry.size>least) names.insert(foldedKey(entry.name));
+  return names;
+}
+
+static void scanGames(const Store &metadata,const Store &titles,const Store &recent){
+  const auto profiles=listFileNames(GAMECFG_DIR,STORE_HEADER.size()),covers=listFileNames(COVERS_DIR,0);
+  std::vector<FolderEntry> entries;
+  ListFolder(APP_DIR,entries,&g_libraryScan.cancel);
+  for(const FolderEntry &entry:entries){
+    if(g_libraryScan.cancel) break;
+    if(!entry.folder||entry.name[0]=='.') continue;
+    Game game;
+    game.key=game.title_id=entry.name;
+    game.path=std::string(APP_DIR)+"/"+game.title_id;
+    const std::string sfo=game.path+"/sce_sys/param.sfo";
+    struct stat info{};
+    if(stat(sfo.c_str(),&info)!=0||!S_ISREG(info.st_mode)) continue;
+    game.iconPath=game.path+"/sce_sys/icon0.png";
+    game.region=regionOf(game.title_id);
+    game.metadataSize=(long long)info.st_size;
+    game.metadataModified=(long long)info.st_mtime;
+    if(atoll(storeGet(metadata,metadataCacheKey(game.title_id,"Size").c_str(),"-1"))==game.metadataSize&&
+       atoll(storeGet(metadata,metadataCacheKey(game.title_id,"Modified").c_str(),"-1"))==game.metadataModified)
+      game.metadataTitle=storeGet(metadata,metadataCacheKey(game.title_id,"Title").c_str(),"");
+    if(game.metadataTitle.empty()){
+      game.metadataTitle=sfoString(sfo,"TITLE");
+      if(game.metadataTitle.empty()) game.metadataTitle=sfoString(sfo,"STITLE");
+      std::replace(game.metadataTitle.begin(),game.metadataTitle.end(),'\n',' ');
+      game.metadataChanged=true;
+    }
+    game.title=storeGet(titles,game.key.c_str(),game.metadataTitle.empty()?game.title_id.c_str():game.metadataTitle.c_str());
+    game.played=atoll(storeGet(recent,game.key.c_str(),"0"));
+    game.hasCfg=profiles.count(foldedKey(game.key+".ini"))!=0;
+    game.hasCover=covers.count(foldedKey(game.key+".png"))!=0;
+    std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
+    g_libraryScan.ready.push_back(std::move(game));
+    if(g_libraryScan.ready.size()==1||g_libraryScan.ready.size()%8==0) wakeUi();
+  }
+  g_libraryScan.complete=true;
+  wakeUi();
 }
 
 static void startGameScan(){
   stopGameScan();
   cancelQueuedCoverDecodes();
-  for(Game &game:g_games)releaseGameArtwork(game);
+  for(Game &game:g_games) releaseGameArtwork(game);
   g_games.clear();g_visibleGames.clear();g_coverUseSerial=0;
-  g_libraryScan.cancel.store(false,std::memory_order_release);
-  g_libraryScan.complete.store(false,std::memory_order_release);
-  g_libraryScan.cacheDirty=false;g_libraryScan.firstBatch=true;g_libraryScan.finalized=false;g_libraryScan.unsortedPublished=0;
-  Store globalSnapshot=g_global,titlesSnapshot=g_titles,recentSnapshot=g_recent;
-  g_libraryScan.worker=std::thread([globalSnapshot,titlesSnapshot,recentSnapshot]() mutable {
-    DIR *directory=opendir(APP_DIR);
-    if(directory){
-      struct dirent *entry=nullptr;
-      while(!g_libraryScan.cancel.load(std::memory_order_acquire)&&(entry=readdir(directory))){
-        if(entry->d_name[0]=='.')continue;
-        Game game;game.title_id=entry->d_name;game.key=game.title_id;
-        game.path=std::string(APP_DIR)+"/"+game.title_id;
-        const std::string sfo=game.path+"/sce_sys/param.sfo";
-        struct stat sfoStat{};if(stat(sfo.c_str(),&sfoStat)!=0||!S_ISREG(sfoStat.st_mode))continue;
-        game.iconPath=game.path+"/sce_sys/icon0.png";
-        game.metadataSize=(long long)sfoStat.st_size;game.metadataModified=(long long)sfoStat.st_mtime;
-        const std::string sizeKey=metadataCacheKey(game.title_id,"Size");
-        const std::string timeKey=metadataCacheKey(game.title_id,"Modified");
-        const std::string titleKey=metadataCacheKey(game.title_id,"Title");
-        const bool cacheValid=atoll(storeGet(globalSnapshot,sizeKey.c_str(),"-1"))==game.metadataSize&&
-          atoll(storeGet(globalSnapshot,timeKey.c_str(),"-1"))==game.metadataModified;
-        if(cacheValid)game.metadataTitle=storeGet(globalSnapshot,titleKey.c_str(),"");
-        if(game.metadataTitle.empty()){
-          game.metadataTitle=sfoString(sfo,"TITLE");
-          if(game.metadataTitle.empty())game.metadataTitle=sfoString(sfo,"STITLE");
-          game.metadataChanged=true;
-        }
-        game.title=game.metadataTitle.empty()?game.title_id:game.metadataTitle;
-        const char *custom=storeGet(titlesSnapshot,game.key.c_str(),"");
-        if(*custom)game.title=custom;
-        std::replace(game.title.begin(),game.title.end(),'\n',' ');
-        game.played=atoll(storeGet(recentSnapshot,game.key.c_str(),"0"));
-        struct stat pathStat{};
-        game.hasCfg=stat((std::string(GAMECFG_DIR)+"/"+game.key+".ini").c_str(),&pathStat)==0;
-        game.hasCover=regularFileExists(std::string(COVERS_DIR)+"/"+game.key+".png");
-        {
-          std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-          g_libraryScan.ready.push_back(std::move(game));
-        }
-        SDL_Event wake{};wake.type=LIBRARY_READY_EVENT;SDL_PushEvent(&wake);
-      }
-      closedir(directory);
-    }
-    g_libraryScan.complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=LIBRARY_READY_EVENT;SDL_PushEvent(&wake);
-  });
+  g_libraryScan.cancel=g_libraryScan.complete=false;
+  g_libraryScan.cacheDirty=g_libraryScan.finalized=false;
+  g_libraryScan.unsortedPublished=0;
+  g_libraryScan.worker=std::thread([metadata=g_global,titles=g_titles,recent=g_recent]{ scanGames(metadata,titles,recent); });
 }
 
-static bool pumpGameScan(){
-  if(g_libraryScan.finalized)return true;
-  std::deque<Game> batch;
-  const size_t limit=2;
-  {
-    std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-    while(!g_libraryScan.ready.empty()&&batch.size()<limit){batch.push_back(std::move(g_libraryScan.ready.front()));g_libraryScan.ready.pop_front();}
-  }
-  if(!batch.empty()){
-    const size_t published=batch.size();
-    g_libraryScan.firstBatch=false;
-    while(!batch.empty()){
-      Game game=std::move(batch.front());batch.pop_front();
-      if(game.metadataChanged){
-        const std::string sizeKey=metadataCacheKey(game.title_id,"Size"),timeKey=metadataCacheKey(game.title_id,"Modified"),titleKey=metadataCacheKey(game.title_id,"Title");
-        storeSet(g_global,sizeKey.c_str(),std::to_string(game.metadataSize).c_str());
-        storeSet(g_global,timeKey.c_str(),std::to_string(game.metadataModified).c_str());
-        storeSet(g_global,titleKey.c_str(),game.metadataTitle.c_str());g_libraryScan.cacheDirty=true;
-      }
-      g_games.push_back(std::move(game));
+static void pumpGameScan(){
+  const bool complete=g_libraryScan.complete;   // (before the queue is looked at)
+  // At most 4 ms per frame, so that input and drawing stay smooth.
+  const Uint32 start=SDL_GetTicks();
+  size_t published=0;
+  bool drained=false;
+  while(SDL_GetTicks()-start<4){
+    Game game;
+    {
+      std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
+      drained=g_libraryScan.ready.empty();
+      if(drained) break;
+      game=std::move(g_libraryScan.ready.front());
+      g_libraryScan.ready.pop_front();
     }
-    g_libraryScan.unsortedPublished+=published;
-    if(g_games.size()<=24||g_libraryScan.unsortedPublished>=16){
-      applySort();g_libraryScan.unsortedPublished=0;
-    }else rebuildVisibleGames();
+    if(game.metadataChanged){
+      storeSet(g_global,metadataCacheKey(game.title_id,"Size").c_str(),std::to_string(game.metadataSize).c_str());
+      storeSet(g_global,metadataCacheKey(game.title_id,"Modified").c_str(),std::to_string(game.metadataModified).c_str());
+      storeSet(g_global,metadataCacheKey(game.title_id,"Title").c_str(),game.metadataTitle.c_str());
+      g_libraryScan.cacheDirty=true;
+    }
+    g_games.push_back(std::move(game));
+    published++;
   }
-  bool empty=false;{std::lock_guard<std::mutex> lock(g_libraryScan.mutex);empty=g_libraryScan.ready.empty();}
-  if(g_libraryScan.complete.load(std::memory_order_acquire)&&empty){
-    if(g_libraryScan.worker.joinable())g_libraryScan.worker.join();
-    if(g_libraryScan.cacheDirty){storeSave(g_global,LAUNCHER_INI);g_libraryScan.cacheDirty=false;}
+  g_libraryScan.unsortedPublished+=published;
+  if(complete&&drained){
+    if(g_libraryScan.worker.joinable()) g_libraryScan.worker.join();
+    if(g_libraryScan.cacheDirty) storeSave(g_global,LAUNCHER_INI);
     applySort();
     g_libraryScan.finalized=true;
-    return true;
-  }
-  return false;
+  }else if(published&&(g_games.size()<=24||g_libraryScan.unsortedPublished>=16)){
+    applySort();
+    g_libraryScan.unsortedPublished=0;
+  }else if(published) rebuildVisibleGames();
 }
 
 static std::string coverPath(const Game &g) { return std::string(COVERS_DIR) + "/" + g.key + ".png"; }
@@ -2926,18 +2944,15 @@ static std::string joinCsv(const std::vector<std::string> &values){
 // exactly as they sit on disk and the .suprx test is lower-case only, mirroring
 // config::get_modules_list.
 static std::vector<std::string> installedModules(){
+  std::vector<FolderEntry> entries;
+  ListFolder(MODULES_DIR,entries);
   std::vector<std::string> names;
-  DIR *dir=opendir(MODULES_DIR);
-  if(!dir) return names;
-  while(dirent *entry=readdir(dir)){
-    const std::string name=entry->d_name;
-    if(name.size()<=6||name.compare(name.size()-6,6,".suprx")!=0) continue;
-    const std::string stem=name.substr(0,name.size()-6);
-    // A comma or a quote would corrupt the stored list or the emitted YAML.
-    if(stem.empty()||stem.find_first_of(",\"\r\n")!=std::string::npos) continue;
-    names.push_back(stem);
+  for(const FolderEntry &entry:entries){
+    if(entry.name.size()<=6||entry.name.compare(entry.name.size()-6,6,".suprx")!=0) continue;
+    const std::string stem=entry.name.substr(0,entry.name.size()-6);
+    // (a comma or a quote would break the saved list)
+    if(stem.find_first_of(",\"\r\n")==std::string::npos) names.push_back(stem);
   }
-  closedir(dir);
   std::sort(names.begin(),names.end());
   return names;
 }
@@ -3353,63 +3368,121 @@ static void runSettings(int scr,const char *ctx) {
 static bool g_rescanAfterSettings = false;    // reserved: main() re-scans on return
 static bool g_pendingInstall = false;         // set by the firmware/install flows → main() chainloads Vita3K --install
 
-// ---------------------------------------------------------------------------
-// Vita install staging shared by the full file manager's contextual PKG,
-// license, and firmware actions. Remote files are copied into install/ before
-// the emulator starts, so no devoptab or network mount survives the chainload.
-// ---------------------------------------------------------------------------
-enum class ImportKind { PackageLicense, FirmwarePup };
-enum class ImportFileType { Package, License, Firmware, Archive };
-struct ImportSelection { std::string path,name,directory; long long size=0; ImportFileType type=ImportFileType::Package; };
-struct ImportStageFile { std::string source,name; long long size=0; ImportFileType type=ImportFileType::Package; };
+static std::string joinPath(const std::string &base,const std::string &name){
+  std::string result=base;
+  if(!result.empty()&&result.back()=='/')result.pop_back();
+  return result+"/"+name;
+}
 
-static std::string lowerAscii(std::string text){
-  for(char &character:text) character=(char)tolower((unsigned char)character);
-  return text;
+static std::string normalizeLocationPath(const std::string &input){
+  std::string path=trim(input);if(path.empty())return {};
+  std::string output;output.reserve(path.size()+1);bool slash=false;
+  for(char c:path){
+    if(c=='\\')c='/';
+    if(c=='/'){if(slash)continue;slash=true;}else slash=false;
+    output+=c;
+  }
+  size_t colon=output.find(':');
+  if(colon!=std::string::npos&&colon+1==output.size())output+='/';
+  const size_t minimum=colon==std::string::npos?1:colon+2;
+  while(output.size()>minimum&&output.back()=='/')output.pop_back();
+  return output;
 }
-static std::string fileExtensionLower(const std::string &name){
-  const size_t dot=name.find_last_of('.');
-  return dot==std::string::npos?std::string():lowerAscii(name.substr(dot));
-}
-static bool importFileType(const std::string &name,ImportKind kind,ImportFileType *type){
-  const std::string lower=lowerAscii(name),extension=fileExtensionLower(lower);
-  if(kind==ImportKind::FirmwarePup){
-    if(extension!=".pup") return false;
-    if(type)*type=ImportFileType::Firmware;
-    return true;
-  }
-  if(extension==".pkg"){
-    if(type)*type=ImportFileType::Package;
-    return true;
-  }
-  if(lower=="work.bin"||extension==".rif"||extension==".bin"){
-    if(type)*type=ImportFileType::License;
-    return true;
-  }
-  // Game archives are handled by the emulator installer.
-  if(extension==".vpk"||extension==".zip"||extension==".7z"||extension==".vci"){
-    if(type)*type=ImportFileType::Archive;
-    return true;
-  }
-  return false;
-}
-static bool safeImportName(const std::string &name){
-  if(name.empty()||name=="."||name==".."||name.size()>NAME_MAX||
-     name.find('/')!=std::string::npos||name.find('\\')!=std::string::npos) return false;
-  for(unsigned char character:name) if(character<0x20||character==0x7f) return false;
+
+static std::string pathIdentity(const std::string &path){return foldedKey(normalizeLocationPath(path));}
+
+static bool filesystemRoot(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);const size_t colon=normalized.find(':');
+  if(colon==std::string::npos)return normalized=="/";
+  for(size_t index=colon+1;index<normalized.size();index++)if(normalized[index]!='/')return false;
   return true;
 }
 
-// join a directory and a child name into an absolute sdmc path (root already ends in '/').
-static std::string browseChild(const std::string &dir, const std::string &name){
-  if(!dir.empty() && dir.back()=='/') return dir + name;
-  return dir + "/" + name;
+static std::string parentFolder(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);if(filesystemRoot(normalized))return {};
+  const size_t slash=normalized.find_last_of('/');if(slash==std::string::npos)return {};
+  const size_t colon=normalized.find(':');
+  if(colon!=std::string::npos&&slash<=colon+1)return normalized.substr(0,colon+2);
+  return normalized.substr(0,slash);
 }
-static std::string browseFmtSize(long long bytes){
-  char b[32]; double mb=(double)bytes/(1024.0*1024.0);
-  if(mb>=1024.0) snprintf(b,sizeof(b),"%.2f GB", mb/1024.0);
-  else           snprintf(b,sizeof(b),"%.0f MB", mb);
-  return b;
+
+static std::string fileNameOf(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);const size_t slash=normalized.find_last_of('/');
+  return slash==std::string::npos?normalized:normalized.substr(slash+1);
+}
+
+static std::string deviceOf(const std::string &path){
+  const size_t colon=path.find(':');return foldedKey(colon==std::string::npos?std::string{}:path.substr(0,colon));
+}
+
+static bool pathAtOrBelow(const std::string &path,const std::string &root){
+  const std::string candidate=pathIdentity(path),base=pathIdentity(root);
+  if(base.empty()||candidate.size()<base.size()||candidate.compare(0,base.size(),base)!=0)return false;
+  return candidate.size()==base.size()||base.back()=='/'||candidate[base.size()]=='/';
+}
+
+static std::string humanBytes(uint64_t value) {
+  static const char *units[]={"B","KiB","MiB","GiB","TiB"};
+  double amount=(double)value;
+  size_t unit=0;
+  while(amount>=1024.0&&unit+1<sizeof(units)/sizeof(*units)){ amount/=1024.0; unit++; }
+  char text[64];
+  snprintf(text,sizeof(text),unit==0?"%.0f %s":"%.1f %s",amount,units[unit]);
+  return text;
+}
+
+struct TaskView { std::string title,detail; double progress=-1; std::string amount; };
+
+// Runs a task on a worker thread behind what view() tells. B sets cancel, if there is one.
+static void runTask(const std::function<void()> &task,std::atomic_bool *cancel,const std::function<TaskView()> &view) {
+  const StayAwake awake;
+  std::atomic_bool complete{false};
+  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+  std::thread worker([&]{ task(); complete=true; wakeUi(); });
+  while(!complete){
+    if(!beginUiFrame()){ if(cancel) *cancel=true; waitForNextFrame(); continue; }
+    SDL_Event event;
+    while(pollUiEvent(event)){
+      pumpStick(event);
+      int tx=0,ty=0;
+      touchFeed(event,&tx,&ty);
+      if(cancel&&event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL) *cancel=true;
+    }
+    const bool cancelled=cancel&&*cancel;
+    const TaskView shown=view();
+    drawStatus(shown.title,cancelled?uiText("Cancelling..."):shown.detail,shown.progress,shown.amount);
+    if(cancel&&!cancelled) drawFooterHints({{"B","Cancel"}});
+    else drawLauncherMark();
+    presentUi();
+    waitForNextFrame(false,100);
+  }
+  worker.join();
+  appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+}
+
+static void runBusyTask(const std::string &title,const std::string &detail,const std::function<void()> &task,
+                        std::atomic_bool *cancel=nullptr,const std::function<std::string()> &progress={}) {
+  runTask(task,cancel,[&]{ return TaskView{uiText(title.c_str()),progress?progress():uiText(detail.c_str()),-1,{}}; });
+}
+
+// True when it has not been cancelled.
+template <typename Work>
+static bool runCancellableTask(const std::string &title,const std::string &detail,Work work,
+                               const std::function<std::string()> &progress={}) {
+  std::atomic_bool cancel{false};
+  runBusyTask(title,detail,[&]{ work(cancel); },&cancel,progress);
+  return !cancel;
+}
+
+// Runs work, which makes the copy.
+static void runTransfer(FileCopy &copy,const std::string &title,const std::function<void()> &work) {
+  runTask(work,&copy.cancelled,[&]{
+    const uint64_t total=copy.total,done=std::min<uint64_t>(copy.done,total);
+    char amount[96];
+    snprintf(amount,sizeof(amount),"%d%%  -  %.1f / %.1f MiB",total?(int)(done*100/total):0,done/1048576.0,total/1048576.0);
+    const std::string item=copy.Item();
+    return TaskView{title,item.empty()?uiText("Preparing transfer..."):item,total?(double)done/total:0.0,amount};
+  });
 }
 
 static bool runCancellableStorageTask(const char *title,const std::string &detail,
@@ -3440,458 +3513,193 @@ static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share,
         Vita3KLauncher::Storage::MountSmb(share,&failure,&cancel);},error);
 }
 
-static bool validateImportFile(const std::string &path,ImportFileType type,long long expectedSize,
-                               std::string &error){
-  struct stat fileStat{};
-  if(stat(path.c_str(),&fileStat)!=0||!S_ISREG(fileStat.st_mode)||fileStat.st_size<=0||
-     (expectedSize>0&&fileStat.st_size!=expectedSize)){
-    error="The selected source file is missing or changed while importing.";
-    return false;
-  }
-  FILE *file=fopen(path.c_str(),"rb");
-  if(!file){error="Could not open the selected source file.";return false;}
+// ---------------------------------------------------------------------------
+// Installing. The emulator's installer has neither USB drives nor network shares: files from there are copied to
+// install/ first. Packages and archives on the SD card are read where they are.
+// ---------------------------------------------------------------------------
+enum class ImportType { Package, License, Firmware, Archive };
+struct ImportFile { std::string path,name; ImportType type; };
+
+static std::string fileExtension(const std::string &name){
+  const size_t dot=name.find_last_of('.');
+  return dot==std::string::npos?std::string{}:foldedKey(name.substr(dot));
+}
+
+static std::optional<ImportType> importType(const std::string &name){
+  const std::string extension=fileExtension(name);
+  if(extension==".pkg") return ImportType::Package;
+  if(extension==".pup") return ImportType::Firmware;
+  if(extension==".rif"||extension==".bin") return ImportType::License;   // (work.bin)
+  if(extension==".vpk"||extension==".zip"||extension==".7z"||extension==".vci") return ImportType::Archive;
+  return {};
+}
+
+// Why a file can't be installed, or nullptr.
+static const char *checkImport(const ImportFile &file){
+  struct stat info{};
   unsigned char header[8]{};
-  const size_t read=fread(header,1,sizeof(header),file);
-  const bool readError=ferror(file)!=0;
-  fclose(file);
-  if(readError){error="Could not read the selected source file.";return false;}
-  if(type==ImportFileType::Package){
-    if(read<4||header[0]!=0x7f||header[1]!='P'||header[2]!='K'||header[3]!='G'){
-      error="The selected file does not contain a valid Vita PKG header.";return false;
+  FILE *input=fopen(file.path.c_str(),"rb");
+  const bool read=input&&fstat(fileno(input),&info)==0&&S_ISREG(info.st_mode)&&fread(header,1,sizeof(header),input)==sizeof(header);
+  if(input) fclose(input);
+  if(!read) return "Could not read the selected source file.";
+  switch(file.type){
+    case ImportType::Package:
+      return memcmp(header,"\x7fPKG",4)?"The selected file does not contain a valid Vita PKG header.":nullptr;
+    case ImportType::License:
+      return info.st_size!=512?"A Vita work.bin/.rif license must be exactly 512 bytes.":nullptr;
+    case ImportType::Firmware:
+      return memcmp(header,"SCEUF",5)||info.st_size<(1<<20)||info.st_size>(512LL<<20)?
+        "The selected file does not contain a valid Vita firmware PUP header.":nullptr;
+    case ImportType::Archive: {
+      const std::string extension=fileExtension(file.name);
+      const bool zip=header[0]=='P'&&header[1]=='K'&&(header[2]==0x03||header[2]==0x05||header[2]==0x07);
+      const bool sevenZip=!memcmp(header,"7z\xBC\xAF\x27\x1C",6);
+      return extension==".vci"||(extension==".7z"?sevenZip:zip)?nullptr:"The selected file is not a readable Vita archive.";
     }
-  } else if(type==ImportFileType::License){
-    if(fileStat.st_size!=512){error="A Vita work.bin/.rif license must be exactly 512 bytes.";return false;}
-  } else if(type==ImportFileType::Archive){
-    const bool zip=read>=4&&header[0]=='P'&&header[1]=='K'&&
-                   (header[2]==0x03||header[2]==0x05||header[2]==0x07);
-    const bool sevenZip=read>=6&&memcmp(header,"7z\xBC\xAF\x27\x1C",6)==0;
-    const std::string extension=fileExtensionLower(path);
-    if(extension!=".vci"&&!(extension==".7z"?sevenZip:zip)){
-      error="The selected file is not a readable Vita archive.";return false;
-    }
-  } else if(read<5||memcmp(header,"SCEUF",5)!=0||fileStat.st_size<(1<<20)||
-            fileStat.st_size>(512LL<<20)){
-    error="The selected file does not contain a valid Vita firmware PUP header.";return false;
   }
-  return true;
+  return nullptr;
 }
 
-static bool recoverImportDestination(const std::string &destination,std::string &error){
-  const std::string temporary=destination+".import.tmp";
-  const std::string backup=destination+".import.old";
-  bool currentExists=false,temporaryExists=false,backupExists=false;
-  if(!queryRegularFile(destination,currentExists)||!queryRegularFile(temporary,temporaryExists)||
-     !queryRegularFile(backup,backupExists)){
-    error="An import destination is not a regular file.";return false;
-  }
-  bool changed=false;
-  if(temporaryExists){if(remove(temporary.c_str())!=0){error="Could not remove an incomplete import.";return false;}changed=true;}
-  if(!currentExists&&backupExists){
-    if(rename(backup.c_str(),destination.c_str())!=0){error="Could not restore an interrupted import.";return false;}
-    currentExists=true;backupExists=false;changed=true;
-  }
-  if(currentExists&&backupExists){
-    if(remove(backup.c_str())!=0){error="Could not remove an old import backup.";return false;}
-    changed=true;
-  }
-  if(changed&&R_FAILED(fsdevCommitDevice("sdmc"))){error="Could not commit import recovery to the SD card.";return false;}
-  return true;
+// Of a package, or of a license. Empty when it has none.
+static std::string readContentId(const ImportFile &file){
+  char id[37]{};
+  FILE *input=fopen(file.path.c_str(),"rb");
+  if(!input) return {};
+  const bool read=fseek(input,file.type==ImportType::Package?0x30:0x10,SEEK_SET)==0&&fread(id,1,36,input)==36;
+  fclose(input);
+  return read&&std::all_of(id,id+36,[](unsigned char c){ return isalnum(c)||c=='-'||c=='_'; })?id:"";
 }
 
-static bool recoverInterruptedImports(std::string &error){
-  error.clear();
-  DIR *directory=opendir(INSTALL_DIR);
-  if(!directory){
-    if(errno==ENOENT)return true;
-    error="Could not scan the Vita3K install folder for interrupted imports.";
-    return false;
+// The licenses beside a package that are for it. Beside an archive, whose package isn't known: all of them.
+static std::vector<ImportFile> findLicenses(const ImportFile &file,const std::string &contentId){
+  const std::string folder=parentFolder(file.path);
+  std::vector<FolderEntry> entries;
+  ListFolder(folder,entries);
+  std::vector<ImportFile> licenses;
+  for(const FolderEntry &entry:entries){
+    if(!entry.file||entry.size!=512||importType(entry.name)!=ImportType::License) continue;
+    const ImportFile license{joinPath(folder,entry.name),entry.name,ImportType::License};
+    if(file.type==ImportType::Archive?foldedKey(entry.name)=="work.bin"||fileExtension(entry.name)==".rif":
+       readContentId(license)==contentId) licenses.push_back(license);
   }
-  std::vector<std::string> temporary,backups;
-  struct dirent *entry;
-  while((entry=readdir(directory))){
-    const std::string name=entry->d_name;
-    if(!safeImportName(name))continue;
-    if(name.size()>11&&name.compare(name.size()-11,11,".import.tmp")==0)temporary.push_back(browseChild(INSTALL_DIR,name));
-    else if(name.size()>11&&name.compare(name.size()-11,11,".import.old")==0)backups.push_back(browseChild(INSTALL_DIR,name));
-  }
-  closedir(directory);
-  bool changed=false;
-  for(const std::string &path:temporary){
-    if(remove(path.c_str())!=0&&errno!=ENOENT){error="Could not remove an incomplete staged import.";return false;}
-    changed=true;
-  }
-  for(const std::string &backup:backups){
-    const std::string destination=backup.substr(0,backup.size()-11);
-    bool currentExists=false;
-    if(!queryRegularFile(destination,currentExists)){error="An interrupted import destination is invalid.";return false;}
-    if(currentExists){
-      if(remove(backup.c_str())!=0){error="Could not clean up an old import backup.";return false;}
-    } else if(rename(backup.c_str(),destination.c_str())!=0){
-      error="Could not restore a file from an interrupted import.";return false;
-    }
-    changed=true;
-  }
-  if(changed&&R_FAILED(fsdevCommitDevice("sdmc"))){error="Could not commit import recovery to the SD card.";return false;}
-  return true;
+  return licenses;
 }
 
-struct ImportWorkerProgress {
-  std::atomic_bool cancel{false};
-  std::atomic<std::uint64_t> total{0},done{0};
-  std::mutex mutex;
-  std::string current;
-};
-
-static void setImportWorkerCurrent(ImportWorkerProgress &progress,const std::string &value){
-  std::lock_guard<std::mutex> lock(progress.mutex);progress.current=value;
-}
-
-struct PreparedImport {
-  ImportStageFile file;
-  std::string destination,temporary,backup;
-  bool skip=false,hadCurrent=false,activated=false;
-};
-
-static bool rollbackPreparedImports(std::vector<PreparedImport> &prepared,std::string &error){
-  bool ok=true;
-  for(auto iterator=prepared.rbegin();iterator!=prepared.rend();++iterator){
-    PreparedImport &item=*iterator;
-    bool destinationRemoved=true;
-    if(item.activated&&remove(item.destination.c_str())!=0&&errno!=ENOENT){
-      destinationRemoved=false;ok=false;
-    }
-    if(item.hadCurrent){
-      if(destinationRemoved&&rename(item.backup.c_str(),item.destination.c_str())==0)
-        item.hadCurrent=false;
-      else
-        ok=false;
-    }
-    if(remove(item.temporary.c_str())!=0&&errno!=ENOENT)ok=false;
-  }
-  if(R_FAILED(fsdevCommitDevice("sdmc")))ok=false;
-  if(!ok){
-    if(!error.empty())error+=' ';
-    error+="Rollback was incomplete; preserved .import.old files will be recovered at the next launcher start.";
-  }
-  return ok;
-}
-
-static bool stageImportFilesWorker(const std::vector<ImportStageFile> &files,
-                                   std::vector<std::string> &destinations,std::string &error,
-                                   ImportWorkerProgress &progress){
-  destinations.clear();error.clear();
-  if(files.empty()){error="No files were selected for import.";return false;}
-  if(mkdir(INSTALL_DIR,0777)!=0&&errno!=EEXIST){error="Could not create the Vita3K install folder.";return false;}
-  std::vector<PreparedImport> prepared;
-  prepared.reserve(files.size());
-  std::uint64_t bytesToCopy=0;
-  for(const ImportStageFile &file:files){
-    if(!safeImportName(file.name)||file.size<=0){error="An imported filename or size is invalid.";return false;}
-    const std::string lowerName=lowerAscii(file.name);
-    for(const PreparedImport &existing:prepared)
-      if(lowerAscii(existing.file.name)==lowerName){error="Two selected files use the same install filename.";return false;}
-    if(!validateImportFile(file.source,file.type,file.size,error))return false;
-    PreparedImport item;
-    item.file=file;item.destination=browseChild(INSTALL_DIR,file.name);
-    item.temporary=item.destination+".import.tmp";item.backup=item.destination+".import.old";
-    if(!recoverImportDestination(item.destination,error))return false;
-    item.skip=strcasecmp(item.file.source.c_str(),item.destination.c_str())==0;
-    if(!item.skip)bytesToCopy+=(std::uint64_t)item.file.size;
-    prepared.emplace_back(std::move(item));
-  }
-  struct statvfs space{};
-  if(bytesToCopy&&statvfs(INSTALL_DIR,&space)==0){
-    const unsigned __int128 available=(unsigned __int128)space.f_bavail*space.f_frsize;
-    if(available<(unsigned __int128)bytesToCopy+8*1024*1024){error="There is not enough free SD-card space for this import.";return false;}
-  }
-  progress.total.store(bytesToCopy,std::memory_order_release);
-
-  static std::array<unsigned char,256*1024> buffer{};
-  std::uint64_t copiedTotal=0;
-  for(PreparedImport &item:prepared){
-    if(progress.cancel.load(std::memory_order_acquire)){
-      error="Import cancelled.";rollbackPreparedImports(prepared,error);return false;
-    }
-    setImportWorkerCurrent(progress,item.file.name);
-    if(item.skip){destinations.push_back(item.destination);continue;}
-    remove(item.temporary.c_str());
-    FILE *source=fopen(item.file.source.c_str(),"rb");
-    FILE *destination=source?fopen(item.temporary.c_str(),"wb"):nullptr;
-    struct stat openedSource{};
-    if(!source||!destination||fstat(fileno(source),&openedSource)!=0||
-       !S_ISREG(openedSource.st_mode)||openedSource.st_size!=item.file.size){
-      if(source) fclose(source);
-      if(destination) fclose(destination);
-      remove(item.temporary.c_str());error="Could not open an import source or SD staging file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    std::uint64_t copiedFile=0;
-    bool ok=true,cancelled=false;
-    while(copiedFile<(std::uint64_t)item.file.size){
-      if(progress.cancel.load(std::memory_order_acquire)){cancelled=true;ok=false;break;}
-      const size_t wanted=(size_t)std::min<std::uint64_t>(buffer.size(),(std::uint64_t)item.file.size-copiedFile);
-      const size_t count=fread(buffer.data(),1,wanted,source);
-      if(count==0||fwrite(buffer.data(),1,count,destination)!=count){ok=false;break;}
-      copiedFile+=count;copiedTotal+=count;
-      progress.done.store(copiedTotal,std::memory_order_release);
-    }
-    unsigned char extra=0;
-    if(ok&&copiedFile==(std::uint64_t)item.file.size&&fread(&extra,1,1,source)!=0){
-      ok=false;error="The selected source file changed while it was being imported.";
-    }
-    struct stat finishedSource{};
-    if(ferror(source)||fstat(fileno(source),&finishedSource)!=0||
-       !S_ISREG(finishedSource.st_mode)||finishedSource.st_size!=item.file.size){
-      ok=false;
-      if(error.empty())error="The selected source file changed while it was being imported.";
-    }
-    if(fclose(source)!=0)ok=false;
-    if(fflush(destination)!=0||fsync(fileno(destination))!=0)ok=false;
-    if(fclose(destination)!=0)ok=false;
-    if(!ok||copiedFile!=(std::uint64_t)item.file.size||
-       !validateImportFile(item.temporary,item.file.type,item.file.size,error)){
-      remove(item.temporary.c_str());
-      if(cancelled)error="Import cancelled.";else if(error.empty())error="The imported file could not be copied completely.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    destinations.push_back(item.destination);
-  }
-
-  for(PreparedImport &item:prepared){
-    if(item.skip)continue;
-    bool exists=false;
-    if(!queryRegularFile(item.destination,exists)){
-      error="An import destination changed unexpectedly.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    if(exists&&rename(item.destination.c_str(),item.backup.c_str())!=0){
-      error="Could not preserve an existing staged file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    item.hadCurrent=exists;
-    if(rename(item.temporary.c_str(),item.destination.c_str())!=0){
-      error="Could not activate an imported file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    item.activated=true;
-  }
-  if(R_FAILED(fsdevCommitDevice("sdmc"))){
-    error="Could not commit imported files to the SD card.";
-    rollbackPreparedImports(prepared,error);return false;
-  }
-  for(PreparedImport &item:prepared){
-    if(!item.skip&&!validateImportFile(item.destination,item.file.type,item.file.size,error)){
-      rollbackPreparedImports(prepared,error);return false;
-    }
-  }
-  bool cleanupOk=true;
-  for(PreparedImport &item:prepared)if(item.hadCurrent&&remove(item.backup.c_str())!=0)cleanupOk=false;
-  if(R_FAILED(fsdevCommitDevice("sdmc")))cleanupOk=false;
-  if(!cleanupOk){error="Files were imported, but an old staging backup could not be removed safely.";return false;}
-  return true;
-}
-
-static bool stageImportFiles(const std::vector<ImportStageFile> &files,
-                             std::vector<std::string> &destinations,std::string &error){
-  ImportWorkerProgress progress;std::atomic_bool complete{false};bool ok=false;
-  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  std::thread worker([&]{ok=stageImportFilesWorker(files,destinations,error,progress);
-    complete.store(true,std::memory_order_release);wakeUi();});
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){progress.cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)
-        progress.cancel.store(true,std::memory_order_release);}
-    const std::uint64_t total=progress.total.load(std::memory_order_acquire),done=progress.done.load(std::memory_order_acquire);
-    std::string current;{std::lock_guard<std::mutex> lock(progress.mutex);current=progress.current;}
-    const int percent=total?(int)((unsigned __int128)std::min(done,total)*100/total):0;
-    const bool cancelling=progress.cancel.load(std::memory_order_acquire);
-    const std::string status=cancelling?std::string(LauncherLocalization::Translate("Cancelling import..."))
-      :std::string(LauncherLocalization::Translate(current.empty()?"Preparing import...":"Importing"));
-    drawSetupProgress(percent,status.c_str(),cancelling?nullptr:current.c_str(),!cancelling);
-    waitForNextFrame();
-  }
-  if(worker.joinable())
-    worker.join();
-  appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-  return ok;
-}
-
-static bool findCompanionLicense(const ImportSelection &package,ImportStageFile &license){
-  DIR *directory=opendir(package.directory.c_str());
-  if(!directory)return false;
-  std::vector<ImportStageFile> candidates;
-  const std::string packageStem=lowerAscii(package.name.substr(0,package.name.size()-fileExtensionLower(package.name).size()));
-  struct dirent *entry;
-  while((entry=readdir(directory))){
-    const std::string name=entry->d_name;
-    ImportFileType type;
-    if(!safeImportName(name)||!importFileType(name,ImportKind::PackageLicense,&type)||type!=ImportFileType::License)continue;
-    const std::string path=browseChild(package.directory,name);
-    struct stat fileStat{};
-    if(stat(path.c_str(),&fileStat)!=0||!S_ISREG(fileStat.st_mode)||fileStat.st_size!=512)continue;
-    candidates.push_back({path,name,(long long)fileStat.st_size,type});
-  }
-  closedir(directory);
-  if(candidates.empty())return false;
-  auto priority=[&](const ImportStageFile &candidate){
-    const std::string lower=lowerAscii(candidate.name);
-    if(lower=="work.bin")return 0;
-    const std::string extension=fileExtensionLower(lower);
-    const std::string stem=lower.substr(0,lower.size()-extension.size());
-    return stem==packageStem?1:2;
-  };
-  std::stable_sort(candidates.begin(),candidates.end(),[&](const ImportStageFile &left,const ImportStageFile &right){return priority(left)<priority(right);});
-  if(priority(candidates.front())==2&&candidates.size()!=1)return false;
-  license=candidates.front();
-  return true;
-}
-
-// Stage a Vita PKG or license selected in the file manager, then hand off to the
-// emulator installer. A package automatically
-// offers the best adjacent 512-byte work.bin/.rif companion in the same folder.
-// A retail PKG needs a license. When no work.bin sits next to it, offer to type
-// the zRIF key instead; install_pkg turns that into the license itself. Returns
-// false only when the user backs out of installing altogether.
-static bool offerZrifForPackage(bool &staged){
-  staged=false;
+// For a package without a license: the key that the installer makes one of. False: don't install.
+static bool askForZrif(std::string &zrif){
   static const char *choices[]={"Enter the zRIF license key","Install without a license","Cancel"};
   const int choice=choicePanel("No license found for this package",choices,3);
-  if(choice<0||choice==2)return false;
-  if(choice==1)return true;
+  if(choice!=0) return choice==1;
   std::vector<char> typed(2048);
-  if(!promptTextAdvanced("zRIF license key","",typed.data(),typed.size(),false,false))return false;
-  const std::string key=trim(typed.data());
-  if(key.empty()){
-    modalMessageStatic("No key entered",{"Nothing was entered, so the package was not staged."});
+  if(!promptTextAdvanced("zRIF license key","",typed.data(),typed.size(),false,false)) return false;
+  zrif=trim(typed.data());
+  if(zrif.empty()) modalMessageStatic("No key entered",{"Nothing was entered, so the package was not staged."});
+  return !zrif.empty();
+}
+
+// Copies files to install/. What has been copied goes again when one of them fails.
+static bool stageImports(const std::vector<ImportFile> &files){
+  FileCopy copy;
+  bool staged=true;
+  runTransfer(copy,uiText("Importing"),[&]{
+    std::vector<std::string> copied;
+    for(const ImportFile &file:files){
+      const std::string destination=joinPath(INSTALL_DIR,file.name);
+      if(pathIdentity(file.path)==pathIdentity(destination)) continue;
+      copy.done=0;
+      staged=copy.Run(file.path,destination);
+      if(!staged) break;
+      copied.push_back(destination);
+    }
+    if(!staged) for(const std::string &path:copied) remove(path.c_str());
+  });
+  if(!staged){
+    if(copy.cancelled) toastStatic("Import cancelled");
+    else modalMessage("Import failed",{uiText(copy.Error().c_str())});
+  }
+  return staged;
+}
+
+// Starts the installer when the launcher closes. target: a file or a folder. Empty: everything in install/.
+static bool requestInstall(const std::string &target,const std::string &zrif={}){
+  const auto leave=[](const char *path,const std::string &text){
+    return text.empty()?remove(path)==0||errno==ENOENT:writeAtomicText(path,text+"\n");
+  };
+  if(!leave(INSTALL_TARGET,target)||!leave(INSTALL_ZRIF,zrif)){
+    modalMessageStatic("Import failed",{"The one-shot installer request could not be written."});
     return false;
   }
-  if(!writeAtomicText(INSTALL_ZRIF,key+"\n")){
-    modalMessageStatic("Could not stage the key",{"The zRIF could not be written to the SD card."});
-    return false;
-  }
-  staged=true;
+  toastStatic("Starting Vita3K installer");
+  g_pendingInstall=true;
   return true;
 }
 
-// A package or archive already on the SD card is read where it lies, instead of
-// being copied into install/ only to be extracted a moment later - that copy is
-// the slow first progress bar, and for a multi-gigabyte title it is most of the
-// wait. The installer looks for a package's license in the target's own folder,
-// so a companion work.bin is still found. USB and SMB sources must still be
-// staged: those devices are not mounted in the emulator process.
-static bool stagePackageOrLicense(const ImportSelection &selected){
-  const bool installInPlace=(selected.type==ImportFileType::Archive
-                             ||selected.type==ImportFileType::Package)
-    && selected.path.rfind("sdmc:/",0)==0;
-  std::vector<ImportStageFile> files={{selected.path,selected.name,selected.size,selected.type}};
-  bool zrifStaged=false;
-  if(selected.type==ImportFileType::Package){
-    ImportStageFile companion;
-    const bool hasCompanion=findCompanionLicense(selected,companion);
-    if(hasCompanion&&!installInPlace){
-      if(confirmBox("Companion license found",{companion.name,"",uiText("Import the companion license with the selected package?")}))files.push_back(companion);
-    } else if(!hasCompanion&&!offerZrifForPackage(zrifStaged))return false;
-  } else if(selected.type==ImportFileType::Archive){
-    // A game archive from a download site is usually a .pkg in a zip, which needs
-    // a license just like a bare .pkg. Reading the zip's index is quick even for a
-    // multi-gigabyte file, so ask now rather than after a long unpack.
-    const ArchiveContents contents=fileExtensionLower(selected.path)==".7z"?ArchiveContents{}:archive_inspect(selected.path);
-    if(contents.readable&&contents.package&&!contents.license&&!contents.app_content){
-      ImportStageFile companion;
-      if(!findCompanionLicense(selected,companion)&&!offerZrifForPackage(zrifStaged))return false;
+static bool installFile(ImportFile file){
+  const bool onCard=file.path.rfind("sdmc:/",0)==0;
+  const char *error=nullptr;
+  std::string contentId;
+  bool needsLicense=false;
+  std::vector<ImportFile> files{file};   // with its licenses
+  const auto examine=[&]{
+    error=checkImport(file);
+    if(error||file.type==ImportType::License||file.type==ImportType::Firmware) return;
+    if(file.type==ImportType::Package){
+      contentId=readContentId(file);
+      needsLicense=contentId.empty()||
+        !regularFileExists("sdmc:/switch/vita3k/vita/ux0/license/"+contentId.substr(7,9)+"/"+contentId+".rif");
+    }else if(fileExtension(file.name)!=".7z"){
+      // (now, and not after minutes of unpacking)
+      const ArchiveContents contents=archive_inspect(file.path);
+      needsLicense=contents.readable&&contents.package&&!contents.license&&!contents.app_content;
     }
+    if(!needsLicense) return;
+    const std::vector<ImportFile> licenses=findLicenses(file,contentId);
+    files.insert(files.end(),licenses.begin(),licenses.end());
+    needsLicense=licenses.empty();
+  };
+  if(onCard) examine();
+  else runBusyTask("Reading the file...",file.name,examine);
+  if(error){
+    modalMessageStatic("Import failed",{error});
+    return false;
   }
-  // A key left over from an earlier attempt must never be applied to this one.
-  if(!zrifStaged&&remove(INSTALL_ZRIF)!=0&&errno!=ENOENT){
-    modalMessageStatic("Import failed",{"A stale zRIF request could not be removed."});return false;
-  }
-  std::vector<std::string> destinations;std::string error;
-  if(installInPlace){
-    if(!validateImportFile(selected.path,selected.type,selected.size,error)){
-      modalMessage("Import failed",{error});return false;
-    }
-  } else if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Import failed",{error});return false;
-  }
-  if(selected.type==ImportFileType::Package||selected.type==ImportFileType::Archive){
-    const std::string packagePath=installInPlace?selected.path:browseChild(INSTALL_DIR,selected.name);
-    if(!writeAtomicText(INSTALL_TARGET,packagePath+"\n")){
-      modalMessageStatic("Import staged",{"The files were copied safely, but the one-shot installer request could not be written.",
-        "They remain in sdmc:/switch/vita3k/install/ for a later retry."});return false;
-    }
-  } else {
-    if(remove(INSTALL_TARGET)!=0&&errno!=ENOENT){
-      modalMessageStatic("Import staged",{"The license was copied safely, but a stale installer request could not be removed.",
-        "Restart the launcher before installing."});return false;
-    }
-    (void)fsdevCommitDevice("sdmc");
-  }
-  toastStatic(installInPlace?"Starting Vita3K installer"
-    :selected.type==ImportFileType::Package?"Package staged - starting Vita3K installer"
-    :selected.type==ImportFileType::Archive?"Archive staged - starting Vita3K installer"
-    :"License staged - starting Vita3K installer");
-  g_pendingInstall=true;return true;
-}
-
-static bool stageFirmwarePup(const ImportSelection &selected){
-  static const char *roles[]={"Pre-install firmware","System firmware","System data / font"};
-  const int role=choicePanel("Choose PUP role",roles,3);
-  if(role<0||role>=3)return false;
-  std::vector<ImportStageFile> files={{selected.path,FIRMWARE_PUP_NAMES[role],selected.size,ImportFileType::Firmware}};
-  std::vector<std::string> destinations;std::string error;
-  if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Firmware import failed",{error});return false;
-  }
-  if(remove(INSTALL_TARGET)!=0&&errno!=ENOENT){
-    modalMessageStatic("Firmware staged",{"The PUP was copied safely, but a stale installer request could not be removed."});return false;
-  }
-  (void)fsdevCommitDevice("sdmc");
-  std::vector<std::string> missing;
-  if(firmware_local_files_present(&missing)){
-    if(confirmBoxStatic("Firmware files ready",{"All three Vita firmware PUPs are staged.","","Start the Vita3K installer now?"})){
-      g_pendingInstall=true;return true;
-    }
-  } else {
-    std::vector<std::string> lines={uiText("Imported as:")+" "+FIRMWARE_PUP_NAMES[role],"",uiText("Still needed:")};
-    for(const std::string &name:missing)lines.push_back("   "+name);
+  if(file.type==ImportType::Firmware){
+    static const char *roles[]={"Pre-install firmware","System firmware","System data / font"};
+    const int role=choicePanel("Choose PUP role",roles,3);
+    if(role<0) return false;
+    file.name=FIRMWARE_PUP_NAMES[role];
+    if(!stageImports({file})) return false;
+    std::vector<std::string> missing;
+    if(firmware_local_files_present(&missing))
+      return confirmBoxStatic("Firmware files ready",{"All three Vita firmware PUPs are staged.","","Start the Vita3K installer now?"})&&requestInstall({});
+    std::vector<std::string> lines={uiText("Imported as:")+" "+file.name,"",uiText("Still needed:")};
+    for(const std::string &name:missing) lines.push_back("   "+name);
     modalMessage("Firmware PUP imported",lines);
+    return false;
   }
-  return false;
+
+  std::string zrif;
+  if(needsLicense&&!askForZrif(zrif)) return false;
+  const bool inPlace=onCard&&file.type!=ImportType::License;
+  if(!inPlace&&!stageImports(files)) return false;
+  return requestInstall(file.type==ImportType::License?"":inPlace?file.path:joinPath(INSTALL_DIR,file.name),zrif);
 }
 
-// ---------------------------------------------------------------------------
-// Full storage browser / file manager. Vita package, license, and firmware
-// installation is exposed as a contextual file action instead of a separate
-// filtered import browser.
-// ---------------------------------------------------------------------------
-static std::string joinPath(const std::string &base,const std::string &name){
-  std::string result=base;
-  if(!result.empty()&&result.back()=='/')result.pop_back();
-  return result+"/"+name;
-}
-
-static std::string foldedKey(std::string value){
-  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)tolower(c);});
-  return value;
-}
-
-static std::string normalizeLocationPath(const std::string &input){
-  std::string path=trim(input);if(path.empty())return {};
-  std::string output;output.reserve(path.size()+1);bool slash=false;
-  for(char c:path){
-    if(c=='\\')c='/';
-    if(c=='/'){if(slash)continue;slash=true;}else slash=false;
-    output+=c;
+// What imports that were cut off have left: a part of a new file, or the file it was to replace.
+static void cleanInstallFolder(){
+  std::vector<FolderEntry> entries;
+  ListFolder(INSTALL_DIR,entries);
+  for(const FolderEntry &entry:entries){
+    const std::string path=joinPath(INSTALL_DIR,entry.name),extension=fileExtension(entry.name);
+    const auto endsWith=[&](const std::string &end){ return path.size()>end.size()&&!path.compare(path.size()-end.size(),end.size(),end); };
+    if(extension==".nx-part"||endsWith(".PUP.part")||endsWith(".import.tmp")) remove(path.c_str());
+    for(const std::string backup:{".nx-old",".import.old"}) if(endsWith(backup)){
+      const std::string original=path.substr(0,path.size()-backup.size());
+      if(regularFileExists(original)) remove(path.c_str());
+      else rename(path.c_str(),original.c_str());
+    }
   }
-  size_t colon=output.find(':');
-  if(colon!=std::string::npos&&colon+1==output.size())output+='/';
-  const size_t minimum=colon==std::string::npos?1:colon+2;
-  while(output.size()>minimum&&output.back()=='/')output.pop_back();
-  return output;
 }
-
-static std::string pathIdentity(const std::string &path){return foldedKey(normalizeLocationPath(path));}
 
 static std::vector<std::string> loadFavoriteFolders(){
   std::vector<std::string> paths;std::unordered_set<std::string> seen;
@@ -3988,32 +3796,6 @@ static void saveSmbShares(const std::vector<Vita3KLauncher::Storage::SmbShare> &
 struct FileClipboard{std::string path;bool move=false;};
 static FileClipboard g_fileClipboard;
 
-static bool filesystemRoot(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);const size_t colon=normalized.find(':');
-  if(colon==std::string::npos)return normalized=="/";
-  for(size_t index=colon+1;index<normalized.size();index++)if(normalized[index]!='/')return false;
-  return true;
-}
-static std::string parentFolder(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);if(filesystemRoot(normalized))return {};
-  const size_t slash=normalized.find_last_of('/');if(slash==std::string::npos)return {};
-  const size_t colon=normalized.find(':');
-  if(colon!=std::string::npos&&slash<=colon+1)return normalized.substr(0,colon+2);
-  return normalized.substr(0,slash);
-}
-static std::string fileNameOf(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);const size_t slash=normalized.find_last_of('/');
-  return slash==std::string::npos?normalized:normalized.substr(slash+1);
-}
-static std::string deviceOf(const std::string &path){
-  const size_t colon=path.find(':');return foldedKey(colon==std::string::npos?std::string{}:path.substr(0,colon));
-}
-static bool pathAtOrBelow(const std::string &path,const std::string &root){
-  const std::string candidate=pathIdentity(path),base=pathIdentity(root);
-  if(base.empty()||candidate.size()<base.size()||candidate.compare(0,base.size(),base)!=0)return false;
-  return candidate.size()==base.size()||base.back()=='/'||candidate[base.size()]=='/';
-}
-
 static bool safeVitaTitleId(const std::string &value){
   return !value.empty()&&value.size()<=32&&
     std::all_of(value.begin(),value.end(),[](unsigned char c){
@@ -4066,198 +3848,59 @@ static void removeFavoritePathsBelow(const std::string &root){
   if(!g_fileClipboard.path.empty()&&pathAtOrBelow(g_fileClipboard.path,root))g_fileClipboard={};
 }
 
-static bool removeTreeInternal(const std::string &path){
-  if(filesystemRoot(path))return false;
-  struct stat info{};
-  if(lstat(path.c_str(),&info)!=0)return errno==ENOENT;
-  if(S_ISREG(info.st_mode)||S_ISLNK(info.st_mode))return remove(path.c_str())==0;
-  if(!S_ISDIR(info.st_mode))return false;
-  DIR *directory=opendir(path.c_str());if(!directory)return false;
-  bool ok=true;struct dirent *entry;
-  while(ok&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=removeTreeInternal(joinPath(path,entry->d_name));
+static void executePaste(const std::string &folder) {
+  const std::string source=g_fileClipboard.path;
+  const bool move=g_fileClipboard.move;
+  struct stat sourceInfo{},destinationInfo{};
+  if(lstat(source.c_str(),&sourceInfo)!=0){
+    modalMessageStatic("Paste failed",{"The copied item is no longer available."});
+    g_fileClipboard={};
+    return;
   }
-  if(closedir(directory)!=0)ok=false;
-  return ok&&rmdir(path.c_str())==0;
-}
-
-struct TransferState{
-  std::atomic<std::uint64_t> total{0},done{0};
-  std::string current,error;
-  std::vector<unsigned char> buffer=std::vector<unsigned char>(1<<18);
-  std::mutex details;
-  std::atomic<bool> cancelled{false};
-};
-
-static void setTransferDetail(TransferState &state,const std::string &current,const std::string &error={}){
-  std::lock_guard<std::mutex> lock(state.details);
-  if(!current.empty())state.current=current;
-  if(!error.empty())state.error=error;
-}
-
-static std::string transferError(TransferState &state){
-  std::lock_guard<std::mutex> lock(state.details);return state.error;
-}
-
-static bool transferFrame(TransferState &state){
-  if(!beginUiFrame()){state.cancelled.store(true);return false;}
-  SDL_Event event;
-  while(pollUiEvent(event)){
-    pumpStick(event);int tx=0,ty=0;
-    touchFeed(event,&tx,&ty);
-    if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)state.cancelled.store(true);
+  const std::string destination=joinPath(folder,fileNameOf(source));
+  if(pathIdentity(destination)==pathIdentity(source)||(S_ISDIR(sourceInfo.st_mode)&&pathAtOrBelow(destination,source))){
+    modalMessageStatic("Paste failed",{"The destination cannot be inside the source."});
+    return;
   }
-  std::string current;{std::lock_guard<std::mutex> lock(state.details);current=state.current;}
-  const std::uint64_t done=state.done.load(),total=state.total.load();
-  const std::uint64_t progress=total?std::min(done,total):0;
-  char status[96];
-  snprintf(status,sizeof(status),"%d%%  -  %.1f / %.1f MiB",
-           total?(int)(progress*100/total):0,done/1048576.0,total/1048576.0);
-  const bool cancelled=state.cancelled.load();
-  drawStatus(uiText("File transfer"),uiText(cancelled?"Cancelling...":current.c_str()),total?(double)progress/total:0.0,status);
-  if(!cancelled)drawFooterHints({{"B","Cancel"}});
-  presentUi();return !cancelled;
-}
-
-static bool measureTree(const std::string &path,TransferState &state){
-  if(state.cancelled.load())return false;
-  struct stat info{};
-  if(lstat(path.c_str(),&info)!=0){setTransferDetail(state,{},"Source is no longer available");return false;}
-  if(S_ISREG(info.st_mode)){state.total.fetch_add((std::uint64_t)info.st_size);return true;}
-  if(!S_ISDIR(info.st_mode)){setTransferDetail(state,{},"Unsupported file type");return false;}
-  DIR *directory=opendir(path.c_str());
-  if(!directory){setTransferDetail(state,{},"Could not open a source folder");return false;}
-  bool ok=true;struct dirent *entry;
-  while(ok&&!state.cancelled.load()&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=measureTree(joinPath(path,entry->d_name),state);
-  }
-  if(closedir(directory)!=0)ok=false;
-  return ok;
-}
-
-static bool copyFileAtomic(const std::string &source,const std::string &destination,TransferState &state){
-  setTransferDetail(state,fileNameOf(source));
-  const std::string partial=destination+".nx-part",backup=destination+".nx-old";
-  remove(partial.c_str());
-  FILE *input=fopen(source.c_str(),"rb");
-  if(!input){setTransferDetail(state,{},"Could not open the source file");return false;}
-  FILE *output=fopen(partial.c_str(),"wb");
-  if(!output){fclose(input);setTransferDetail(state,{},"Could not create the destination file");return false;}
-  bool ok=true;
-  while(ok&&!state.cancelled.load()){
-    const size_t count=fread(state.buffer.data(),1,state.buffer.size(),input);
-    if(count){
-      if(fwrite(state.buffer.data(),1,count,output)!=count){setTransferDetail(state,{},"Write failed; check free space and permissions");ok=false;break;}
-      state.done.fetch_add(count);
+  if(lstat(destination.c_str(),&destinationInfo)==0){
+    if(S_ISDIR(sourceInfo.st_mode)){
+      modalMessage("Folder already exists",
+                   {uiText("Choose another destination or rename the folder first."),destination});
+      return;
     }
-    if(count<state.buffer.size()){if(ferror(input)){setTransferDetail(state,{},"Read failed");ok=false;}break;}
-  }
-  if(state.cancelled.load())ok=false;
-  if(ok&&fflush(output)!=0){setTransferDetail(state,{},"Could not flush the destination file");ok=false;}
-  if(ok&&fsync(fileno(output))!=0){setTransferDetail(state,{},"Could not commit the destination file");ok=false;}
-  if(fclose(input)!=0&&ok){setTransferDetail(state,{},"Could not close the source file");ok=false;}
-  if(fclose(output)!=0&&ok){setTransferDetail(state,{},"Could not close the destination file");ok=false;}
-  if(!ok){remove(partial.c_str());return false;}
-  struct stat destinationInfo{};const bool existed=lstat(destination.c_str(),&destinationInfo)==0;
-  if(existed){
-    struct stat oldInfo{};
-    if(lstat(backup.c_str(),&oldInfo)==0||rename(destination.c_str(),backup.c_str())!=0){
-      setTransferDetail(state,{},"Could not preserve the existing destination");remove(partial.c_str());return false;
+    if(!S_ISREG(destinationInfo.st_mode)){
+      modalMessageStatic("Paste failed",{"The destination is not a regular file."});
+      return;
     }
+    if(!confirmBox("Replace existing file?",
+                   {fileNameOf(destination),"",uiText("The existing file will be replaced.")},"Replace")) return;
   }
-  if(rename(partial.c_str(),destination.c_str())!=0){
-    if(existed)rename(backup.c_str(),destination.c_str());
-    setTransferDetail(state,{},"Could not finalize the copied file");remove(partial.c_str());return false;
-  }
-  if(existed)remove(backup.c_str());
-  return true;
-}
-
-static bool copyTree(const std::string &source,const std::string &destination,TransferState &state){
-  struct stat info{};
-  if(lstat(source.c_str(),&info)!=0){setTransferDetail(state,{},"Source is no longer available");return false;}
-  if(S_ISREG(info.st_mode))return copyFileAtomic(source,destination,state);
-  if(!S_ISDIR(info.st_mode)){setTransferDetail(state,{},"Unsupported file type");return false;}
-  if(mkdir(destination.c_str(),0777)!=0){setTransferDetail(state,{},"Could not create a destination folder");return false;}
-  DIR *directory=opendir(source.c_str());
-  if(!directory){setTransferDetail(state,{},"Could not open a source folder");return false;}
-  bool ok=true;struct dirent *entry;
-  while(ok&&!state.cancelled.load()&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=copyTree(joinPath(source,entry->d_name),joinPath(destination,entry->d_name),state);
-  }
-  if(closedir(directory)!=0&&ok){setTransferDetail(state,{},"Could not close a source folder");ok=false;}
-  return ok&&!state.cancelled.load();
-}
-
-static bool enoughFreeSpace(const std::string &folder,std::uint64_t bytes){
-  struct statvfs info{};
-  if(statvfs(folder.c_str(),&info)!=0||!info.f_frsize)return true;
-  return bytes<=static_cast<std::uint64_t>(info.f_bavail)*info.f_frsize;
-}
-
-static bool executePaste(const std::string &folder){
-  if(g_fileClipboard.path.empty())return false;
-  struct stat sourceInfo{};
-  if(lstat(g_fileClipboard.path.c_str(),&sourceInfo)!=0){
-    modalMessageStatic("Paste failed",{"The copied item is no longer available."});g_fileClipboard={};return false;
-  }
-  const std::string destination=joinPath(folder,fileNameOf(g_fileClipboard.path));
-  if(pathIdentity(destination)==pathIdentity(g_fileClipboard.path)||
-     (S_ISDIR(sourceInfo.st_mode)&&pathAtOrBelow(destination,g_fileClipboard.path))){
-    modalMessageStatic("Paste failed",{"The destination cannot be inside the source."});return false;
-  }
-  struct stat destinationInfo{};const bool exists=lstat(destination.c_str(),&destinationInfo)==0;
-  if(exists&&S_ISDIR(sourceInfo.st_mode)){
-    modalMessage("Folder already exists",{uiText("Choose another destination or rename the folder first."),destination});return false;
-  }
-  if(exists&&!S_ISREG(destinationInfo.st_mode)){
-    modalMessageStatic("Paste failed",{"The destination is not a regular file."});return false;
-  }
-  if(exists&&!confirmBox("Replace existing file?",{fileNameOf(destination),"",uiText("The existing file will be replaced.")},"Replace"))return false;
-
-  const bool sameDevice=deviceOf(g_fileClipboard.path)==deviceOf(destination);
-  if(g_fileClipboard.move&&sameDevice){
-    const std::string backup=destination+".nx-old";bool preserved=false;
-    if(exists){
-      struct stat backupInfo{};
-      if(lstat(backup.c_str(),&backupInfo)==0||rename(destination.c_str(),backup.c_str())!=0){
-        modalMessageStatic("Move failed",{"Could not preserve the existing destination."});return false;
-      }
-      preserved=true;
-    }
-    if(rename(g_fileClipboard.path.c_str(),destination.c_str())==0){
-      if(preserved)remove(backup.c_str());
-      replaceFavoritePathPrefix(g_fileClipboard.path,destination);g_fileClipboard={};
-      toastStatic("Move complete");return true;
-    }
-    if(preserved)rename(backup.c_str(),destination.c_str());
+  if(move&&deviceOf(source)==deviceOf(destination)&&RenameOver(source,destination)){
+    g_rescanAfterSettings=true;
+    replaceFavoritePathPrefix(source,destination);
+    g_fileClipboard={};
+    toastStatic("Move complete");
+    return;
   }
 
-  TransferState state;setTransferDetail(state,"Preparing transfer...");
-  bool ok=false;std::atomic<bool> complete{false};
-  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  std::thread worker([&](){
-    ok=measureTree(g_fileClipboard.path,state);
-    if(ok&&!state.cancelled.load()&&!enoughFreeSpace(folder,state.total.load())){
-      setTransferDetail(state,{},"The destination does not have enough available space");ok=false;
-    }
-    if(ok&&!state.cancelled.load())ok=copyTree(g_fileClipboard.path,destination,state);
-    complete.store(true,std::memory_order_release);
+  FileCopy copy;
+  bool copied=false,moved=false;
+  runTransfer(copy,uiText("File transfer"),[&]{
+    copied=copy.Run(source,destination);
+    moved=copied&&move&&RemoveTree(source);
   });
-  while(!complete.load(std::memory_order_acquire)){transferFrame(state);waitForNextFrame();}
-  worker.join();appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-  if(!ok&&S_ISDIR(sourceInfo.st_mode))removeTreeInternal(destination);
-  if(ok&&g_fileClipboard.move){
-    if(removeTreeInternal(g_fileClipboard.path))replaceFavoritePathPrefix(g_fileClipboard.path,destination);
-    else {modalMessageStatic("Move incomplete",{"The copy completed, but the original could not be removed completely.","Review both locations before trying again."});ok=false;}
+  if(!copied){
+    const std::string error=copy.Error();
+    if(error.empty()) toastStatic("Transfer cancelled");
+    else modalMessage("Transfer failed",{uiText(error.c_str())});
+    return;
   }
-  if(ok){if(g_fileClipboard.move)g_fileClipboard={};toastStatic("Transfer complete");}
-  else if(state.cancelled.load()){toastStatic("Transfer cancelled");}
-  else {const std::string error=transferError(state);modalMessage("Transfer failed",{error.empty()?uiText("The file transfer could not be completed."):error});}
-  return ok;
+  g_rescanAfterSettings=true;
+  if(moved) replaceFavoritePathPrefix(source,destination);
+  if(move) g_fileClipboard={};
+  if(move&&!moved) modalMessageStatic("Move incomplete",{"The copy completed, but the original could not be removed completely.",
+                                                        "Review both locations before trying again."});
+  else toastStatic("Transfer complete");
 }
 
 static std::string nextSmbId(){
@@ -4533,25 +4176,21 @@ static std::vector<BrowserItem> browserItems(const std::string &current,bool &op
     items.push_back({uiText(pinned?"Unpin folder":"Pin folder"),current,BrowserItemKind::Favorite,true});
   }
   items.push_back({uiText("Parent folder"),parentFolder(current),BrowserItemKind::Up,true});
-  DIR *directory=opendir(current.c_str());
-  if(!directory){opened=false;return items;}
-  std::vector<BrowserItem> entries;struct dirent *entry;
-  while((entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    const std::string path=joinPath(current,entry->d_name);struct stat info{};
-    bool isDirectory=entry->d_type==DT_DIR;
-    if(entry->d_type==DT_UNKNOWN||entry->d_type==DT_LNK){if(stat(path.c_str(),&info)!=0)continue;isDirectory=S_ISDIR(info.st_mode);}
-    else if(!isDirectory&&stat(path.c_str(),&info)!=0)continue;
-    if(imageOnly&&!isDirectory){
+  std::vector<FolderEntry> listed;
+  if(!ListFolder(current,listed)&&listed.empty()){opened=false;return items;}
+  std::vector<BrowserItem> entries;
+  for(const FolderEntry &entry:listed){
+    if(!entry.folder&&!entry.file)continue;
+    const std::string path=joinPath(current,entry.name);
+    if(imageOnly&&!entry.folder){
       const size_t dot=path.find_last_of('.');std::string extension=dot==std::string::npos?std::string{}:path.substr(dot);
       std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char value){return (char)std::tolower(value);});
       if(extension!=".png"&&extension!=".jpg"&&extension!=".jpeg"&&extension!=".webp"&&extension!=".bmp")continue;
     }
-    entries.push_back({std::string(entry->d_name)+(isDirectory?"/":""),path,
-      isDirectory?BrowserItemKind::Directory:BrowserItemKind::File,isDirectory,
-      isDirectory?std::string{}:browseFmtSize((long long)info.st_size)});
+    entries.push_back({entry.name+(entry.folder?"/":""),path,
+      entry.folder?BrowserItemKind::Directory:BrowserItemKind::File,entry.folder,
+      entry.folder?std::string{}:humanBytes(entry.size)});
   }
-  closedir(directory);
   std::sort(entries.begin(),entries.end(),[](const BrowserItem &left,const BrowserItem &right){
     if(left.directory!=right.directory)return left.directory>right.directory;
     return strcasecmp(left.label.c_str(),right.label.c_str())<0;
@@ -4585,19 +4224,8 @@ static bool toggleFavorite(const std::string &path){
 }
 
 static bool installBrowserFile(const BrowserItem &item){
-  if(item.kind!=BrowserItemKind::File)return false;
-  struct stat info{};
-  if(stat(item.path.c_str(),&info)!=0||!S_ISREG(info.st_mode)||info.st_size<=0){
-    modalMessageStatic("File unavailable",{"The selected file is no longer available."});return false;
-  }
-  ImportFileType type;
-  if(importFileType(item.label,ImportKind::PackageLicense,&type)){
-    return stagePackageOrLicense({item.path,fileNameOf(item.path),parentFolder(item.path),(long long)info.st_size,type});
-  }
-  if(importFileType(item.label,ImportKind::FirmwarePup,&type)){
-    return stageFirmwarePup({item.path,fileNameOf(item.path),parentFolder(item.path),(long long)info.st_size,type});
-  }
-  return false;
+  const auto type=importType(item.path);
+  return type&&installFile({item.path,fileNameOf(item.path),*type});
 }
 
 static bool browserFolderIsVitaContent(const std::string &path){
@@ -4610,34 +4238,20 @@ static bool browserFolderIsVitaContent(const std::string &path){
   }
   return false;
 }
-static bool installBrowserFolder(const BrowserItem &item){
-  if(item.kind!=BrowserItemKind::Directory)return false;
-  if(remove(INSTALL_ZRIF)!=0&&errno!=ENOENT){
-    modalMessageStatic("Import failed",{"A stale zRIF request could not be removed."});return false;
-  }
-  if(!writeAtomicText(INSTALL_TARGET,item.path+"\n")){
-    modalMessageStatic("Import failed",{"The one-shot installer request could not be written."});return false;
-  }
-  toastStatic("Starting Vita3K installer");
-  g_pendingInstall=true;return true;
-}
 
 static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
   if(item.kind!=BrowserItemKind::Directory&&item.kind!=BrowserItemKind::File)return false;
   enum Action{Install,Copy,Move,Rename,Pin};
   std::vector<Action> actions;std::vector<std::string> labels;
-  ImportFileType importType;bool installable=false;
   if(item.kind==BrowserItemKind::File){
-    if(importFileType(item.label,ImportKind::PackageLicense,&importType)){
-      installable=true;actions.push_back(Install);
-      labels.push_back(importType==ImportFileType::Package?"Install Vita package"
-        :importType==ImportFileType::Archive?(fileExtensionLower(item.path)==".vpk"?"Install Vita app (VPK)":"Install Vita archive")
-        :"Install Vita license");
-    } else if(importFileType(item.label,ImportKind::FirmwarePup,&importType)){
-      installable=true;actions.push_back(Install);labels.push_back("Use as Vita firmware");
+    if(const auto type=importType(item.path)){
+      actions.push_back(Install);
+      labels.push_back(*type==ImportType::Package?"Install Vita package":*type==ImportType::Firmware?"Use as Vita firmware":
+        *type==ImportType::License?"Install Vita license":
+        fileExtension(item.path)==".vpk"?"Install Vita app (VPK)":"Install Vita archive");
     }
-  } else if(item.kind==BrowserItemKind::Directory&&browserFolderIsVitaContent(item.path)){
-    installable=true;actions.push_back(Install);labels.push_back("Install Vita content (folder)");
+  } else if(item.path.rfind("sdmc:/",0)==0&&browserFolderIsVitaContent(item.path)){   // (the installer only has the SD card)
+    actions.push_back(Install);labels.push_back("Install Vita content (folder)");
   }
   actions.push_back(Copy);labels.push_back("Copy");
   actions.push_back(Move);labels.push_back("Move");
@@ -4651,7 +4265,7 @@ static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
   const int selected=dropdown(row,choices.data(),(int)choices.size(),-1,true);
   if(selected<0||selected>=(int)actions.size())return false;
   switch(actions[selected]){
-    case Install:return installable&&(item.kind==BrowserItemKind::Directory?installBrowserFolder(item):installBrowserFile(item));
+    case Install:return item.kind==BrowserItemKind::Directory?requestInstall(item.path):installBrowserFile(item);
     case Copy:g_fileClipboard={item.path,false};toastStatic("Copied to clipboard");return false;
     case Move:g_fileClipboard={item.path,true};toastStatic("Move queued");return false;
     case Rename:{
@@ -4662,7 +4276,7 @@ static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
       const std::string destination=joinPath(parentFolder(item.path),newName);struct stat destinationInfo{};
       if(lstat(destination.c_str(),&destinationInfo)==0){modalMessageStatic("Rename failed",{"An item with that name already exists."});return false;}
       if(rename(item.path.c_str(),destination.c_str())!=0){modalMessage("Rename failed",{strerror(errno)});return false;}
-      replaceFavoritePathPrefix(item.path,destination);toastStatic("Renamed");return true;
+      replaceFavoritePathPrefix(item.path,destination);g_rescanAfterSettings=true;toastStatic("Renamed");return true;
     }
     case Pin:return toggleFavorite(item.path);
   }
@@ -4695,14 +4309,23 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
     list.Layout(panel,(int)items.size(),groups,true);
     drawRows(list,sel,row);
   });
+  std::string left;   // the folder that was open before its parent
   const auto enter=[&](const std::string &path){current=path;sel=0;};
+  const auto leave=[&](const std::string &parent){left=current;enter(parent);};
   std::uint64_t usbGeneration=Vita3KLauncher::Storage::UsbStatusGeneration();
   beginScreenFx();
   for(;;){
-    bool opened=false;items=browserItems(current,opened,imageMode);
+    bool opened=false;
+    // (the network can take a while)
+    if(deviceOf(current).rfind("v3ksmb_",0)==0)
+      runBusyTask("Reading network folder",current,[&]{items=browserItems(current,opened,imageMode);});
+    else items=browserItems(current,opened,imageMode);
     if(!opened){modalMessage("Folder unavailable",{current,"",uiText("The device may be disconnected.")});enter({});continue;}
     const int count=(int)items.size();
     if(!count){current.clear();continue;}
+    if(!left.empty())for(int index=0;index<count;index++)
+      if(items[index].kind!=BrowserItemKind::Up&&pathIdentity(items[index].path)==pathIdentity(left))sel=index;
+    left.clear();
     sel=std::clamp(sel,0,count-1);
     list.Reset();
     bool rebuild=false;
@@ -4713,8 +4336,8 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
       if(generation!=usbGeneration){
         usbGeneration=generation;
         if(!current.empty()&&isUsbStoragePath(current)){
-          DIR *test=opendir(current.c_str());
-          if(test)closedir(test);else {modalMessageStatic("USB storage removed",{"The current USB device was disconnected."});enter({});rebuild=true;continue;}
+          struct stat info{};
+          if(stat(current.c_str(),&info)!=0){modalMessageStatic("USB storage removed",{"The current USB device was disconnected."});enter({});rebuild=true;continue;}
         } else if(current.empty()){rebuild=true;continue;}
       }
       SDL_Event event;navRepeat();
@@ -4724,14 +4347,14 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
         const BrowserItem item=items[sel];
         if(input.kind==RowInput::Back){
           if(current.empty())return g_pendingInstall;
-          enter(parentFolder(current));rebuild=true;
+          leave(parentFolder(current));rebuild=true;
         } else if(input.kind==RowInput::Button){
           if(input.value==SDL_CONTROLLER_BUTTON_START&&current.empty()&&!item.storageId.empty()){
             if(confirmBox("Safely eject USB?",{item.label,uiText("Close files using this drive before ejecting.")})){
               std::string error;
               if(Vita3KLauncher::Storage::SafelyEjectUsb(item.storageId,&error)){
                 toastStatic("USB drive can now be removed");rebuild=true;
-              } else modalMessage("USB eject failed",{error});
+              } else modalMessage("USB eject failed",{uiText(error.c_str())});
             }
           } else if(input.value==BTN_X&&!imageMode){
             if(browserActions(item,list.RowRect(sel)))rebuild=true;
@@ -4741,14 +4364,11 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
           switch(item.kind){
             case BrowserItemKind::Paste:executePaste(current);rebuild=true;break;
             case BrowserItemKind::Favorite:toggleFavorite(current);rebuild=true;break;
-            case BrowserItemKind::Up:case BrowserItemKind::Directory:enter(item.path);rebuild=true;break;
+            case BrowserItemKind::Up:leave(item.path);rebuild=true;break;
+            case BrowserItemKind::Directory:enter(item.path);rebuild=true;break;
             case BrowserItemKind::ManageSmb:networkSharesScreen();rebuild=true;break;
             case BrowserItemKind::Location:case BrowserItemKind::Smb:
-              if(ensurePathMounted(item.path)){
-                DIR *test=opendir(item.path.c_str());
-                if(test){closedir(test);enter(item.path);rebuild=true;}
-                else modalMessage("Location unavailable",{item.path});
-              }
+              if(ensurePathMounted(item.path)){enter(item.path);rebuild=true;}
               break;
             case BrowserItemKind::File:
               if(imageMode){*selectedImage=item.path;return false;}
@@ -4881,18 +4501,18 @@ static void homebrewModulesScreen(){
 
   auto installRow=[&](){
     const ModuleEntry &entry=modules_entry(sel);
-    std::atomic_bool cancel{false};
-    drawStatus(uiText("Contacting GitHub"),entry.repo);drawLauncherMark();presentUi();
     std::string error;
-    const int result=modules_install(sel,&cancel,error);
+    int result=MODULE_CANCELLED;
+    runCancellableTask("Contacting GitHub",entry.repo,[&](const std::atomic_bool &cancel){ result=modules_install(sel,&cancel,error); });
     modules_refresh();
+    if(result==MODULE_CANCELLED) return;
     if(result==MODULE_OK)
       toast((std::string(entry.name)+": "+uiText("Installed")).c_str());
     else if(result==MODULE_UP_TO_DATE)
       toast((std::string(entry.name)+": "+uiText("Up to date")).c_str());
     else
       modalMessage(modules_error_text(result),
-        {error.empty()?uiText("The module could not be installed."):error});
+        {uiText(error.empty()?"The module could not be installed.":error.c_str())});
   };
 
   const SettingsPage open;
@@ -5047,15 +4667,11 @@ static std::string userDirectory(const std::string &id){
 
 static std::vector<VitaUser> loadVitaUsers(){
   std::vector<VitaUser> users;
-  DIR *dir=opendir(USER_DIR);
-  if(!dir) return users;
-  while(dirent *entry=readdir(dir)){
-    const std::string name=entry->d_name;
-    if(name.empty()||name=="."||name=="..") continue;
-    const std::string path=userDirectory(name);
-    struct stat info{};
-    if(stat(path.c_str(),&info)!=0||!S_ISDIR(info.st_mode)) continue;
-
+  std::vector<FolderEntry> entries;
+  ListFolder(USER_DIR,entries);
+  for(const FolderEntry &entry:entries){
+    if(!entry.folder) continue;
+    const std::string &name=entry.name,path=userDirectory(name);
     tinyxml2::XMLDocument doc;
     if(doc.LoadFile((path+"/user.xml").c_str())!=tinyxml2::XML_SUCCESS) continue;
     const tinyxml2::XMLElement *root=doc.FirstChildElement("user");
@@ -5069,7 +4685,6 @@ static std::vector<VitaUser> loadVitaUsers(){
     user.name=(label&&*label)?label:user.id;
     users.push_back(std::move(user));
   }
-  closedir(dir);
   std::sort(users.begin(),users.end(),[](const VitaUser &a,const VitaUser &b){return a.id<b.id;});
   return users;
 }
@@ -5132,6 +4747,19 @@ static void setCurrentUserId(const std::string &id){
 // SceNpManager rejects names longer than this, which breaks trophy-using titles.
 static constexpr size_t kUserNameMax=16;
 
+// Deletes folders on the SD card. True when nothing is left of them.
+static bool deleteFolders(const std::string &detail,const std::vector<std::string> &folders){
+  bool gone=true;
+  runBusyTask("Deleting...",detail,[&]{
+    for(const std::string &folder:folders){
+      struct stat info{};
+      if(stat(folder.c_str(),&info)==0) gone&=R_SUCCEEDED(fsdevDeleteDirectoryRecursively(folder.c_str()));
+    }
+  });
+  if(!gone) modalMessageStatic("Delete failed",{"Some files could not be removed."});
+  return gone;
+}
+
 // What can be done with a user.
 static void userPage(const VitaUser &user){
   static const char *titles[3]={"Use this user","Rename","Delete"};
@@ -5178,10 +4806,9 @@ static void userPage(const VitaUser &user){
                  {user.name+" ("+user.id+")","",
                   uiText("All of this user's save data and trophies are deleted."),
                   uiText("Installed games and their files are not touched.")},"Delete")){
-        rmrf(userDirectory(user.id));
-        fsdevCommitDevice("sdmc");
+        const bool gone=deleteFolders(user.name,{userDirectory(user.id)});
         if(user.id==currentUserId()) setCurrentUserId("");
-        toastStatic("User deleted");
+        if(gone) toastStatic("User deleted");
       } else continue;
       return;
     }
@@ -5677,24 +5304,6 @@ static const char *gridDbErrorText(int result) {
   return "SteamGridDB returned an unexpected error.";
 }
 
-static bool runCancellableNetworkTask(const char *title,const std::string &detail,
-                                      const std::function<void(const std::atomic_bool&)> &task){
-  std::atomic_bool cancel{false},complete{false};
-  std::thread worker([&]{task(cancel);complete.store(true,std::memory_order_release);
-    wakeUi();});
-  beginScreenFx();
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;touchFeed(event,&x,&y);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)cancel.store(true,std::memory_order_release);}
-    drawStatus(uiText(title),uiText(cancel.load(std::memory_order_acquire)?"Cancelling...":detail.c_str()));
-    if(!cancel.load(std::memory_order_acquire))drawFooterHints({{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
-  }
-  if(worker.joinable())worker.join();
-  return !cancel.load(std::memory_order_acquire);
-}
-
 // A picture beside a page's content, or above it on an upright page.
 static SDL_FRect artworkPanel(bool background=false){
   if(g_launcherPortrait) return {ui::Margin(),ui::TOP,SW-ui::Margin()*2,background?387.f:430.f};
@@ -5745,7 +5354,7 @@ static int chooseCoverArtwork(const std::vector<GridDbArtwork> &artworks,const c
     releasePreview(); previewFailed=false;
     const std::string &url=artworks[index].thumbnailUrl.empty()?artworks[index].url:artworks[index].thumbnailUrl;
     int result=GRIDDB_CANCELLED;
-    runCancellableNetworkTask("Loading artwork preview",gameName?gameName:"",
+    runCancellableTask("Loading artwork preview",gameName?gameName:"",
       [&](const std::atomic_bool &cancel){ result=griddb_download_image(url,temporary,&cancel); });
     if(result==GRIDDB_OK) preview=loadFittedTexture(temporary,(int)previewPanel.w-40,(int)previewPanel.h-40);
     previewFailed=preview==nullptr; remove(temporary.c_str());
@@ -5794,7 +5403,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   for(;;){
     std::vector<GridDbGameResult> matches;
     int searchResult=GRIDDB_CANCELLED;
-    if(!runCancellableNetworkTask("Download cover","Searching SteamGridDB...",
+    if(!runCancellableTask("Download cover","Searching SteamGridDB...",
        [&](const std::atomic_bool &cancel){ searchResult=griddb_search_games(key,query,matches,&cancel); })) return;
     if(searchResult==GRIDDB_NO_KEY){
       if(!promptAndSaveSteamGridDbKey("SteamGridDB API key rejected",false)) return;
@@ -5825,13 +5434,13 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
 
   std::vector<GridDbArtwork> artworks;
   int result=GRIDDB_CANCELLED;
-  if(!runCancellableNetworkTask("Download cover","Loading available artwork...",
+  if(!runCancellableTask("Download cover","Loading available artwork...",
      [&](const std::atomic_bool &cancel){ result=griddb_fetch_artworks(key,selectedGame.id,artworks,&cancel); })) return;
   if(result!=GRIDDB_OK){ modalMessage("Artwork search failed",{uiText(gridDbErrorText(result))}); return; }
   int artworkIndex=chooseCoverArtwork(artworks,selectedGame.name.c_str());
   if(artworkIndex<0) return;
 
-  const bool continueArtwork=runCancellableNetworkTask("Download cover","Downloading selected cover...",
+  const bool continueArtwork=runCancellableTask("Download cover","Downloading selected cover...",
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(artworks[artworkIndex].url,coverPath(g),&cancel); });
   if(result!=GRIDDB_OK){ if(continueArtwork) toastStatic("Cover download failed"); return; }
   reloadCover(g);
@@ -5840,7 +5449,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   storeSave(g_global,LAUNCHER_INI);
   if(!continueArtwork) return;
   std::vector<GridDbArtwork> backgrounds;
-  if(!runCancellableNetworkTask("Loading background artwork",selectedGame.name.c_str(),
+  if(!runCancellableTask("Loading background artwork",selectedGame.name.c_str(),
      [&](const std::atomic_bool &cancel){ result=griddb_fetch_backgrounds(key,selectedGame.id,backgrounds,&cancel); })) return;
   if(result==GRIDDB_NOT_FOUND){
     storeSet(g_global,artworkKey(g,"BackgroundMissing").c_str(),"true");
@@ -5852,7 +5461,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   }
   const int backgroundIndex=chooseCoverArtwork(backgrounds,selectedGame.name.c_str(),true);
   if(backgroundIndex<0){ toastStatic("Cover downloaded"); return; }
-  runCancellableNetworkTask("Downloading selected background",selectedGame.name.c_str(),
+  runCancellableTask("Downloading selected background",selectedGame.name.c_str(),
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(backgrounds[backgroundIndex].url,backgroundPath(g),&cancel); });
   if(result==GRIDDB_OK){ reloadBackground(g); toastStatic("Cover and background downloaded"); }
   else if(result!=GRIDDB_CANCELLED)
@@ -5863,7 +5472,7 @@ static void importCoverFromFile(Game &g){
   const std::string selected=browseCoverImage(parentFolder(g.path));if(selected.empty())return;
   mkdir(COVERS_DIR,0777);const std::string destination=coverPath(g),temporary=destination+".tmp";
   bool imported=false;std::string reason,detail;
-  if(!runCancellableNetworkTask("Importing local cover",fileNameOf(selected),[&](const std::atomic_bool &cancel){
+  if(!runCancellableTask("Importing local cover",fileNameOf(selected),[&](const std::atomic_bool &cancel){
     const auto fail=[&](const char *message,const char *technical=nullptr){reason=message;if(technical)detail=technical;remove(temporary.c_str());};
     struct stat info{};if(cancel.load())return;
     if(stat(selected.c_str(),&info)!=0||!S_ISREG(info.st_mode)){fail("The selected cover file is unavailable.",strerror(errno));return;}
@@ -5945,7 +5554,7 @@ static void coverSettings(Game &g){
 static void downloadCompatibilityDatabase(){
   if(!g_networkReady){toastStatic("No network connection is available");return;}
   int result=COMPATDB_NO_NET;
-  if(!runCancellableNetworkTask("Compatibility database",
+  if(!runCancellableTask("Compatibility database",
         "Checking Vita3K for a newer compatibility database",
         [&](const std::atomic_bool &cancel){result=compatdb_update(CACHE_DIR,&cancel);}))
     return;
@@ -5987,7 +5596,7 @@ static void downloadAllCovers() {
   std::vector<ArtworkResult> downloaded;
   const std::string detail=std::to_string(pending.size())+" "+uiText("games queued");
   std::atomic_int lastResult{GRIDDB_OK};
-  const bool finished=runCancellableNetworkTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
+  const bool finished=runCancellableTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
     for(const auto &job:pending){
       if(taskCancel.load(std::memory_order_acquire)) break;
       ArtworkResult saved;saved.gameKey=job.gameKey;saved.id=job.id;
@@ -6048,7 +5657,7 @@ static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   std::string key = storeGet(g_global,"Wrapper/SteamGridDBKey","");
   if(!key.empty()){
     int nf=0;
-    runCancellableNetworkTask("Choose an icon","Fetching icons for "+g.title,
+    runCancellableTask("Choose an icon","Fetching icons for "+g.title,
       [&](const std::atomic_bool &cancel){nf=griddb_fetch_icons(key,g.title,tmp,14,&cancel);});
     for(int i=0;i<nf;i++){ char p[300]; snprintf(p,sizeof(p),"%s/gicon_%d.png",tmp.c_str(),i); paths.push_back(p); }
   }
@@ -6185,22 +5794,6 @@ static void forwarderWizard(Game &g) {
   if(iconTex) SDL_DestroyTexture(iconTex);
 }
 
-// Recursively delete a directory tree (a Vita app is a folder under ux0/app).
-static void rmrf(const std::string &path) {
-  if (DIR *d = opendir(path.c_str())) {
-    struct dirent *e;
-    while ((e = readdir(d))) {
-      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-      std::string c = path + "/" + e->d_name;
-      struct stat st;
-      if (stat(c.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) rmrf(c);
-      else remove(c.c_str());
-    }
-    closedir(d);
-  }
-  rmdir(path.c_str());
-}
-
 // The picture of a game's card: its background, or else its cover out of focus.
 static ui::Card gameCard(Game &game){
   g_cover_budget=std::max(g_cover_budget,2);
@@ -6309,6 +5902,39 @@ static void drawGameMenu(Game &game,int selection){
     else ui::DrawPill(rects[index],items[index].tile,selection==index);
   }
 }
+static std::vector<std::string> cacheFolders(const Game &game){
+  std::vector<std::string> folders;
+  for(const char *folder:{"cache/shaders/",
+#ifdef __SWITCH2__
+                          "cache/shaders-nx2/","cache/shaders-drako3d/",
+#else
+                          "cache/shaders-deko3d/",
+#endif
+                          "cache/shaderlog/","shaderlog/"})
+    folders.push_back(std::string(DATA_DIR)+"/"+folder+game.title_id);
+  return folders;
+}
+
+// The game with its updates, add-ons and caches. Save data and the license stay.
+static bool deleteGame(const Game &game){
+  const std::string ux0="sdmc:/switch/vita3k/vita/ux0/";
+  std::vector<std::string> folders=cacheFolders(game);
+  folders.insert(folders.end(),{game.path,ux0+"patch/"+game.title_id});
+  bool shared=false;   // its add-ons, with another game
+  runBusyTask("Deleting...",game.title,[&]{
+    shared=std::any_of(g_games.begin(),g_games.end(),[&](const Game &other){
+      return other.key!=game.key&&sfoString(other.path+"/sce_sys/param.sfo","INSTALL_DIR_ADDCONT")==game.title_id; });
+  });
+  if(!shared) folders.push_back(ux0+"addcont/"+game.title_id);
+  if(!deleteFolders(game.title,folders)&&regularFileExists(game.path+"/sce_sys/param.sfo")) return false;
+  remove(coverPath(game).c_str());
+  remove(backgroundPath(game).c_str());
+  remove((std::string(GAMECFG_DIR)+"/"+game.key+".ini").c_str());
+  storeRemove(g_titles,game.key.c_str()); storeSave(g_titles,TITLES_INI);
+  storeRemove(g_recent,game.key.c_str()); storeSave(g_recent,RECENT_INI);
+  return true;
+}
+
 static int perGameMenu(Game &g) {
   int sel=0;
   // load this game's override store
@@ -6371,16 +5997,7 @@ static int perGameMenu(Game &g) {
             case GameAction::Shortcut: forwarderWizard(g); break;
             case GameAction::ClearCache:
               if(confirmBox("Clear cache?", { g.title, "", uiText("Deletes compiled shaders and shader logs."), uiText("Save data and game files are not changed.") })){
-                rmrf(std::string(CACHE_DIR)+"/shaders/"+g.title_id);
-#ifdef __SWITCH2__
-                rmrf(std::string(CACHE_DIR)+"/shaders-nx2/"+g.title_id);
-                rmrf(std::string(CACHE_DIR)+"/shaders-drako3d/"+g.title_id);
-#else
-                rmrf(std::string(CACHE_DIR)+"/shaders-deko3d/"+g.title_id);
-#endif
-                rmrf(std::string(CACHE_DIR)+"/shaderlog/"+g.title_id); // compatibility with older layouts
-                rmrf(std::string(DATA_DIR)+"/shaderlog/"+g.title_id);
-                toastStatic("Cache cleared");
+                if(deleteFolders(g.title,cacheFolders(g))) toastStatic("Cache cleared");
               }
               break;
             case GameAction::ClearSettings:
@@ -6389,17 +6006,11 @@ static int perGameMenu(Game &g) {
                 toastStatic("Per-game settings cleared");
               }
               break;
-            case GameAction::Delete:                          // delete the app folder from the SD entirely
-              if(confirmBox("Delete game?", { g.title, "", uiText("This permanently deletes the game from the SD card."),
-                                              uiText("This cannot be undone.") },"Delete")){
-                rmrf(g.path);                         // ux0/app/<TITLEID> tree
-                remove(coverPath(g).c_str());
-                remove(backgroundPath(g).c_str());
-                remove(gp.c_str());                   // its per-game settings
-                storeRemove(g_titles, g.key.c_str()); storeSave(g_titles, TITLES_INI);  // rename entry
-                storeRemove(g_recent, g.key.c_str()); storeSave(g_recent, RECENT_INI);  // play history
+            case GameAction::Delete:
+              if(confirmBox("Delete game?",{g.title,"",uiText("The game, its updates and its add-ons are deleted from the SD card. Save data is kept."),
+                                            uiText("This cannot be undone.")},"Delete")&&deleteGame(g)){
                 toastStatic("Game deleted");
-                return 2;                              // tell the caller to re-scan
+                return 2;
               }
               break;
           }
@@ -6693,37 +6304,6 @@ static void renderGrid(int selection){
   presentUi();
 }
 
-// ---------------------------------------------------------------------------
-// Self-contained release: the emulator is bundled inside the launcher's RomFS.
-// It is copied lazily when a game or installer is launched so opening the
-// library never waits for a large first-boot extraction.
-// `detail` is a second, smaller line for the thing being worked on (a file name).
-static void drawSetupProgress(int pct, const char *msg, const char *detail, bool cancellable) {
-  drawStatus(msg?msg:"",detail?detail:"",pct/100.0,std::to_string(pct)+"%");
-  if(cancellable) drawFooterHints({{"B","Cancel"}});
-  else drawLauncherMark();
-  presentUi();
-}
-
-// ---------------------------------------------------------------------------
-// Firmware setup: graphical download of the three PS Vita firmware PUPs, then
-// hand off to the emulator installer (Vita3K.nro --install) via g_pendingInstall.
-// ---------------------------------------------------------------------------
-// firmware_download_all() progress hook: repaint the full-screen setup progress
-// as the transfer ticks (drain input so the applet stays responsive). Shows the
-// live speed and downloaded/total size the downloader now reports.
-static void fwProgressCb(int idx, int total, int pct, const char *label,
-                         double mbps, long long dlnow, long long dltotal) {
-  if (!beginUiFrame()) return;
-  SDL_Event e; while (pollUiEvent(e)) { /* discard: keep the queue drained */ }
-  const double dlMB = (double)dlnow / (1024.0 * 1024.0);
-  char msg[160],amount[64];
-  snprintf(msg, sizeof(msg), "%s  (%d/%d)", label, idx, total);
-  if (dltotal > 0) snprintf(amount, sizeof(amount), "%.0f / %.0f MB  -  %.1f MB/s", dlMB, (double)dltotal / (1024.0 * 1024.0), mbps);
-  else snprintf(amount, sizeof(amount), "%.0f MB  -  %.1f MB/s", dlMB, mbps);
-  drawSetupProgress(pct, msg, amount);
-}
-
 // Firmware setup screen: shows install status + three actions -- "Download &
 // install" (fetch the 3 PUPs), the full file manager, and "Install staged
 // files" for PUPs already copied into install/. All end at the same chainload via g_pendingInstall; the
@@ -6764,23 +6344,32 @@ static void firmwareSetupFlow() {
       modalMessageStatic("Network unavailable",{"Firmware download needs an initialized network connection.",
         "Use Library & storage > File manager instead."});return false;
     }
-    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-    int rc = firmware_download_all(fwProgressCb);
-    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-    if(rc==0){
-      toastStatic("Firmware downloaded - installing...");
-      g_pendingInstall = true;           // main() chainloads Vita3K.nro --install
-      return true;
-    }
-    const char *failure = rc==1?"Could not download the pre-install firmware.":
-      rc==2?"Could not download the system firmware.":
-      rc==3?"Could not download the firmware system data.":"Could not download a firmware file.";
+    FirmwareProgress progress;
+    const char *failure=nullptr;
+    Uint32 measured=SDL_GetTicks();
+    std::uint64_t before=0;
+    double speed=0;
+    runTask([&]{ failure=firmware_download(progress); },&progress.cancel,[&]{
+      static const char *names[]={"pre-install firmware","firmware","firmware system data / font"};
+      const int file=progress.file;
+      const std::uint64_t done=progress.done,total=progress.total;
+      const Uint32 now=SDL_GetTicks();
+      if(now-measured>=1000){
+        speed=done>before?(done-before)/1048.576/(now-measured):0;
+        measured=now;
+        before=done;
+      }
+      char amount[96];
+      snprintf(amount,sizeof(amount),"%.0f / %.0f MB  -  %.1f MB/s",done/1048576.0,total/1048576.0,speed);
+      return TaskView{uiText("Downloading..."),uiText(names[file])+"  ("+std::to_string(file+1)+"/3)",total?(double)done/total:0.0,amount};
+    });
+    if(progress.cancel) return false;
+    if(!failure) return requestInstall({});
     modalMessage("Firmware download failed", {
       uiText(failure),
       "",
       uiText("Make sure the console is online and DNS is reachable."),
       uiText("Try again, or copy the PUP files from SD, USB, or SMB instead.") });
-    installed = firmware_is_installed();
     return false;
   };
   auto doImport = [&]() -> bool {
@@ -6793,11 +6382,7 @@ static void firmwareSetupFlow() {
   // the same emulator installer. If any are missing, tell the user what to copy.
   auto doLocal = [&]() -> bool {
     std::vector<std::string> missing;
-    if(firmware_local_files_present(&missing)){
-      toastStatic("Installing firmware from local files...");
-      g_pendingInstall = true;           // main() chainloads Vita3K.nro --install
-      return true;
-    }
+    if(firmware_local_files_present(&missing)) return requestInstall({});
     std::vector<std::string> lines = {
       uiText("Copy the PS Vita firmware PUP files into:"),
       "sdmc:/switch/vita3k/install/",
@@ -6927,14 +6512,16 @@ static bool ensureEmu() {
     remove(tmp.c_str());
     return false;
   }
-  static char buf[1 << 16]; size_t n; bool ok = true; long long written = 0; int lastPct = -1;
-  const std::string progressText=uiText("Preparing Vita3K...");
+  std::vector<char> buffer(1024 * 1024);
+  setvbuf(in, nullptr, _IONBF, 0);
+  setvbuf(out, nullptr, _IONBF, 0);
+  size_t n; bool ok = true; long long written = 0; int lastPct = -1;
   Sha256Context hashContext;
   sha256ContextCreate(&hashContext);
   appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-    if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
-    sha256ContextUpdate(&hashContext,buf,n);
+  while ((n = fread(buffer.data(), 1, buffer.size(), in)) > 0) {
+    if (fwrite(buffer.data(), 1, n, out) != n) { ok = false; break; }
+    sha256ContextUpdate(&hashContext,buffer.data(),n);
     written += (long long)n;
     int pct = (int)((unsigned __int128)written * 100 / sourceStat.st_size);
     if (pct != lastPct) {
@@ -6944,7 +6531,9 @@ static bool ensureEmu() {
         if(!beginUiFrame()){ ok=false; break; }
         SDL_Event event; while(pollUiEvent(event)) {}
         if(g_exitRequested){ ok=false; break; }
-        drawSetupProgress(pct, progressText.c_str());
+        drawStatus(uiText("Preparing Vita3K..."),{},pct/100.0,std::to_string(pct)+"%");
+        drawLauncherMark();
+        presentUi();
       }
       lastPct = pct;
     }
@@ -7202,8 +6791,7 @@ int main(int argc, char **argv){
     if(!ensureDirectory(directory)) return startupFailure("Could not create the Vita3K data directories.");
   shareLsfgDll();
   compatdb_load(CACHE_DIR);
-  std::string importRecoveryError;
-  const bool importRecoveryOk=recoverInterruptedImports(importRecoveryError);
+  cleanInstallFolder();
 
   storeLoad(g_titles, TITLES_INI);
   storeLoad(g_recent, RECENT_INI);
@@ -7300,7 +6888,6 @@ int main(int argc, char **argv){
     startStorageWorker();
   }
   if(!updateRecoveryOk) modalMessage("Update recovery failed",{updateRecoveryError,uiText("The installed launcher was left unchanged where possible.")});
-  if(!importRecoveryOk) modalMessage("Import recovery failed",{importRecoveryError,uiText("No new installer job was started.")});
   loadLibraryOrganization();
   if(!directGameRequested) startGameScan();
 
@@ -7439,7 +7026,11 @@ int main(int argc, char **argv){
           if(!g_settingsFocused)if(Game *game=visibleGame(sel)){
             const std::string key=game->key;const int result=perGameMenu(*game);
             if(result==1)selectGame(*game);
-            else if(result==2){startGameScan();sel=0;keepLibrarySelection=false;}
+            else if(result==2){
+              releaseGameArtwork(*game);
+              g_games.erase(g_games.begin()+(game-g_games.data()));
+              applySort();
+            }
             else {applySort();sel=visibleIndexForKey(key);}
             beginScreenFx();
           }
