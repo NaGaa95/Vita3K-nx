@@ -9,7 +9,7 @@
 #
 # Everything that differs from the Switch build is behind NINTENDO_SWITCH2 here
 # and __SWITCH2__ in the sources:
-#   * The Switch 2 Mesa SDK (mesa-26.3.1-switch2-horizon-sdk.zip, NVK + EGL/GL
+#   * The Switch 2 Mesa SDK (mesa-*-switch2-horizon-sdk.zip, NVK + EGL/GL
 #     with nvc0 and Zink). Its libEGL.a and libvulkan.a are GNU ld linker
 #     scripts naming the real archives beside them, so its lib directory is
 #     searched before every other one (OunceVK's libEGL.a/libvulkan.a in
@@ -32,19 +32,18 @@ include_directories("${VITA3K_NX2_PLATFORM_DIR}")
 # Switch 2 Mesa SDK (NVK, EGL, GL with nvc0 and Zink)
 # ---------------------------------------------------------------------------
 set(SWITCH2_MESA_SDK "" CACHE PATH
-	"portlibs/switch2 prefix of the extracted mesa-26.3.1-switch2-horizon-sdk.zip (scripts/prepare-switch2-mesa-sdk.sh)")
+	"portlibs/switch2 prefix of an extracted Switch 2 Mesa SDK, instead of the newest one of mesa-nx")
 if(NOT SWITCH2_MESA_SDK AND DEFINED ENV{VITA3K_SWITCH2_MESA_SDK})
 	set(SWITCH2_MESA_SDK "$ENV{VITA3K_SWITCH2_MESA_SDK}" CACHE PATH
 		"portlibs/switch2 prefix of the extracted Switch 2 Mesa SDK" FORCE)
 endif()
 if(NOT SWITCH2_MESA_SDK)
-	message(FATAL_ERROR
-		"SWITCH2_MESA_SDK is required. Run scripts/prepare-switch2-mesa-sdk.sh --archive "
-		"<mesa-26.3.1-switch2-horizon-sdk.zip> and configure with -DSWITCH2_MESA_SDK=<its output>.")
+	execute_process(COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/prepare-mesa-sdk.sh" switch2
+		OUTPUT_VARIABLE SWITCH2_MESA_SDK
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+		COMMAND_ERROR_IS_FATAL ANY)
 endif()
 file(REAL_PATH "${SWITCH2_MESA_SDK}" SWITCH2_MESA_SDK EXPAND_TILDE)
-set(SWITCH2_MESA_SDK "${SWITCH2_MESA_SDK}" CACHE PATH
-	"portlibs/switch2 prefix of the extracted Switch 2 Mesa SDK" FORCE)
 
 foreach(_file IN ITEMS
 		include/vulkan/vulkan.h

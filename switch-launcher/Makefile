@@ -6,7 +6,7 @@
 # template.
 #
 # Nintendo Switch 2 (kaiHEN homebrew, scripts/build-switch2.sh):
-#   make SWITCH2=1 SWITCH2_MESA_SDK=<Switch 2 Mesa SDK> SWITCH2_EMU_NRO=<Vita3K-NX2.nro>
+#   make SWITCH2=1 [SWITCH2_MESA_SDK=<Switch 2 Mesa SDK>] SWITCH2_EMU_NRO=<Vita3K-NX2.nro>
 # builds Vita3K-NX2.nro with libounce's switch2_rules, in its own build and RomFS
 # directories (build-switch2), with nx2_platform (vita3k/switch/nx2) and without
 # USB drives (kaiHEN never answers usb:hs) or HOME forwarders (no ns/ncm/spl).
@@ -97,20 +97,19 @@ ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
 # The Switch 2 Mesa SDK (EGL and GLES for SDL2's renderer), never OunceVK.
 SWITCH2_MESA_SDK ?= $(VITA3K_SWITCH2_MESA_SDK)
 ifeq ($(strip $(SWITCH2_MESA_SDK)),)
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
-$(error "Set SWITCH2_MESA_SDK to the extracted Switch 2 Mesa SDK (scripts/prepare-switch2-mesa-sdk.sh)")
+SWITCH2_MESA_SDK := $(shell bash "$(TOPDIR)/../scripts/prepare-mesa-sdk.sh" switch2)
 endif
-endif
+export SWITCH2_MESA_SDK
 PKG_CONFIG := PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(SWITCH2_MESA_SDK)/lib/pkgconfig:$(PORTLIBS)/lib/pkgconfig" pkg-config
 else
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
 SWITCH_VULKAN_SDK ?= $(VITA3K_SWITCH_VULKAN_SDK)
 ifeq ($(strip $(SWITCH_VULKAN_SDK)),)
-PKG_CONFIG := $(PREFIX)pkg-config
-else
-PKG_CONFIG := PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(SWITCH_VULKAN_SDK)/lib/pkgconfig:$(PORTLIBS)/lib/pkgconfig" pkg-config
+SWITCH_VULKAN_SDK := $(shell bash "$(TOPDIR)/../scripts/prepare-mesa-sdk.sh" switch)
 endif
+export SWITCH_VULKAN_SDK
+PKG_CONFIG := PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR= PKG_CONFIG_LIBDIR="$(SWITCH_VULKAN_SDK)/lib/pkgconfig:$(PORTLIBS)/lib/pkgconfig" pkg-config
 endif
 
 PKGS	:=	sdl2 SDL2_ttf SDL2_image libcurl egl
@@ -372,7 +371,7 @@ $(OUTPUT).nro	:	$(TOPDIR)/$(strip $(ROMFS))/emu/Vita3K.nro \
 		$(TOPDIR)/$(strip $(ROMFS))/emu/Vita3K.sha256
 endif
 
-$(OUTPUT).elf	:	$(OFILES) $(STORAGE_LIBS) $(if $(strip $(SWITCH_VULKAN_SDK)),$(wildcard $(SWITCH_VULKAN_SDK)/lib/*.a))
+$(OUTPUT).elf	:	$(OFILES) $(STORAGE_LIBS) $(wildcard $(SWITCH_VULKAN_SDK)/lib/*.a)
 endif
 
 # Version changes affect compiled user agents/updater metadata and the generated NACP.

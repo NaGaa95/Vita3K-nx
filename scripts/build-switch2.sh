@@ -10,7 +10,7 @@
 # (build-switch-*, switch-launcher/build) and output names (Vita3K.nro).
 #
 # Environment:
-#   SWITCH2_MESA_SDK_ZIP       mesa-26.3.1-switch2-horizon-sdk.zip (default: ../mesa-nx/dist/ next to this checkout)
+#   SWITCH2_MESA_SDK_ZIP       mesa-*-switch2-horizon-sdk.zip (default: the newest one in ../mesa-nx/dist)
 #   VITA3K_SWITCH_OPENSSL_DIR  the OpenSSL 4.0.1 build from scripts/prepare-switch-openssl.sh (default
 #                              build-switch-deps/openssl-4.0.1-armv8-crypto; plain ARMv8 code shared with the Switch build)
 #   JOBS                       parallel jobs (default: all CPUs)
@@ -23,7 +23,6 @@ export PATH="/usr/bin:/bin:${PATH:-}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="${ROOT}/build-switch2"
-DEPS_DIR="${ROOT}/build-switch2-deps"
 LAUNCHER_DIR="${ROOT}/switch-launcher"
 CORE_ONLY=0
 CLEAN=0
@@ -71,17 +70,14 @@ for tool in cmake ninja make sha256sum cygpath aarch64-none-elf-gcc; do
 	command -v "${tool}" >/dev/null || { echo "Missing build tool: ${tool}" >&2; exit 1; }
 done
 
-mkdir -p "${BUILD_DIR}/tmp" "${DEPS_DIR}"
+mkdir -p "${BUILD_DIR}/tmp"
 # devkitA64's gcc.exe (LTO in particular) needs a writable Windows temporary directory.
 export TMPDIR="${BUILD_DIR}/tmp"
 TEMP="$(cygpath -m "${TMPDIR}")"
 export TEMP
 export TMP="${TEMP}"
 
-# The Switch 2 Mesa SDK (verified and extracted once).
-MESA_SDK_ZIP="${SWITCH2_MESA_SDK_ZIP:-${ROOT}/../mesa-nx/dist/mesa-26.3.1-switch2-horizon-sdk.zip}"
-MESA_SDK="$(bash "${ROOT}/scripts/prepare-switch2-mesa-sdk.sh" --build-root "${DEPS_DIR}" --archive "${MESA_SDK_ZIP}" | tail -n 1)"
-[[ -d "${MESA_SDK}" ]] || { echo "Could not prepare the Switch 2 Mesa SDK" >&2; exit 1; }
+MESA_SDK="$(bash "${ROOT}/scripts/prepare-mesa-sdk.sh" switch2 "${SWITCH2_MESA_SDK_ZIP:-}")"
 
 OPENSSL_DIR="${VITA3K_SWITCH_OPENSSL_DIR:-${ROOT}/build-switch-deps/openssl-4.0.1-armv8-crypto}"
 [[ -f "${OPENSSL_DIR}/libcrypto.a" ]] || {

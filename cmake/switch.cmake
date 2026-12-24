@@ -258,7 +258,7 @@ endif()
 # Zink, and NVK.
 # ---------------------------------------------------------------------------
 set(SWITCH_VULKAN_SDK "" CACHE PATH
-	"Path to the extracted unified Mesa Switch SDK (contains include/, lib/, and lib/cmake/OpenGL/)")
+	"Path to an extracted unified Mesa Switch SDK (contains include/, lib/, and lib/cmake/OpenGL/), instead of the newest one of mesa-nx")
 
 if(NOT SWITCH_VULKAN_SDK AND DEFINED ENV{VITA3K_SWITCH_VULKAN_SDK})
 	set(SWITCH_VULKAN_SDK "$ENV{VITA3K_SWITCH_VULKAN_SDK}" CACHE PATH
@@ -271,7 +271,7 @@ set(SWITCH_MESA_DIR "" CACHE PATH
 if(SWITCH_MESA_DIR AND NOT SWITCH_VULKAN_SDK)
 	message(FATAL_ERROR
 		"SWITCH_MESA_DIR points at Mesa's old build-tree layout, which is no longer "
-		"supported. Extract mesa-26.2.1-switch-unified-horizon-sdk.zip and pass "
+		"supported. Extract mesa-*-switch-unified-horizon-sdk.zip and pass "
 		"-DSWITCH_VULKAN_SDK=<extracted-sdk-root> instead.")
 endif()
 
@@ -280,14 +280,13 @@ set(SWITCH_VULKAN_INCLUDE_DIR "" CACHE INTERNAL "Mesa NVK SDK include directory"
 set(SWITCH_VULKAN_LINK_DEPENDS "" CACHE INTERNAL "Mesa NVK SDK relink inputs" FORCE)
 
 if(NOT SWITCH_VULKAN_SDK)
-	message(FATAL_ERROR
-		"SWITCH_VULKAN_SDK is required. Extract the Mesa unified Switch SDK "
-		"and configure with -DSWITCH_VULKAN_SDK=<extracted-sdk-root>.")
+	execute_process(COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/prepare-mesa-sdk.sh" switch
+		OUTPUT_VARIABLE SWITCH_VULKAN_SDK
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+		COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
 file(REAL_PATH "${SWITCH_VULKAN_SDK}" SWITCH_VULKAN_SDK EXPAND_TILDE)
-set(SWITCH_VULKAN_SDK "${SWITCH_VULKAN_SDK}" CACHE PATH
-	"Path to the extracted Mesa NVK Switch Vulkan SDK" FORCE)
 
 set(_switch_vulkan_required_files
 	"include/vulkan/vulkan.h"
