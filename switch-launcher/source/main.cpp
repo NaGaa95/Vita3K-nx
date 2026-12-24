@@ -18,7 +18,6 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
-#include <map>
 #include <unordered_map>
 #include <deque>
 #include <iterator>
@@ -29,9 +28,10 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <atomic>
 #include <mutex>
-#include <set>
+#include <optional>
 #include <thread>
 #include <condition_variable>
 #include <unordered_set>
@@ -52,7 +52,9 @@
 #include "localization.h"
 #include "storage.h"
 #include "ui_audio.h"
+#include "ui_image.h"
 #include "ui_kit.h"
+#include "ui_text.h"
 #include <touch/controller_mapping.h>
 
 // ---------------------------------------------------------------------------
@@ -699,15 +701,10 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
 // ---------------------------------------------------------------------------
 static SDL_Window   *g_win = nullptr;
 static SDL_Renderer *g_ren = nullptr;
-// The system font, opened at the sizes the pages use.
-static PlFontData g_fontData{};
-static std::map<int, TTF_Font*> g_fonts;
-static PlSharedFontType g_loadedFontType=PlSharedFontType_Total;
 static SDL_Texture  *g_logo = nullptr;
 static int SW = 1280, SH = 720;
 static int g_outputW = 1280, g_outputH = 720;
 static float g_uiScale = 1.0f;
-static float g_fontScale = 1.0f;
 static bool g_presentVsync = false;
 static int g_launcherRotation = 0;
 static bool g_launcherPortrait = false;
@@ -952,104 +949,7 @@ static void fillRect(int x,int y,int w,int h, SDL_Color c){
   SDL_SetRenderDrawColor(g_ren,c.r,c.g,c.b,c.a);SDL_RenderFillRectF(g_ren,&rect);
 }
 
-struct TextKey {
-  TTF_Font *font;
-  Uint32 color;
-  std::string text;
-  bool operator==(const TextKey &other) const {
-    return font == other.font && color == other.color && text == other.text;
-  }
-};
-
-struct TextKeyHash {
-  size_t operator()(const TextKey &key) const {
-    size_t hash = std::hash<std::string>{}(key.text);
-    hash ^= std::hash<TTF_Font *>{}(key.font) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<Uint32>{}(key.color) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-struct TextEntry {
-  SDL_Texture *texture;
-  float width;
-  float height;
-  size_t bytes;
-  Uint64 use;
-};
-
-struct MetricKey {
-  TTF_Font *font;
-  std::string text;
-  bool operator==(const MetricKey &other) const { return font == other.font && text == other.text; }
-};
-
-struct MetricKeyHash {
-  size_t operator()(const MetricKey &key) const {
-    size_t hash = std::hash<std::string>{}(key.text);
-    return hash ^ (std::hash<TTF_Font *>{}(key.font) + 0x9e3779b9 + (hash << 6) + (hash >> 2));
-  }
-};
-
-struct MetricEntry { int width; Uint64 use; };
-
-static std::unordered_map<TextKey, TextEntry, TextKeyHash> g_textCache;
-static std::unordered_map<MetricKey, MetricEntry, MetricKeyHash> g_metricCache;
-static size_t g_textCacheBytes = 0;
-static Uint64 g_textUseSerial = 0;
-static constexpr size_t TEXT_CACHE_LIMIT = 512;
-static constexpr size_t TEXT_CACHE_BYTES = 12 * 1024 * 1024;   // for text up to 1080p: see textCacheBytes
-static constexpr size_t METRIC_CACHE_LIMIT = 2048;
-
-static Uint32 packColor(SDL_Color color) {
-  return (Uint32)color.r | ((Uint32)color.g << 8) | ((Uint32)color.b << 16) | ((Uint32)color.a << 24);
-}
-
-static void rememberTextMetric(TTF_Font *font, const std::string &text, int width) {
-  MetricKey key{font, text};
-  auto found = g_metricCache.find(key);
-  if (found != g_metricCache.end()) {
-    found->second.width = width;
-    found->second.use = ++g_textUseSerial;
-    return;
-  }
-  if (g_metricCache.size() >= METRIC_CACHE_LIMIT) {
-    auto victim = g_metricCache.begin();
-    for (auto it = std::next(g_metricCache.begin()); it != g_metricCache.end(); ++it)
-      if (it->second.use < victim->second.use) victim = it;
-    g_metricCache.erase(victim);
-  }
-  g_metricCache.emplace(std::move(key), MetricEntry{width, ++g_textUseSerial});
-}
-
-// Text textures are at output resolution: scale the 1080p budget by area.
-static size_t textCacheBytes() {
-  const float scale = std::max(1.5f, g_fontScale) / 1.5f;
-  return (size_t)((float)TEXT_CACHE_BYTES * scale * scale);
-}
-static void evictTextEntries(size_t incomingBytes) {
-  const size_t budget = textCacheBytes();
-  while (!g_textCache.empty() &&
-         (g_textCache.size() >= TEXT_CACHE_LIMIT || g_textCacheBytes > budget - incomingBytes)) {
-    auto victim = g_textCache.begin();
-    for (auto it = std::next(g_textCache.begin()); it != g_textCache.end(); ++it)
-      if (it->second.use < victim->second.use) victim = it;
-    SDL_DestroyTexture(victim->second.texture);
-    g_textCacheBytes -= victim->second.bytes;
-    g_textCache.erase(victim);
-  }
-}
-
-static void clearTextCaches() {
-  for (auto &entry : g_textCache) SDL_DestroyTexture(entry.second.texture);
-  g_textCache.clear();
-  g_metricCache.clear();
-  g_textCacheBytes = 0;
-  g_textUseSerial = 0;
-}
-
 static void applyLauncherAppearance() {
-  LauncherTheme previous = g_launcherTheme;
   const char *theme = storeGet(g_global, "Wrapper/Theme", "xmb");
   const bool classic = !strcmp(theme, "classic");
   if(!classic && strcmp(theme,"xmb"))storeSet(g_global,"Wrapper/Theme","xmb");
@@ -1074,8 +974,6 @@ static void applyLauncherAppearance() {
   }
 
   ui::SetAnimations(g_uiAnimations);
-  if (previous != g_launcherTheme && g_ren)
-    clearTextCaches();
 }
 
 static void ensureGlowTexture() {
@@ -1110,7 +1008,6 @@ static void drawGlow(float x,float y,float radius,Uint8 red,Uint8 green,Uint8 bl
   SDL_SetTextureAlphaMod(g_glowTexture,alpha);
   SDL_RenderCopy(g_ren,g_glowTexture,nullptr,&destination);
 }
-
 
 static Uint8 blendChannel(Uint8 first,Uint8 second,float amount) {
   return (Uint8)(first+(second-first)*std::clamp(amount,0.f,1.f));
@@ -1225,8 +1122,6 @@ static void drawXmbBackground(float time) {
   drawXmbSparkles(time);
 }
 
-
-
 static void drawClassicBackground();
 
 static void drawGradient(const SDL_Rect &rect,SDL_Color first,SDL_Color last,bool horizontal=false){
@@ -1246,55 +1141,6 @@ static void clearUiBackground(){
   drawXmbBackground(g_uiAnimations?SDL_GetTicks()/1000.f:0.f);
   if(g_glowTexture){SDL_SetTextureColorMod(g_glowTexture,255,255,255);SDL_SetTextureAlphaMod(g_glowTexture,255);}
 }
-
-// Layout uses 720p coordinates; text textures retain the output resolution.
-static int fontMetric(int pixels){ return (int)std::ceil(pixels/g_fontScale); }
-
-static TTF_Font *fontAt(int size){
-  auto [font,added]=g_fonts.try_emplace(size,nullptr);
-  if(added&&g_fontData.address)
-    if(SDL_RWops *data=SDL_RWFromConstMem(g_fontData.address,(int)g_fontData.size))
-      font->second=TTF_OpenFontRW(data,1,(int)std::lround(size*g_fontScale));
-  return font->second;
-}
-
-static void drawText(float x,float y,const char*s,int size,SDL_Color c){
-  TTF_Font *f=fontAt(size);
-  if(!f||!s||!*s) return;
-  TextKey key{f,packColor(c),s};
-  auto found=g_textCache.find(key);
-  if(found!=g_textCache.end()){
-    found->second.use=++g_textUseSerial;
-    SDL_FRect d={x,y,found->second.width,found->second.height};
-    SDL_RenderCopyF(g_ren,found->second.texture,nullptr,&d);
-    return;
-  }
-  SDL_Surface*sf=TTF_RenderUTF8_Blended(f,s,c); if(!sf) return;
-  SDL_Texture*t=SDL_CreateTextureFromSurface(g_ren,sf);
-  const size_t bytes=(size_t)sf->w*(size_t)sf->h*4;
-  const float w=sf->w/g_fontScale,h=sf->h/g_fontScale;
-  SDL_FreeSurface(sf);
-  if(!t) return;
-  rememberTextMetric(f,s,(int)std::ceil(w));
-  if(bytes<=textCacheBytes()){
-    evictTextEntries(bytes);
-    TextEntry entry{t,w,h,bytes,++g_textUseSerial};
-    auto inserted=g_textCache.emplace(std::move(key),entry);
-    g_textCacheBytes+=bytes;
-    SDL_FRect d={x,y,w,h}; SDL_RenderCopyF(g_ren,inserted.first->second.texture,nullptr,&d);
-  } else {
-    SDL_FRect d={x,y,w,h}; SDL_RenderCopyF(g_ren,t,nullptr,&d); SDL_DestroyTexture(t);
-  }
-}
-static int textWidth(const char*s,int size){
-  TTF_Font *f=fontAt(size);
-  if(!f||!s||!*s) return 0;
-  MetricKey key{f,s}; auto found=g_metricCache.find(key);
-  if(found!=g_metricCache.end()){ found->second.use=++g_textUseSerial; return found->second.width; }
-  int w=0,h=0; if(TTF_SizeUTF8(f,s,&w,&h)!=0) return 0;
-  w=fontMetric(w); rememberTextMetric(f,s,w); return w;
-}
-static int textHeight(int size){ TTF_Font *font=fontAt(size); return font?fontMetric(TTF_FontHeight(font)):0; }
 
 static void downloadAllCovers();
 static void downloadCompatibilityDatabase();
@@ -1387,30 +1233,11 @@ static SDL_Texture *makeFlagTex(int region,int W,int H){
 }
 static void makeFlags(){ g_flag[1]=makeFlagTex(1,36,24); g_flag[2]=makeFlagTex(2,36,24); g_flag[3]=makeFlagTex(3,36,24); }
 
-static PlSharedFontType requestedUiFontType(){
-  const std::string_view language=LauncherLocalization::CurrentLanguage();
-  if(language=="zh-Hans") return PlSharedFontType_ChineseSimplified;
-  if(language=="zh-Hant") return PlSharedFontType_ChineseTraditional;
-  return PlSharedFontType_Standard;
-}
-
-static void closeUiFonts(){
-  clearTextCaches();
-  for(auto &[size,font]:g_fonts) if(font) TTF_CloseFont(font);
-  g_fonts.clear();
-}
-
+// The language's font, at the output's resolution.
 static bool loadUiFonts(){
-  const PlSharedFontType requested=requestedUiFontType();
-  if(g_loadedFontType==requested&&g_fontScale==g_uiScale) return true;
-  PlFontData data{};
-  if(R_FAILED(plGetSharedFontByType(&data,requested))||!data.address||!data.size||data.size>INT_MAX) return false;
-  closeUiFonts();
-  g_fontData=data;
-  g_fontScale=g_uiScale;
-  g_loadedFontType=requested;
+  if(!g_plReady||!ui::OpenFonts(g_ren,LauncherLocalization::CurrentLanguage(),g_uiScale)) return false;
   ui::SetOutput((float)SW,(float)SH,g_uiScale);
-  return fontAt(20)!=nullptr;
+  return true;
 }
 struct FootItem { const char *button; const char *label; };
 
@@ -1551,15 +1378,27 @@ static int g_navHeld=0;
 static Uint32 g_navSince=0,g_navLast=0;
 static Uint32 g_lastUiActivity=0;
 static std::deque<SDL_Event> g_pendingEvents;
-static constexpr Uint32 USB_STATUS_EVENT=SDL_USEREVENT+2;
 static void pumpCoverDecodeResults();
 static void cancelQueuedCoverDecodes();
 static void stopCoverDecodeWorker();
 
-static void storageStatusWake(void*){
-  if(!g_sdlReady)return;
-  SDL_Event event{};event.type=USB_STATUS_EVENT;SDL_PushEvent(&event);
+// While one exists the console doesn't go to sleep by itself: that would cut off the network and USB drives.
+struct StayAwake {
+  StayAwake(){ if(!count++) appletSetMediaPlaybackState(true); }
+  ~StayAwake(){ if(!--count) appletSetMediaPlaybackState(false); }
+  StayAwake(const StayAwake&)=delete;
+  StayAwake &operator=(const StayAwake&)=delete;
+  static inline int count=0;
+};
+
+// Wakes the UI loop, which waits for events, from a worker thread.
+static void wakeUi() {
+  if(!g_sdlReady) return;
+  SDL_Event wake{};
+  wake.type=SDL_USEREVENT;
+  SDL_PushEvent(&wake);
 }
+static void storageStatusWake(void*){ wakeUi(); }
 
 static void openController(int index) {
   if (!g_pad && index >= 0 && SDL_IsGameController(index))
@@ -1575,12 +1414,36 @@ static void closeController() {
   g_navSince = g_navLast = 0;
 }
 
+static void reloadArtwork();
+
+// Docking and undocking change the output's size.
+static void handleOutputSizeChange() {
+  if(!g_ren||!g_win) return;
+  int width=0,height=0;
+  SDL_GetWindowSize(g_win,&width,&height);
+  if(width<1||height<1||(width==g_outputW&&height==g_outputH)) return;
+  // (while a render target is bound, SDL tells that one's size)
+  SDL_Texture *previous=SDL_GetRenderTarget(g_ren);
+  if(previous) SDL_SetRenderTarget(g_ren,nullptr);
+  const int queried=SDL_GetRendererOutputSize(g_ren,&width,&height);
+  if(previous) SDL_SetRenderTarget(g_ren,previous);
+  if(queried!=0||width<1||height<1||(width==g_outputW&&height==g_outputH)) return;
+  g_outputW=width; g_outputH=height;
+  if(!configureLauncherOrientation(g_launcherRotation)) return;
+  loadUiFonts();
+  reloadArtwork();
+  g_footHits.clear();
+  g_touch={};
+  g_redrawUntil=SDL_GetTicks()+220;
+}
+
 static bool beginUiFrame() {
   if (g_exitRequested) return false;
   if (!appletMainLoop()) {
     g_exitRequested = true;
     return false;
   }
+  handleOutputSizeChange();
   if(g_pad&&!SDL_GameControllerGetAttached(g_pad)) closeController();
   pumpCoverDecodeResults();
   ui::BeginFrame();
@@ -1659,29 +1522,31 @@ static bool pollUiEvent(SDL_Event &event) {
   return false;
 }
 
-// Animated themes are paced to the display while static screens sleep until an
-// SDL input/worker/hotplug event arrives.  The short lifecycle timeout is only
-// used to notice HOME/app shutdown requests; it is not a redraw timer.
-static void waitForNextFrame(bool forceAnimation=false) {
-  if(g_exitRequested || SDL_HasEvents(SDL_FIRSTEVENT,SDL_LASTEVENT)) return;
+// Until the next frame is due. When nothing moves: until something happens, or for redrawAfter ms if that isn't 0.
+static void waitForNextFrame(bool forceAnimation=false,int redrawAfter=0) {
+  if(g_exitRequested){
+    svcSleepThread(10'000'000);   // (what still runs only waits for its worker)
+    return;
+  }
+  if(SDL_HasEvents(SDL_FIRSTEVENT,SDL_LASTEVENT)) return;
+  static Uint32 lastFrame=0;
   for(;;){
     const Uint32 now=SDL_GetTicks();
-    const bool recentInput=now-g_lastUiActivity<240;
-    const bool animate=forceAnimation || !SDL_TICKS_PASSED(now,g_redrawUntil) || ui::Moving() || (g_uiAnimations&&hasAnimatedBackground()) ||
-                       recentInput || g_navHeld!=0 || g_touch.active;
-    if(animate&&g_presentVsync)return;
+    const bool moving=forceAnimation||!SDL_TICKS_PASSED(now,g_redrawUntil)||ui::Moving()||now-g_lastUiActivity<240||
+                      g_navHeld!=0||g_touch.active;
+    const bool background=g_uiAnimations&&hasAnimatedBackground();
+    if(moving&&g_presentVsync) break;
     const bool toastVisible=!g_toastMessage.empty()&&!SDL_TICKS_PASSED(now,g_toastUntil);
-    int waitMilliseconds=animate?16:250;
-    if(toastVisible)waitMilliseconds=std::min(waitMilliseconds,
-      std::max(1,(int)(g_toastUntil-now)));
+    // When only the background moves, 30 FPS are enough.
+    int timeout=moving?16:background?std::max(1,33-(int)(now-lastFrame)):redrawAfter?std::min(250,redrawAfter):250;
+    if(toastVisible) timeout=std::clamp((int)(g_toastUntil-now),1,timeout);
     SDL_Event event{};
-    if(SDL_WaitEventTimeout(&event,waitMilliseconds)==1){g_pendingEvents.push_back(event);return;}
-    if(animate)return;
-    if(toastVisible&&SDL_TICKS_PASSED(SDL_GetTicks(),g_toastUntil))return;
-    // The lifecycle poll does not return to the renderer, so a static screen
-    // consumes no frames until an actual SDL/worker/hotplug event arrives.
-    if(!appletMainLoop()){g_exitRequested=true;return;}
+    if(SDL_WaitEventTimeout(&event,timeout)==1){ g_pendingEvents.push_back(event); break; }
+    if(moving||background||redrawAfter) break;
+    if(toastVisible&&SDL_TICKS_PASSED(SDL_GetTicks(),g_toastUntil)) break;
+    if(!appletMainLoop()){ g_exitRequested=true; break; }
   }
+  lastFrame=SDL_GetTicks();
 }
 
 static void navRepeat(bool useStick=true){
@@ -1754,7 +1619,6 @@ static std::string g_backgroundTarget,g_backgroundCurrent,g_backgroundPrevious;
 static Uint32 g_backgroundSince=0;
 static Uint64 g_coverUseSerial = 0;
 static constexpr size_t COVER_CACHE_LIMIT = 64;
-
 
 static Store g_recent;   // recent.ini: game key -> last-played sequence number
 static const char *RECENT_INI = "sdmc:/switch/vita3k/recent.ini";
@@ -1846,8 +1710,6 @@ static void saveLibraryOrganization(){
     for(size_t j=0;j<members.size();j++)storeSet(g_global,(prefix+"Member"+std::to_string(j)).c_str(),members[j].c_str());}
   storeSave(g_global,LAUNCHER_INI);
 }
-
-
 
 static void applySort(){
   std::sort(g_games.begin(),g_games.end(),[](const Game &left,const Game &right){return strcasecmp(left.title.c_str(),right.title.c_str())<0;});
@@ -2304,37 +2166,22 @@ static constexpr int COVER_UPLOAD_BUDGET = 2;
 static constexpr size_t COVER_JOB_LIMIT = 96;
 static constexpr size_t COVER_READY_LIMIT = 4;
 
-static SDL_Rect fitArtworkRect(int width,int height,const SDL_Rect &bounds){
-  if(width<1||height<1||bounds.w<1||bounds.h<1) return {bounds.x,bounds.y,0,0};
-  int w=bounds.w,h=std::max(1,(int)((long long)height*w/width));
-  if(h>bounds.h){ h=bounds.h;w=std::max(1,(int)((long long)width*h/height)); }
-  return {bounds.x+(bounds.w-w)/2,bounds.y+(bounds.h-h)/2,w,h};
-}
-
-static SDL_Texture *loadScaledTexture(const std::string &path,int width,int height,bool preserveAspect) {
-  if(width<1||height<1) return nullptr;
-  const float scale=g_uiScale>0.0f?g_uiScale:1.0f;
-  int pixelWidth=std::max(1,(int)std::lround(width*scale));
-  int pixelHeight=std::max(1,(int)std::lround(height*scale));
-  SDL_Surface *source=IMG_Load(path.c_str());
-  if(!source) return nullptr;
-  if(preserveAspect){
-    const SDL_Rect fitted=fitArtworkRect(source->w,source->h,{0,0,pixelWidth,pixelHeight});
-    pixelWidth=fitted.w;pixelHeight=fitted.h;
-  }
-  SDL_Surface *scaled=SDL_CreateRGBSurfaceWithFormat(0,pixelWidth,pixelHeight,32,SDL_PIXELFORMAT_RGBA32);
-  if(!scaled){ SDL_FreeSurface(source); return nullptr; }
-  SDL_BlendMode blend=SDL_BLENDMODE_NONE;
-  SDL_GetSurfaceBlendMode(source,&blend);
-  SDL_SetSurfaceBlendMode(source,SDL_BLENDMODE_NONE);
-  bool ok=SDL_BlitScaled(source,nullptr,scaled,nullptr)==0;
-  SDL_SetSurfaceBlendMode(source,blend);
-  SDL_FreeSurface(source);
-  if(!ok){ SDL_FreeSurface(scaled); return nullptr; }
-  SDL_Texture *texture=SDL_CreateTextureFromSurface(g_ren,scaled);
-  SDL_FreeSurface(scaled);
+// A texture of a surface, which is freed.
+static SDL_Texture *takeTexture(SDL_Surface *surface) {
+  SDL_Texture *texture=surface?SDL_CreateTextureFromSurface(g_ren,surface):nullptr;
+  SDL_FreeSurface(surface);
   if(texture) SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
   return texture;
+}
+
+// A picture to be shown within a box of layout units, at the output's resolution.
+static SDL_Texture *loadFittedTexture(const std::string &path,int width,int height) {
+  SDL_Surface *source=ui::LoadPicture(path);
+  if(!source) return nullptr;
+  const SDL_Rect size=ui::Fitted(source->w,source->h,{0,0,(int)std::lround(width*g_uiScale),(int)std::lround(height*g_uiScale)});
+  SDL_Surface *scaled=ui::Scaled(source,size.w,size.h);
+  SDL_FreeSurface(source);
+  return takeTexture(scaled);
 }
 static Game *findGameByKey(const std::string &key){
   const auto found=std::find_if(g_games.begin(),g_games.end(),[&](const Game &game){return game.key==key;});
@@ -2345,6 +2192,7 @@ struct CoverDecodeJob {
   std::string key;
   bool background=false;
   std::vector<std::string> paths;
+  int width=0,height=0;   // at most
   Uint64 request=0;
   Uint64 epoch=0;
 };
@@ -2352,9 +2200,7 @@ struct CoverDecodeResult {
   std::string key;
   bool background=false;
   Uint64 request=0;
-  Uint64 epoch=0;
-  int width=0,height=0;
-  std::vector<Uint8> pixels;
+  std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> picture{nullptr,SDL_FreeSurface};
 };
 static std::mutex g_coverDecodeMutex;
 static std::condition_variable g_coverDecodeCondition;
@@ -2371,34 +2217,18 @@ static std::vector<std::string> coverCandidatePaths(const Game &game){
 }
 
 static CoverDecodeResult decodeCover(const CoverDecodeJob &job) {
-  CoverDecodeResult result;result.key=job.key;result.background=job.background;result.request=job.request;result.epoch=job.epoch;
-  SDL_Surface *source=nullptr;
-  for(const std::string &path:job.paths){source=IMG_Load(path.c_str());if(source)break;}
-  if(!source||source->w<1||source->h<1||source->w>8192||source->h>8192||
-     (Uint64)source->w*(Uint64)source->h>16ull*1024*1024){
-    if(source)SDL_FreeSurface(source);
-    return result;
+  CoverDecodeResult result;result.key=job.key;result.background=job.background;result.request=job.request;
+  for(const std::string &path:job.paths){
+    SDL_Surface *source=ui::LoadPicture(path);
+    if(!source) continue;
+    if(source->w<=8192&&source->h<=8192&&source->w*source->h<=16*1024*1024){
+      SDL_Rect size{0,0,source->w,source->h};
+      if(size.w>job.width||size.h>job.height) size=ui::Fitted(size.w,size.h,{0,0,job.width,job.height});
+      result.picture.reset(ui::Scaled(source,size.w,size.h));
+    }
+    SDL_FreeSurface(source);
+    if(result.picture) break;
   }
-  const int maxWidth=job.background?1280:360,maxHeight=job.background?720:540;
-  int width=source->w,height=source->h;
-  if(width>maxWidth){height=(int)((long long)height*maxWidth/width);width=maxWidth;}
-  if(height>maxHeight){width=(int)((long long)width*maxHeight/height);height=maxHeight;}
-  width=std::max(1,width);height=std::max(1,height);
-  SDL_Surface *rgba=SDL_CreateRGBSurfaceWithFormat(0,width,height,32,SDL_PIXELFORMAT_RGBA32);
-  if(!rgba){SDL_FreeSurface(source);return result;}
-  SDL_BlendMode blend=SDL_BLENDMODE_NONE;SDL_GetSurfaceBlendMode(source,&blend);
-  SDL_SetSurfaceBlendMode(source,SDL_BLENDMODE_NONE);
-  const bool converted=SDL_BlitScaled(source,nullptr,rgba,nullptr)==0;
-  SDL_SetSurfaceBlendMode(source,blend);SDL_FreeSurface(source);
-  if(!converted){SDL_FreeSurface(rgba);return result;}
-  const bool mustLock=SDL_MUSTLOCK(rgba);
-  if(mustLock&&SDL_LockSurface(rgba)!=0){SDL_FreeSurface(rgba);return result;}
-  result.pixels.resize((size_t)width*(size_t)height*4);
-  for(int row=0;row<height;row++)memcpy(
-      result.pixels.data()+(size_t)row*(size_t)width*4,
-      (const Uint8*)rgba->pixels+(size_t)row*(size_t)rgba->pitch,(size_t)width*4);
-  if(mustLock)SDL_UnlockSurface(rgba);
-  SDL_FreeSurface(rgba);result.width=width;result.height=height;
   return result;
 }
 
@@ -2419,7 +2249,7 @@ static void coverDecodeThread(){
         g_coverDecodeReady.emplace_back(std::move(result));publish=true;
       }
     }
-    if(publish){SDL_Event event{};event.type=SDL_USEREVENT;event.user.code=0x434f5652;SDL_PushEvent(&event);}
+    if(publish) wakeUi();
   }
 }
 
@@ -2471,6 +2301,9 @@ static void queueCoverDecode(Game &game,bool priority,bool background=false) {
   --g_cover_budget;
   CoverDecodeJob job;job.key=game.key;job.background=background;
   job.paths=background?std::vector<std::string>{backgroundPath(game)}:coverCandidatePaths(game);
+  // As sharp as the output needs: backgrounds up to 1080p.
+  const float detail=background?std::clamp(g_uiScale,1.f,1.5f):1.f;
+  job.width=(int)((background?1280:360)*detail);job.height=(int)((background?720:540)*detail);
   job.request=++g_coverRequestSerial;request=job.request;queued=true;
   CoverDecodeJob dropped;bool didDrop=false;
   {
@@ -2533,18 +2366,6 @@ static void installBackground(Game &game,SDL_Texture *texture){
   game.background=texture;game.backgroundUse=++g_coverUseSerial;
 }
 
-static SDL_Texture *uploadCoverTexture(const CoverDecodeResult &result){
-  if(result.width<1||result.height<1||result.pixels.empty()||!g_ren)return nullptr;
-  SDL_Texture *texture=SDL_CreateTexture(g_ren,SDL_PIXELFORMAT_RGBA32,
-      SDL_TEXTUREACCESS_STATIC,result.width,result.height);
-  if(texture&&SDL_UpdateTexture(texture,nullptr,result.pixels.data(),result.width*4)!=0){
-    SDL_DestroyTexture(texture);texture=nullptr;
-  }
-
-  if(texture)SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
-  return texture;
-}
-
 static void pumpCoverDecodeResults() {
   int uploads=0,processed=0;
   while(processed<12){
@@ -2552,22 +2373,32 @@ static void pumpCoverDecodeResults() {
     {
       std::lock_guard<std::mutex> lock(g_coverDecodeMutex);
       if(g_coverDecodeReady.empty())break;
-      if(!g_coverDecodeReady.front().pixels.empty()&&uploads>=COVER_UPLOAD_BUDGET)break;
+      if(g_coverDecodeReady.front().picture&&uploads>=COVER_UPLOAD_BUDGET)break;
       result=std::move(g_coverDecodeReady.front());g_coverDecodeReady.pop_front();
     }
     g_coverDecodeCondition.notify_one();++processed;
     Game *game=findGameByKey(result.key);
-    if(!game||result.epoch!=g_coverDecodeEpoch||
+    if(!game||
        (result.background?game->backgroundRequest:game->coverRequest)!=result.request)continue;
     (result.background?game->backgroundQueued:game->coverQueued)=false;
     (result.background?game->triedBackground:game->triedCover)=true;
-    if(!result.pixels.empty()){
-      SDL_Texture *texture=uploadCoverTexture(result);++uploads;
+    if(result.picture){
+      SDL_Texture *texture=SDL_CreateTextureFromSurface(g_ren,result.picture.get());++uploads;
       if(texture){
+        SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
         if(result.background) installBackground(*game,texture);
         else installCover(*game,texture);
       }
     }
+  }
+}
+
+// For another output size.
+static void reloadArtwork(){
+  cancelQueuedCoverDecodes();
+  for(Game &game:g_games){
+    releaseGameArtwork(game);
+    game.triedCover=game.triedBackground=false;
   }
 }
 
@@ -2587,7 +2418,6 @@ static void reloadBackground(Game &game){
   game.background=nullptr;game.backgroundUse=0;game.triedBackground=false;
   game.backgroundQueued=false;game.backgroundRequest=0;
 }
-
 
 static void drawBackgroundArtwork(const std::string &key,Uint8 alpha){
   Game *game=findGameByKey(key);
@@ -2630,8 +2460,6 @@ static void drawClassicBackground(){
   drawGradient({0,SH/2,SW,SH-SH/2},{0,0,0,0},{0,0,0,220});
 }
 
-
-
 // Switch software keyboard (libnx swkbd, an overlay applet). true + fills out on OK.
 static bool promptTextAdvanced(const char *header, const char *initial, char *out,
                                size_t outSize, bool password, bool allowEmpty) {
@@ -2650,7 +2478,6 @@ static bool promptTextAdvanced(const char *header, const char *initial, char *ou
 static bool promptText(const char *header, const char *initial, char *out, size_t outSize) {
   return promptTextAdvanced(header,initial,out,outSize,false,false);
 }
-
 
 // ---------------------------------------------------------------------------
 // generic settings screen (list). Returns when the user backs out.
@@ -2677,7 +2504,6 @@ static bool isSwitchOption(const Opt &option) {
   const std::string_view second = option.ch[1].label;
   return (first=="Off" && second=="On") || (first=="On" && second=="Off");
 }
-
 
 static bool isVulkanOnlyOption(const Opt &o) {
   if (!o.key) return false;
@@ -2979,7 +2805,6 @@ static void showOptionHelp(const char *section,const Opt &option,const char *sco
   showHelpCard(section,option.label,kind,description,
                option.type==OT_SUBMENU?nullptr:value,scope);
 }
-
 
 // A list that drops down from a row.
 static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int current,bool localizeChoices) {
@@ -3591,7 +3416,7 @@ static bool runCancellableStorageTask(const char *title,const std::string &detai
     const std::function<bool(const std::atomic_bool&,std::string&)> &task,std::string &error){
   std::atomic_bool cancel{false},complete{false};bool ok=false;std::string workerError;
   std::thread worker([&]{ok=task(cancel,workerError);complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
+    wakeUi();});
   beginScreenFx();
   while(!complete.load(std::memory_order_acquire)){
     if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
@@ -3871,7 +3696,7 @@ static bool stageImportFiles(const std::vector<ImportStageFile> &files,
   ImportWorkerProgress progress;std::atomic_bool complete{false};bool ok=false;
   appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
   std::thread worker([&]{ok=stageImportFilesWorker(files,destinations,error,progress);
-    complete.store(true,std::memory_order_release);SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
+    complete.store(true,std::memory_order_release);wakeUi();});
   while(!complete.load(std::memory_order_acquire)){
     if(!beginUiFrame()){progress.cancel.store(true,std::memory_order_release);break;}
     SDL_Event event;while(pollUiEvent(event)){pumpStick(event);
@@ -4138,7 +3963,7 @@ static void startStorageWorker(){
       std::string error;
       Vita3KLauncher::Storage::MountSmb(share,&error,&g_storageWorkerCancel);
     }
-    SDL_Event event{};event.type=USB_STATUS_EVENT;SDL_PushEvent(&event);
+    wakeUi();
   });
 }
 
@@ -5220,8 +5045,6 @@ static std::string userDirectory(const std::string &id){
   return std::string(USER_DIR) + "/" + id;
 }
 
-
-
 static std::vector<VitaUser> loadVitaUsers(){
   std::vector<VitaUser> users;
   DIR *dir=opendir(USER_DIR);
@@ -5494,7 +5317,7 @@ static void drawToastOverlay(){
 static void toast(const char *msg) {
   g_toastMessage=msg?msg:"";
   g_toastUntil=SDL_GetTicks()+1800;
-  SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);
+  wakeUi();
 }
 static void toastStatic(const char *msg){
   const std::string_view shown=LauncherLocalization::Translate(msg?msg:"");
@@ -5858,7 +5681,7 @@ static bool runCancellableNetworkTask(const char *title,const std::string &detai
                                       const std::function<void(const std::atomic_bool&)> &task){
   std::atomic_bool cancel{false},complete{false};
   std::thread worker([&]{task(cancel);complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
+    wakeUi();});
   beginScreenFx();
   while(!complete.load(std::memory_order_acquire)){
     if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
@@ -5924,7 +5747,7 @@ static int chooseCoverArtwork(const std::vector<GridDbArtwork> &artworks,const c
     int result=GRIDDB_CANCELLED;
     runCancellableNetworkTask("Loading artwork preview",gameName?gameName:"",
       [&](const std::atomic_bool &cancel){ result=griddb_download_image(url,temporary,&cancel); });
-    if(result==GRIDDB_OK) preview=loadScaledTexture(temporary,(int)previewPanel.w-40,(int)previewPanel.h-40,true);
+    if(result==GRIDDB_OK) preview=loadFittedTexture(temporary,(int)previewPanel.w-40,(int)previewPanel.h-40);
     previewFailed=preview==nullptr; remove(temporary.c_str());
   };
   mkdir(COVERS_DIR,0777);
@@ -6213,7 +6036,6 @@ static void downloadAllCovers() {
   char message[128]; snprintf(message,sizeof(message),tr("Artwork: %d updated, %d failed%s"),ok.load(),fail.load(),finished?"":tr(" (cancelled)"));
   toast(message);
 }
-
 
 // Pick an image for the forwarder icon: the game's Vita icon, its cover, or SteamGridDB icons.
 static bool pickIcon(Game &g, char *outPath, size_t outSize) {
@@ -6591,7 +6413,6 @@ static int perGameMenu(Game &g) {
     waitForNextFrame();
   }
 }
-
 
 // cover grid (main screen). Returns the chosen game index, or -1 to quit.
 // ---------------------------------------------------------------------------
@@ -7181,7 +7002,7 @@ static void cleanupLauncher() {
   if(g_uiTarget) SDL_DestroyTexture(g_uiTarget);
   g_uiTarget=nullptr;
 
-  closeUiFonts();
+  ui::CloseFonts();
   if (g_plReady) plExit();
   g_plReady=false;
 
@@ -7223,7 +7044,6 @@ static int earlyStartupFailure(const char *message,Result result){
   return 0;
 }
 
-
 static bool isAppletMode(){
 #ifdef __SWITCH2__
   return false; // (its only use is offering a HOME forwarder)
@@ -7244,7 +7064,7 @@ static void runAppletInstaller(){
     worker=std::thread([&]{char message[512]{};workerOk=forwarder_create_launcher("romfs:/logo.png",message,sizeof(message));
       workerError=workerOk?std::string{}:(message[0]?message:"Unknown installation error");
       complete.store(true,std::memory_order_release);
-      SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
+      wakeUi();});
   };
   beginScreenFx();
   const SDL_FRect box=ui::PopupRect(ui::PopupWidth(900),g_launcherPortrait?500:430);
@@ -7330,8 +7150,14 @@ int main(int argc, char **argv){
   const int imageFlags=IMG_INIT_PNG|IMG_INIT_JPG;
   if((IMG_Init(imageFlags)&imageFlags)!=imageFlags) return startupFailure("Image initialization failed.");
   g_imgReady=true;
-  if(appletGetOperationMode()==AppletOperationMode_Console){ SW=1920; SH=1080; }
-  g_win=SDL_CreateWindow("Vita3K",0,0,SW,SH,SDL_WINDOW_FULLSCREEN);
+#ifdef __SWITCH2__
+  // (the Switch 2's handheld screen is 1080p as well)
+  g_win=SDL_CreateWindow("Vita3K",0,0,1920,1080,SDL_WINDOW_FULLSCREEN);
+#else
+  // Resizable: SDL then gives it the size for the TV or for the handheld screen when the console is docked or undocked.
+  const bool docked=appletGetOperationMode()==AppletOperationMode_Console;
+  g_win=SDL_CreateWindow("Vita3K",0,0,docked?1920:1280,docked?1080:720,SDL_WINDOW_RESIZABLE);
+#endif
   if(!g_win) return startupFailure("Could not create the launcher window.");
   g_ren=SDL_CreateRenderer(g_win,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
   if(!g_ren) return startupFailure("Could not create the launcher renderer.");
@@ -7346,7 +7172,7 @@ int main(int argc, char **argv){
   }
   g_outputW=SW;g_outputH=SH;
   if(!configureLauncherOrientation(0)) return startupFailure("Could not configure the launcher display.");
-  ui::Init({g_ren,drawText,textWidth,textHeight});
+  ui::Init(g_ren);
   { SDL_Surface *ls=IMG_Load("romfs:/logo.png"); if(ls){ g_logo=SDL_CreateTextureFromSurface(g_ren,ls); SDL_FreeSurface(ls); } }
   makeFlags();   // region-flag badges (rendered once, reused per game)
 
@@ -7493,7 +7319,6 @@ int main(int argc, char **argv){
   }
   if(!launch&&g_griddbReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
     LauncherUpdate_StartCheck(installedReleaseTag());
-
 
 #ifndef __SWITCH2__
   // Shown once, after an update or a new install.
