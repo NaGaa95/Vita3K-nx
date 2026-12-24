@@ -103,6 +103,8 @@ static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTagNX2";
 #else
 static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTag";
 #endif
+// Why an update could not be put in place: that happens after the UI has closed, so the next start shows it.
+static const char *UPDATE_ERROR_KEY = "Wrapper/UpdateError";
 static const char *FRONTEND_REQUEST = "sdmc:/switch/vita3k/.frontend_request"; // one-shot request surviving a clean Application restart
 
 // ---------------------------------------------------------------------------
@@ -5067,7 +5069,7 @@ static bool confirmBoxStatic(const char *title,std::initializer_list<const char*
 
 #ifndef __SWITCH2__
 static void vistaOffer(){
-  SDL_Texture *logo=IMG_LoadTexture(g_ren,"romfs:/vista.png");
+  SDL_Texture *logo=takeTexture(ui::LoadPicture("romfs:/vista.png"));
   constexpr float inset=28,logoSize=120,buttonHeight=56,textX=inset+logoSize+24;
   const float width=ui::PopupWidth(780),bodyWidth=width-textX-inset,buttonWidth=(width-inset*2-12)/2;
   const std::string body=uiText("Vista runs Vita games natively instead of translating their code, so they run faster.")+"\n\n"+
@@ -5081,6 +5083,7 @@ static void vistaOffer(){
   LauncherTransfer transfer;
   std::atomic_bool done{false};
   std::thread worker;
+  std::optional<StayAwake> awake;
   std::string error;
   bool downloading=false,ok=false,choice=true;
   for(;;){
@@ -5108,6 +5111,7 @@ static void vistaOffer(){
     }
     if(start){
       downloading=true;
+      awake.emplace();
       worker=std::thread([&]{ok=LauncherUpdate_DownloadVista(transfer,error);done=true;});
     }
     if(close){
@@ -5130,7 +5134,7 @@ static void vistaOffer(){
       const std::uint64_t got=transfer.downloaded,total=transfer.total;
       char amount[64]{};
       if(total&&!transfer.cancel) snprintf(amount,sizeof(amount),"  %.1f / %.1f MB",got/1048576.0,total/1048576.0);
-      ui::Line({x,y+48,bodyWidth,30},uiText(transfer.cancel?"Cancelling...":total?"Downloading Vista":"Connecting...")+amount,20,ui::SOFT);
+      ui::Line({x,y+48,bodyWidth,30},uiText(transfer.cancel?"Cancelling...":transfer.reconnecting?"The connection dropped. Trying again...":total?"Downloading Vista":"Connecting...")+amount,20,ui::SOFT);
       ui::Progress({x,y+94,bodyWidth,12},total?(double)got/total:0.0);
       ui::Button(cancel,tr("Cancel"),true);
       drawFooterHints({{"B","Cancel"}});
@@ -5144,7 +5148,7 @@ static void vistaOffer(){
     modalMessageStatic("Vista downloaded",{"Saved to sdmc:/switch/vista/vista.nro.",
       "Install Xenosphere (aks796.github.io/xenosphere), then start Vista from a HOME menu icon."});
   else if(!transfer.cancel)
-    modalMessage("Download failed",{error});
+    modalMessage("Download failed",{uiText(error.c_str())});
 }
 #endif
 
@@ -5155,13 +5159,18 @@ static std::string installedReleaseTag(){
   return stored;
 }
 
+static int updatePercent(const LauncherUpdateSnapshot &snapshot) {
+  const uint64_t total=snapshot.release.assetSize;
+  return total?(int)std::min<uint64_t>(100,snapshot.downloaded*100/total):0;
+}
+
 static std::string launcherUpdateStatusText(){
   LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
   switch(snapshot.state){
     case LauncherUpdateState::Checking:return uiText("Checking...");
     case LauncherUpdateState::UpdateAvailable:return uiText("Update available:")+" "+snapshot.release.tag;
     case LauncherUpdateState::UpToDate:return uiText("Up to date");
-    case LauncherUpdateState::Downloading:return uiText("Downloading...");
+    case LauncherUpdateState::Downloading:return uiText("Downloading...")+" "+std::to_string(updatePercent(snapshot))+"%";
     case LauncherUpdateState::ReadyToInstall:return uiText("Ready to install");
     case LauncherUpdateState::Installing:return uiText("Installing...");
     case LauncherUpdateState::Installed:return uiText("Installed");
@@ -5190,12 +5199,15 @@ static void runUpdateScreen(){
     LauncherUpdate_StartCheck(installedReleaseTag());
   const SettingsPage open;
   int scroll=0;
+  std::optional<StayAwake> awake;
   beginScreenFx();
   for(;;){
     if(!beginUiFrame())return;
     LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
     const SDL_FRect panel=pagePanel();
     const bool downloading=snapshot.state==LauncherUpdateState::Downloading;
+    if(!downloading) awake.reset();
+    else if(!awake) awake.emplace();
     const float bodyX=panel.x+30,bodyY=panel.y+112,bodyWidth=panel.w-60,lineHeight=ui::LineHeight(18);
     const int visibleLines=(int)((panel.y+panel.h-(downloading?84:24)-bodyY)/lineHeight);
     const auto notes=snapshot.release.notes.empty()?std::vector<std::string>{}:
@@ -5243,12 +5255,13 @@ static void runUpdateScreen(){
         status=uiText("Update available:")+" "+snapshot.release.tag;
         detail+="  -  "+snapshot.release.assetName;break;
       case LauncherUpdateState::UpToDate:status=uiText("You are up to date");break;
-      case LauncherUpdateState::Downloading:status=uiText("Downloading...");detail=snapshot.release.assetName;break;
+      case LauncherUpdateState::Downloading:
+        status=uiText(snapshot.reconnecting?"The connection dropped. Trying again...":"Downloading...");detail=snapshot.release.assetName;break;
       case LauncherUpdateState::ReadyToInstall:status=uiText("Download verified");break;
       case LauncherUpdateState::Installing:status=uiText("Installing...");break;
       case LauncherUpdateState::Installed:status=uiText("Update installed");break;
       case LauncherUpdateState::Cancelled:status=uiText("Update cancelled");break;
-      case LauncherUpdateState::Error:status=uiText("Update failed");detail=snapshot.error;break;
+      case LauncherUpdateState::Error:status=uiText("Update failed");detail=uiText(snapshot.error.c_str());break;
     }
     const bool failed=snapshot.state==LauncherUpdateState::Error;
     ui::Line({bodyX,panel.y+20,bodyWidth,40},status,25,failed?ui::WARNING:ui::INK,-1,true,true);
@@ -5263,12 +5276,12 @@ static void runUpdateScreen(){
       }
     }
     if(snapshot.state==LauncherUpdateState::Downloading){
-      const std::uint64_t total=snapshot.total?snapshot.total:snapshot.release.assetSize;
+      const std::uint64_t total=snapshot.release.assetSize;
       const float barY=panel.y+panel.h-34;
       ui::Progress({bodyX,barY,bodyWidth,12},total?(double)snapshot.downloaded/total:0.0);
       char progress[96];
       snprintf(progress,sizeof(progress),"%d%%  -  %.1f / %.1f MiB",
-        total?(int)std::min<std::uint64_t>(100,snapshot.downloaded*100/total):0,snapshot.downloaded/1048576.0,total/1048576.0);
+        updatePercent(snapshot),snapshot.downloaded/1048576.0,total/1048576.0);
       ui::Line({bodyX,barY-36,bodyWidth,28},progress,18,ui::SOFT,0);
     }
     const bool busy=snapshot.state==LauncherUpdateState::Checking||snapshot.state==LauncherUpdateState::Downloading;
@@ -5597,46 +5610,42 @@ static void downloadAllCovers() {
                         strtol(storeGet(g_global,artworkKey(game,"GameId").c_str(),"0"),nullptr,10)});
   }
   if(pending.empty()){ toastStatic("All artwork already downloaded"); return; }
-  std::atomic_int ok{0},fail{0};
+  int ok=0,fail=0,result=GRIDDB_OK;
   std::vector<ArtworkResult> downloaded;
-  const std::string detail=std::to_string(pending.size())+" "+uiText("games queued");
-  std::atomic_int lastResult{GRIDDB_OK};
-  const bool finished=runCancellableTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
-    for(const auto &job:pending){
-      if(taskCancel.load(std::memory_order_acquire)) break;
+  std::atomic_size_t current{0};
+  const bool finished=runCancellableTask("Downloading artwork",{},[&](const std::atomic_bool &cancel){
+    for(size_t index=0;index<pending.size()&&!cancel&&result!=GRIDDB_NO_KEY&&result!=GRIDDB_NO_NET;index++){
+      const CoverJob &job=pending[index];
+      current=index;
       ArtworkResult saved;saved.gameKey=job.gameKey;saved.id=job.id;
-      int result=GRIDDB_OK;
+      result=GRIDDB_OK;
       if(saved.id<=0){
         std::vector<GridDbGameResult> matches;
-        result=griddb_search_games(key,job.title,matches,&taskCancel);
+        result=griddb_search_games(key,job.title,matches,&cancel);
         if(result==GRIDDB_OK) saved.id=matches.front().id;
       }
       if(result!=GRIDDB_OK){
-        lastResult=result;
-        if(result!=GRIDDB_CANCELLED) fail.fetch_add(1,std::memory_order_relaxed);
-        if(result==GRIDDB_NO_KEY) break;
+        if(result!=GRIDDB_CANCELLED) fail++;
         continue;
       }
       bool failed=false;
       if(!job.cover.empty()){
         std::vector<GridDbArtwork> artworks;
-        result=griddb_fetch_artworks(key,saved.id,artworks,&taskCancel);
-        if(result==GRIDDB_OK) result=griddb_download_image(artworks.front().url,job.cover,&taskCancel);
+        result=griddb_fetch_artworks(key,saved.id,artworks,&cancel);
+        if(result==GRIDDB_OK) result=griddb_download_image(artworks.front().url,job.cover,&cancel);
         saved.cover=result==GRIDDB_OK;
         failed=result!=GRIDDB_OK&&result!=GRIDDB_CANCELLED;
       }
-      if(!job.background.empty()&&!taskCancel.load(std::memory_order_acquire)){
-        result=griddb_fetch_background(key,saved.id,job.background,&taskCancel);
+      if(!job.background.empty()&&!cancel){
+        result=griddb_fetch_background(key,saved.id,job.background,&cancel);
         saved.background=result==GRIDDB_OK;saved.backgroundMissing=result==GRIDDB_NOT_FOUND;
         failed|=result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND&&result!=GRIDDB_CANCELLED;
       }
-      if(saved.cover||saved.background) ok.fetch_add(1,std::memory_order_relaxed);
-      if(failed) fail.fetch_add(1,std::memory_order_relaxed);
+      if(saved.cover||saved.background) ok++;
+      if(failed) fail++;
       downloaded.emplace_back(std::move(saved));
-      lastResult=result;
-      if(result==GRIDDB_NO_KEY) break;
     }
-  });
+  },[&]{ return std::to_string(current+1)+" / "+std::to_string(pending.size())+"  -  "+pending[current].title; });
   for(const auto &saved:downloaded) if(Game *game=findGameByKey(saved.gameKey)){
     storeSet(g_global,artworkKey(*game,"GameId").c_str(),std::to_string(saved.id).c_str());
     if(saved.background||saved.backgroundMissing)
@@ -5645,9 +5654,11 @@ static void downloadAllCovers() {
     if(saved.background) reloadBackground(*game);
   }
   storeSave(g_global,LAUNCHER_INI);
-  if(lastResult.load()==GRIDDB_NO_KEY)
-    modalMessageStatic("SteamGridDB API key rejected",{"Update the saved API key in Launcher settings."});
-  char message[128]; snprintf(message,sizeof(message),tr("Artwork: %d updated, %d failed%s"),ok.load(),fail.load(),finished?"":tr(" (cancelled)"));
+  if(result==GRIDDB_NO_KEY||result==GRIDDB_NO_NET){
+    modalMessage("Artwork search failed",{uiText(gridDbErrorText(result))});
+    return;
+  }
+  char message[128]; snprintf(message,sizeof(message),tr("Artwork: %d updated, %d failed%s"),ok,fail,finished?"":tr(" (cancelled)"));
   toast(message);
 }
 
@@ -6892,20 +6903,23 @@ int main(int argc, char **argv){
     startCoverDecodeWorker();
     startStorageWorker();
   }
-  if(!updateRecoveryOk) modalMessage("Update recovery failed",{updateRecoveryError,uiText("The installed launcher was left unchanged where possible.")});
+  if(!updateRecoveryOk) modalMessage("Update recovery failed",{uiText(updateRecoveryError.c_str()),uiText("The installed launcher was left unchanged where possible.")});
+  if(storeHas(g_global,UPDATE_ERROR_KEY)){
+    modalMessage("Update failed",{uiText(storeGet(g_global,UPDATE_ERROR_KEY,""))});
+    storeRemove(g_global,UPDATE_ERROR_KEY);
+    storeSave(g_global,LAUNCHER_INI);
+  }
   loadLibraryOrganization();
   if(!directGameRequested) startGameScan();
 
   int sel=0;
   bool keepLibrarySelection=false;
   bool running=true, launch=false;
-  std::string launchKey;   // key of the game being launched (== title id; per-game cfg)
-  std::string launchTid;   // Vita title id, passed to the emulator as "-r <TITLEID>"
+  std::string launchKey;   // the title ID of the game to start
 
   if(!directGameKey.empty()){
     recordPlayed(directGameKey);
     launchKey=directGameKey;
-    launchTid=directGameKey;
     launch=true;
     running=false;
   }
@@ -6935,7 +6949,7 @@ int main(int argc, char **argv){
   }
 
   auto selectGame=[&](Game &game){
-    recordPlayed(game.key);launchKey=game.key;launchTid=game.title_id;launch=true;running=false;
+    recordPlayed(game.key);launchKey=game.key;launch=true;running=false;
   };
   auto changeLibraryTab=[&](int tab){
     selectLibraryTab(tab,sel);keepLibrarySelection=true;
@@ -7099,32 +7113,26 @@ int main(int argc, char **argv){
   cleanupLauncher();
 
   if(installLauncherUpdate){
-    const bool installed=LauncherUpdate_InstallDownloaded(g_launcherNroPath);
-    if(installed){
-      if(!updateToInstall.release.tag.empty()){
-        storeSet(g_global,INSTALLED_RELEASE_TAG_KEY,updateToInstall.release.tag.c_str());
-        storeSave(g_global,LAUNCHER_INI);
-      }
-        return 0;
-    }
-    LauncherUpdateSnapshot failure=LauncherUpdate_GetSnapshot();
+    if(LauncherUpdate_InstallDownloaded(g_launcherNroPath)){
+      if(!updateToInstall.release.tag.empty()) storeSet(g_global,INSTALLED_RELEASE_TAG_KEY,updateToInstall.release.tag.c_str());
+    }else storeSet(g_global,UPDATE_ERROR_KEY,LauncherUpdate_GetSnapshot().error.c_str());
+    storeSave(g_global,LAUNCHER_INI);
     return 0;
   }
+  if(!willInstall&&!willChain) return 0;
 
-  // envSetNextLoad(path, argv): the emulator parses "-r <TITLEID>" / "--install" from argv.
-  // Pass "--return <this launcher>" so the emulator boots us back after installing.
-  if(willInstall){ std::string a=std::string(EMU_NRO)+" --install"; if(!g_forwarderSelfPath.empty()) a+=" --return "+g_forwarderSelfPath; envSetNextLoad(EMU_NRO, a.c_str()); }
-  else if(willChain){
-    std::string args=std::string(EMU_NRO)+" -r "+launchTid;
+  // With --return, the emulator starts this launcher again at its end.
+  std::string args=std::string(EMU_NRO)+(g_pendingInstall?" --install":" -r "+launchKey);
 #ifdef __SWITCH2__
+  if(!g_pendingInstall){
     if(!strcmp(storeGet(g_global,CPU_BOOST_KEY,"false"),"true")) args+=" --cpu-boost";
     if(g_gameShareRequested){
       args+=" --gameshare";
       if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
     }
-#endif
-    if(!g_forwarderSelfPath.empty()) args+=" --return "+g_forwarderSelfPath;
-    envSetNextLoad(EMU_NRO,args.c_str());
   }
+#endif
+  if(!g_forwarderSelfPath.empty()) args+=" --return \""+g_forwarderSelfPath+"\"";
+  envSetNextLoad(EMU_NRO,args.c_str());
   return 0;
 }

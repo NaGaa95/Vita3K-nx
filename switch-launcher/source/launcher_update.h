@@ -21,9 +21,7 @@ enum class LauncherUpdateState
 struct LauncherReleaseInfo
 {
   std::string tag;
-  std::string name;
   std::string notes;
-  std::string pageUrl;
   std::string assetName;
   std::string assetUrl;
   std::string assetDigest;
@@ -36,7 +34,7 @@ struct LauncherUpdateSnapshot
   LauncherReleaseInfo release;
   std::string error;
   std::uint64_t downloaded{};
-  std::uint64_t total{};
+  bool reconnecting{};
 };
 
 // The progress and cancellation of one download.
@@ -45,6 +43,7 @@ struct LauncherTransfer
   std::atomic_bool cancel{false};
   std::atomic_uint64_t downloaded{0};
   std::atomic_uint64_t total{0};
+  std::atomic_bool reconnecting{false};
 };
 
 using LauncherUpdateWakeCallback = void (*)(void *user_data);
