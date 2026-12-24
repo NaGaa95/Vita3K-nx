@@ -94,6 +94,7 @@ static bool reuse_storage_copy(DKContext &context, const Address address, const 
 // read and written in place when its memory is imported
 static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, uint32_t size, Ptr<uint8_t> data) {
     DKState &state = context.state;
+    const bool is_store = (program.deko3d_buffers.store_mask & (1u << block_num)) != 0;
     const uint32_t declared = program.uniform_buffer_sizes.at(block_num) * 4;
     uint32_t read_size = program.uniform_read_sizes.at(block_num);
     if (read_size == 0 && program.uniform_buffer_sizes.at(block_num) >= SCE_GXM_MAX_UB_IN_FLOAT_UNIT) {
@@ -104,7 +105,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
         read_size = std::max<uint32_t>(declared, KiB(16));
     }
     size = std::max<uint32_t>(std::min<uint32_t>(size, declared), read_size);
-    if (!program.buffer_store) {
+    if (!is_store) {
         if (const DkBufExtents surface_extents = state.surface_cache.retrieve_color_surface_as_buffer(data.address(), size); surface_extents.size) {
             (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = surface_extents;
             context.has_storage = true;
@@ -116,9 +117,10 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             return;
         }
     }
-    DkBufExtents extents = state.get_mapping_from(data.address(), size);
+    // One Piece: Burning Blood stores more vertices than the array in its program has
+    DkBufExtents extents = state.get_mapping_from(data.address(), is_store ? std::max<uint32_t>(size, KiB(256)) : size);
     if (extents.size) {
-        size = std::min(size, extents.size);
+        size = extents.size;
     } else if (!is_valid_addr_range_size(mem, data.address(), size)) {
         // An indexed memory buffer may sit near the end of an unmapped allocation:
         // clamp to the contiguous valid guest pages starting at data.address().
@@ -138,30 +140,29 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
 
     if (extents.size) {
 #ifdef VITA3K_IDENTITY_MEMORY
-        if (!program.buffer_store && size <= state.rings[RING_VERTEX].size() / 4
+        if (!is_store && size <= state.rings[RING_VERTEX].size() / 4
             && !state.guest_mirror.is_current(data.address(), size)
             && state.guest_mirror.is_hot(data.address(), size)) {
             extents = {};
         } else {
             state.clean_guest_range(data.get(mem), size);
-            if (program.buffer_store)
+            if (is_store)
                 state.guest_mirror.keep_gpu_writes(data.address(), size);
         }
 #else
-        // a later write-back of the cache must not undo what the program stores
-        if (program.buffer_store)
-            armDCacheFlush(data.get(mem), size);
+        if (is_store)
+            state.flush_guest_range(data.get(mem), size);
         else
             state.clean_guest_range(data.get(mem), size);
 #endif
     }
-    if (program.buffer_store)
+    if (is_store)
         context.storage_copy_generation++;
     if (!extents.size) {
-        if (program.buffer_store)
+        if (is_store)
             LOG_ERROR_ONCE("A program stores to memory that is not mapped for the GPU, which is lost");
         // the size can be lower than the one asked for above
-        if (program.buffer_store || !reuse_storage_copy(context, data.address(), size, extents)) {
+        if (is_store || !reuse_storage_copy(context, data.address(), size, extents)) {
             state.hold_draw_data();
             const uint64_t ring_position = state.rings[RING_VERTEX].get_head();
             uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
@@ -170,7 +171,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             memcpy(copy, data.get(mem), size);
             extents.size = size;
             // the allocation can have submitted what was recorded
-            if (!program.buffer_store) {
+            if (!is_store) {
                 DKContext::StorageCopy &last = context.storage_copies[(data.address() >> 4) % context.storage_copies.size()];
                 last = { data.address(), size, context.scene_timestamp, state.submission_head, context.storage_copy_generation, ring_position, extents.addr };
             }

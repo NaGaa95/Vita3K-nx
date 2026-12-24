@@ -2972,6 +2972,23 @@ Deko3DBufferLayout get_deko3d_buffer_layout(const SceGxmProgram &program) {
     layout.storage = layout.storage_count > 0
         && (total_size > max_block_size || has_memory_buffer || has_buffer_store);
     layout.storage_mask = layout.storage ? memory_buffer_mask : 0;
+    if (has_buffer_store) {
+        // The semantic of a uniform buffer has a bit for reads and one for writes. Programs without names have neither.
+        constexpr uint8_t read_bit = 1;
+        constexpr uint8_t write_bit = 2;
+        uint16_t written = 0;
+        uint16_t only_read = 0;
+        for (const SceGxmProgramParameter &parameter : std::span(program.program_parameters(), program.parameter_count)) {
+            if (parameter.category != SCE_GXM_PARAMETER_CATEGORY_UNIFORM_BUFFER || parameter.resource_index >= SCE_GXM_REAL_MAX_UNIFORM_BUFFER)
+                continue;
+            const uint16_t bit = static_cast<uint16_t>(1u << get_host_buffer_index(parameter.resource_index));
+            if (parameter.semantic & write_bit)
+                written |= bit;
+            else if (parameter.semantic == read_bit)
+                only_read |= bit;
+        }
+        layout.store_mask = written ? layout.storage_mask & ~(only_read & ~written) : layout.storage_mask;
+    }
     return layout;
 }
 

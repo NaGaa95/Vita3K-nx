@@ -88,6 +88,8 @@ struct Deko3DBufferLayout {
     uint32_t storage_count = 0;
     // bitmask of host buffer indices actually accessed via storage buffers
     uint16_t storage_mask = 0;
+    // the ones of them that the program may write to
+    uint16_t store_mask = 0;
     // in bytes, for programs with storage buffers
     uint32_t block_size = 0;
     std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> block_offsets{};

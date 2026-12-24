@@ -59,9 +59,7 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
 
 DKSurfaceCache::DKSurfaceCache(DKState &state)
     : state(state) {
-    // Plants vs. Zombies draws a bank of icons at startup and samples them much later.
-    // Allow another 64 small color surfaces without doubling the number of large targets.
-    color_surface_queue.init(2 * max_surfaces_allowed);
+    color_surface_queue.init(max_surfaces_allowed + max_small_surfaces);
     ds_surface_queue.init(max_surfaces_allowed);
 }
 
@@ -715,24 +713,30 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         }
     }
 
-    // The extra slots are for small RGBA images only. On a miss for a larger
-    // target, reuse the oldest large one if all the regular slots are in use.
-    const auto small = [](SceGxmColorBaseFormat format, uint32_t w, uint32_t h, uint32_t bytes) {
-        return format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && w <= 256 && h <= 256 && bytes <= KiB(64);
+    // Small and large surfaces have their own number of slots, so that one kind never replaces the other
+    const auto is_small = [](uint32_t w, uint32_t h, uint32_t bytes) {
+        return w <= 256 && h <= 256 && bytes <= KiB(64);
     };
     ColorSurfaceCacheInfo *victim = color_surface_queue.get_lru();
-    if (color_address_lookup.size() >= max_surfaces_allowed && !small(base_format, width, height, total_surface_size)) {
-        uint32_t large_count = 0;
+    const bool is_added_small = is_small(width, height, total_surface_size);
+    const uint32_t slots = is_added_small ? max_small_surfaces : max_surfaces_allowed;
+    if (victim->texture || color_address_lookup.size() >= slots) {
+        ColorSurfaceCacheInfo *unused = nullptr;
+        ColorSurfaceCacheInfo *oldest = nullptr;
+        uint32_t used = 0;
+        // from the last one that was drawn to the oldest
         auto *item = color_surface_queue.head;
         do {
             auto &cached = item->content;
-            if (cached.texture && !small(cached.format, cached.width, cached.height, cached.total_bytes)
-                && ++large_count == max_surfaces_allowed) {
-                victim = &cached;
-                break;
+            if (!cached.texture) {
+                unused = &cached;
+            } else if (is_small(cached.width, cached.height, cached.total_bytes) == is_added_small) {
+                used++;
+                oldest = &cached;
             }
             item = item->next;
         } while (item != color_surface_queue.head);
+        victim = used < slots && unused ? unused : oldest;
     }
     ColorSurfaceCacheInfo &info_added = *victim;
     if (info_added.texture)

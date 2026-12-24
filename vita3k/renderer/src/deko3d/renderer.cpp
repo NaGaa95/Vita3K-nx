@@ -564,6 +564,25 @@ void DKState::clean_guest_range(void *host, uint32_t size) {
     cleaned_ranges[slot] = { begin, end };
 }
 
+#ifndef VITA3K_IDENTITY_MEMORY
+void DKState::flush_guest_range(void *host, uint32_t size) {
+    if (flushed_generation != texture_cache.hash_generation) {
+        flushed_generation = texture_cache.hash_generation;
+        flushed_begin = flushed_end = 0;
+    }
+
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(host);
+    const uintptr_t end = begin + size;
+    // the buffers of draws that follow each other overlap
+    if (begin < flushed_begin || begin > flushed_end)
+        flushed_begin = flushed_end = begin;
+    if (end > flushed_end) {
+        armDCacheFlush(reinterpret_cast<void *>(flushed_end), end - flushed_end);
+        flushed_end = end;
+    }
+}
+#endif
+
 uint32_t DKState::get_features_mask() {
     return (uint32_t(features.use_texture_viewport) << 1)
         | (uint32_t(features.use_mask_bit) << 6)

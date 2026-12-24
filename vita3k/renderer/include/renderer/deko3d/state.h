@@ -132,6 +132,12 @@ struct DKState : public renderer::State {
     uint32_t cleaned_range_count = 0;
     uint32_t cleaned_range_next = 0;
     uint64_t cleaned_generation = 0;
+#ifndef VITA3K_IDENTITY_MEMORY
+    // and the last one that was flushed
+    uintptr_t flushed_begin = 0;
+    uintptr_t flushed_end = 0;
+    uint64_t flushed_generation = 0;
+#endif
 
     // the fences that the completion queue waits for, by their number
     std::deque<std::pair<uint64_t, DkFence>> queued_fences;
@@ -188,6 +194,10 @@ struct DKState : public renderer::State {
     DkBufExtents get_mapping_from(Address address, uint32_t size);
     // before the GPU reads imported memory
     void clean_guest_range(void *host, uint32_t size);
+#ifndef VITA3K_IDENTITY_MEMORY
+    // before the GPU writes to it: a later write-back of the CPU caches must not undo that
+    void flush_guest_range(void *host, uint32_t size);
+#endif
 
     std::string_view get_gpu_name() override;
 

@@ -263,8 +263,11 @@ class DKSurfaceCache {
 private:
     DKState &state;
 
-    // only have 64 color surfaces and 64 depth surfaces allocated at most at a given time
+    // only have 64 large color surfaces and 64 depth surfaces allocated at most at a given time
     static constexpr uint32_t max_surfaces_allowed = 64;
+    // Small color surfaces are often textures that a game draws once and samples much later: Plants vs. Zombies has its
+    // icons there, ModNation Racers more than 150 parts of a track.
+    static constexpr uint32_t max_small_surfaces = 256;
     static constexpr uint32_t max_cube_surfaces = 8;
 
     std::vector<CubeSurfaceCacheInfo> cube_surfaces;
