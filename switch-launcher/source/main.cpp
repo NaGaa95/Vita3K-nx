@@ -356,7 +356,6 @@ struct Opt {
 #define O_CHOICEG(l,k,c,d,gk,go) { l, k, OT_CHOICE, c, (int)(sizeof(c)/sizeof(*c)), 0,0,0, d, 0, gk, go }
 #define O_RANGEG(l,k,lo,hi,s,d,gk,go) { l, k, OT_RANGE, nullptr,0, lo,hi,s, d, 0, gk, go }
 #define O_TEXT(l,k,d)          { l, k, OT_TEXT, nullptr,0, 0,0,0, d, 0, nullptr, nullptr }
-#define O_TEXTG(l,k,d,gk,go)   { l, k, OT_TEXT, nullptr,0, 0,0,0, d, 0, gk, go }
 #define O_STATUS(l,k)           { l, k, OT_STATUS, nullptr,0, 0,0,0, nullptr, 0, nullptr, nullptr }
 #define O_MULTIG(l,k,d,gk,go)   { l, k, OT_MULTI, nullptr,0, 0,0,0, d, 0, gk, go }
 
@@ -399,8 +398,10 @@ static const Choice C_fsrSharpness[] = {
   {"1.5","1.5"}, {"1.6","1.6"}, {"1.7","1.7"}, {"1.8","1.8"}, {"1.9","1.9"}, {"2.0","2.0"},
 };
 static const Choice C_aniso[]    = { {"Off","1"}, {"2x","2"}, {"4x","4"}, {"8x","8"}, {"16x","16"} };
-// GPU memory mapping (config key values from renderer.cpp); unmappable ranges silently fall back from External host to Double buffer.
+#ifdef __SWITCH2__
+// (what can't be mapped falls back from External host to Double buffer)
 static const Choice C_memmap[]   = { {"External host","external-host"}, {"Double buffer","double-buffer"}, {"Disabled","disabled"} };
+#endif
 static const Choice C_analog[]   = { {"0.5x","0.5"}, {"1.0x","1.0"}, {"1.5x","1.5"}, {"2.0x","2.0"} };
 static const Choice C_reartouch[]= { {"Off","off"}, {"ZL + touchscreen","zl"}, {"ZR + touchscreen","zr"}, {"Front and rear together","both"} };
 static const Choice C_touchMode[]= { {"Off","off"}, {"Rear preset","rear"}, {"Custom","custom"} };
@@ -509,7 +510,11 @@ static const Opt S_graphics[] = {
   O_CHOICE("Renderer",                "backend-renderer",            C_backend, DEFAULT_BACKEND),
   O_CHOICE("GL Thread",               "switch-gl-thread",            C_bool,    "true"),
   O_CHOICE("Resolution scale",        "resolution-multiplier",      C_resmult, "1.0"),
+#ifdef __SWITCH2__   // (the core has its own values for these on the first Switch)
   O_CHOICE("Memory mapping",          "memory-mapping",             C_memmap,  "external-host"),
+  O_CHOICE("Texture cache",           "texture-cache",              C_bool,    "true"),
+  O_CHOICE("Shader cache",            "shader-cache",               C_bool,    "true"),
+#endif
   O_CHOICE("High accuracy",           "high-accuracy",              C_bool,    "false"),
   O_CHOICE("Full-precision shaders",  "force-full-precision",       C_bool,    "false"),
   O_CHOICE("Screen filter",           "screen-filter",              C_filter,  "Bilinear"),
@@ -518,10 +523,8 @@ static const Opt S_graphics[] = {
   O_CHOICE("VSync",                   "v-sync",                     C_bool,    "true"),
   O_CHOICE("Anisotropic filtering",   "anisotropic-filtering",      C_aniso,   "1"),
   O_CHOICE("Disable surface sync",    "disable-surface-sync",       C_bool,    "true"),
-  O_CHOICE("Texture cache",           "texture-cache",              C_bool,    "true"),
   O_CHOICE("Async pipeline compile",  "async-pipeline-compilation", C_bool,    "true"),
   O_CHOICE("Show compiling shaders",  "show-compile-shaders",       C_bool,    "true"),
-  O_CHOICE("Shader cache",            "shader-cache",               C_bool,    "true"),
   O_CHOICE("Direct SPIR-V",           "spirv-shader",               C_bool,    "false"),
   O_CHOICE("Import textures",         "import-textures",            C_bool,    "false"),
   O_CHOICE("Export textures",         "export-textures",            C_bool,    "false"),
@@ -598,16 +601,16 @@ static const Opt S_launcher[] = {
   O_CHOICE("Check updates at boot", "Wrapper/CheckUpdatesOnStartup", C_bool, "true"),
   O_TEXT("SteamGridDB API key", "Wrapper/SteamGridDBKey", ""),
 };
-struct Screen { const char *title; const Opt *opts; int n; bool binds; };
+struct Screen { const char *title; const Opt *opts; int n; };
 static const Screen g_screens[SCR_COUNT] = {
-  { "Frame Generation",  S_framegen,   (int)(sizeof(S_framegen)/sizeof(Opt)),   false },
-  { "Emulation",         S_emulation,  (int)(sizeof(S_emulation)/sizeof(Opt)),  false },
-  { "GPU / Graphics",    S_graphics,   (int)(sizeof(S_graphics)/sizeof(Opt)),   false },
-  { "Audio",             S_audio,      (int)(sizeof(S_audio)/sizeof(Opt)),      false },
-  { "System",            S_system,     (int)(sizeof(S_system)/sizeof(Opt)),     false },
-  { "Network",           S_network,    (int)(sizeof(S_network)/sizeof(Opt)),    false },
-  { "Controller",        S_controller, (int)(sizeof(S_controller)/sizeof(Opt)), false },
-  { "Touch controls",    S_touch,      (int)(sizeof(S_touch)/sizeof(Opt)),      false },
+  { "Frame Generation",  S_framegen,   (int)(sizeof(S_framegen)/sizeof(Opt)) },
+  { "Emulation",         S_emulation,  (int)(sizeof(S_emulation)/sizeof(Opt)) },
+  { "GPU / Graphics",    S_graphics,   (int)(sizeof(S_graphics)/sizeof(Opt)) },
+  { "Audio",             S_audio,      (int)(sizeof(S_audio)/sizeof(Opt)) },
+  { "System",            S_system,     (int)(sizeof(S_system)/sizeof(Opt)) },
+  { "Network",           S_network,    (int)(sizeof(S_network)/sizeof(Opt)) },
+  { "Controller",        S_controller, (int)(sizeof(S_controller)/sizeof(Opt)) },
+  { "Touch controls",    S_touch,      (int)(sizeof(S_touch)/sizeof(Opt)) },
 };
 
 // commit every managed option of the active store (so what was shown persists)
@@ -627,8 +630,12 @@ static void commitAll() {
 // Effective launch settings: per-game override > global > default.
 static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
   Store perGame;
-  if (!gameKey.empty())
-    storeLoad(perGame, (std::string(GAMECFG_DIR) + "/" + gameKey + ".ini").c_str());
+  if (!gameKey.empty()) {
+    const std::string path = std::string(GAMECFG_DIR) + "/" + gameKey + ".ini";
+    storeLoad(perGame, path.c_str());
+    // The core leaves out its own fixes for a game that has this file. Until 1.5.2 just looking at the settings made one.
+    if (perGame.kv.empty()) remove(path.c_str());
+  }
   std::vector<KV> out;
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
@@ -2486,24 +2493,28 @@ static bool promptTextAdvanced(const char *header, const char *initial, char *ou
   if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
   if(password) swkbdConfigMakePresetPassword(&kbd);
   else swkbdConfigMakePresetDefault(&kbd);
-  if (header) swkbdConfigSetHeaderText(&kbd, header);
+  if (header) swkbdConfigSetHeaderText(&kbd, tr(header));
   if (initial && *initial) swkbdConfigSetInitialText(&kbd, initial);
   swkbdConfigSetStringLenMax(&kbd, (u32)(outSize - 1));
-  Result rc = swkbdShow(&kbd, out, outSize);
+  // (a character takes up to three bytes, and swkbdShow ends the text behind a buffer it doesn't fit in)
+  std::vector<char> text(outSize * 3);
+  Result rc = swkbdShow(&kbd, text.data(), text.size());
   swkbdClose(&kbd);
+  size_t length = R_SUCCEEDED(rc) ? strlen(text.data()) : 0;
+  if (length >= outSize)
+    for (length = outSize - 1; length && ((unsigned char)text[length] & 0xC0) == 0x80;) length--;
+  memcpy(out, text.data(), length);
+  out[length] = 0;
   return R_SUCCEEDED(rc) && (allowEmpty || out[0]);
 }
 static bool promptText(const char *header, const char *initial, char *out, size_t outSize) {
   return promptTextAdvanced(header,initial,out,outSize,false,false);
 }
 
-// ---------------------------------------------------------------------------
-// generic settings screen (list). Returns when the user backs out.
-// binds==true -> A on a bind row triggers press-to-bind capture.
-// ---------------------------------------------------------------------------
-static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
+// The settings of a game don't have these: they are for all of them.
+static bool isGlobalOption([[maybe_unused]] const Opt &option) {
 #ifdef __SWITCH2__
-  return option.key && strcmp(option.key,CPU_BOOST_KEY)==0;
+  return option.key&&(!strcmp(option.key,CPU_BOOST_KEY)||!strcmp(option.key,GAMESHARE_PLAYER_KEY));
 #else
   return false;
 #endif
@@ -2587,9 +2598,7 @@ static void optValue(const Opt &o, char *out, int n) {
       const auto bindings=touch_mapping::parse_bindings(v,shouldersSwapped());
       const int count=(int)std::count_if(bindings.begin(),bindings.end(),[](const auto &b){return b.button!=touch_mapping::Button::None;});
       snprintf(out,n,"%d / %zu",count,bindings.size());
-    } else if(!strcmp(o.key,"Wrapper/SteamGridDBKey"))
-      snprintf(out,n,"%s",LauncherLocalization::Translate(v&&*v?"Configured":"Not configured").data());
-    else snprintf(out,n,"%s", (v&&*v)?v:"(none)");
+    } else snprintf(out,n,"%s",LauncherLocalization::Translate(*v?"Configured":"Not configured").data());   // (the SteamGridDB key)
   }
   else if (o.type==OT_MULTI){
     const int count=(int)splitCsv(iniGet(o.key,o.def?o.def:"")).size();
@@ -3303,7 +3312,7 @@ static void runSettings(int scr,const char *ctx) {
     options.clear();
     for(int i=0;i<source.n;i++){
       const Opt &o=source.opts[i];
-      if(g_active!=&g_global && isCpuBoostOption(o)) continue;
+      if(g_active!=&g_global && isGlobalOption(o)) continue;
       if(o.key && !strcmp(o.key,"switch-gl-thread") &&
          shownBackend!="OpenGL" && shownBackend!="Zink") continue;
       if(o.key && (!strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
@@ -3341,11 +3350,7 @@ static void runSettings(int scr,const char *ctx) {
       else if(input.kind==RowInput::Choose){
         if(o.type==OT_SUBMENU) runSettings(o.sub,ctx);
         else if(o.type==OT_MULTI) moduleListPicker(o);
-        else if(o.type==OT_TEXT&&!strcmp(o.key,"switch-touch-bindings")) editTouchPoints(ctx);
-        else if(o.type==OT_TEXT){                            // edit via on-screen keyboard
-          char buf[128];
-          if(promptText(o.label, iniGet(o.key,o.def), buf, sizeof(buf))) iniSet(o.key,buf);
-        }
+        else if(o.type==OT_TEXT) editTouchPoints(ctx);
         else optActivate(o,list.RowRect(sel));
         if(railLeaving()) return;
       }
@@ -5974,8 +5979,8 @@ static int perGameMenu(Game &g) {
               g_active=&g_game;
               runSettingsRoot(g.title.c_str());   // edits only write changed keys into g_game
               g_active=&g_global;
-              mkdir(GAMECFG_DIR,0777);
-              storeSave(g_game, gp.c_str());
+              if(g_game.kv.empty()) remove(gp.c_str());
+              else { mkdir(GAMECFG_DIR,0777); storeSave(g_game,gp.c_str()); }
               g.hasCfg = !g_game.kv.empty();
               break;
             case GameAction::Rename: {                          // software keyboard
