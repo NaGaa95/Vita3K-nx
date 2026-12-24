@@ -3483,32 +3483,18 @@ static void runTransfer(FileCopy &copy,const std::string &title,const std::funct
   });
 }
 
-static bool runCancellableStorageTask(const char *title,const std::string &detail,
-    const std::function<bool(const std::atomic_bool&,std::string&)> &task,std::string &error){
-  std::atomic_bool cancel{false},complete{false};bool ok=false;std::string workerError;
-  std::thread worker([&]{ok=task(cancel,workerError);complete.store(true,std::memory_order_release);
-    wakeUi();});
-  beginScreenFx();
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;touchFeed(event,&x,&y);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)cancel.store(true,std::memory_order_release);}
-    drawStatus(uiText(title),uiText(cancel.load(std::memory_order_acquire)?"Cancelling...":detail.c_str()));
-    if(!cancel.load(std::memory_order_acquire))drawFooterHints({{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
+static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share){
+  if(!g_networkReady){
+    modalMessageStatic("Network unavailable",{"Network services could not be initialized."});
+    return false;
   }
-  cancel.store(true,std::memory_order_release);if(worker.joinable())worker.join();
-  error=std::move(workerError);return ok;
-}
-
-static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share,
-                           bool reconnect,std::string &error){
-  const std::string detail=(reconnect?"Reconnecting to ":"Connecting to ")+
-    (share.name.empty()?share.server:share.name);
-  return runCancellableStorageTask(reconnect?"Reconnect SMB share":"Connect SMB share",detail,
-    [&](const std::atomic_bool &cancel,std::string &failure){
-      return reconnect?Vita3KLauncher::Storage::ReconnectSmb(share.id,&failure,&cancel):
-        Vita3KLauncher::Storage::MountSmb(share,&failure,&cancel);},error);
+  std::string error;
+  bool mounted=false;
+  const std::string name=share.name.empty()?share.server:share.name;
+  if(runCancellableTask("Connecting SMB share",name,[&](const std::atomic_bool &cancel){
+    mounted=Vita3KLauncher::Storage::MountSmb(share,&error,&cancel);
+  })&&!mounted) modalMessage("SMB connection failed",{name,uiText(error.c_str())});
+  return mounted;
 }
 
 // ---------------------------------------------------------------------------
@@ -4073,36 +4059,33 @@ static void networkSharesScreen(){
         SmbShare share;
         if(editSmbShare(share,true)){
           shares.push_back(share);saveSmbShares(shares);
-          if(g_networkReady){std::string error;if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});}
-          else modalMessageStatic("Network unavailable",{"The share was saved, but network services could not be initialized."});
+          mountSmbWithUi(share);
           sel=(int)shares.size();rebuild=true;
         }
         continue;
       }
-      SmbShare &share=shares[sel-1];const bool registered=IsSmbMounted(share.id);
-      const bool mounted=GetSmbConnectionState(share.id)==SmbConnectionState::Connected;
-      const char *actions[]={mounted?"Disconnect":(registered?"Reconnect":"Connect"),"Edit","Toggle connect at startup","Remove"};
+      SmbShare &share=shares[sel-1];
+      const bool mounted=IsSmbMounted(share.id);
+      const char *actions[]={mounted?"Disconnect":"Connect","Edit","Toggle connect at startup","Remove"};
       const int action=dropdown(list.RowRect(sel),actions,4,-1,true);
       if(action==0){
         std::string error;
-        if(mounted){if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{error});}
-        else if(registered){if(!mountSmbWithUi(share,true,error))modalMessage("SMB reconnect failed",{error});}
-        else if(!g_networkReady)modalMessageStatic("Network unavailable",{"Network services could not be initialized."});
-        else if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+        if(!mounted)mountSmbWithUi(share);
+        else if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{uiText(error.c_str())});
         rebuild=true;
       } else if(action==1){
         SmbShare edited=share;
         if(editSmbShare(edited,false)){
           std::string error;
-          if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+          if(!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error.c_str())});continue;}
           share=std::move(edited);saveSmbShares(shares);
-          if((registered||share.auto_mount)&&g_networkReady&&!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+          if(mounted||share.auto_mount)mountSmbWithUi(share);
           rebuild=true;
         }
       } else if(action==2){share.auto_mount=!share.auto_mount;saveSmbShares(shares);rebuild=true;}
       else if(action==3&&confirmBox("Remove SMB share?",{share.name,"",uiText("No files on the server will be deleted.")},"Remove")){
         std::string error;
-        if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+        if(!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error.c_str())});continue;}
         const std::string root=SmbRootPath(share.id);shares.erase(shares.begin()+sel-1);saveSmbShares(shares);
         removeFavoritePathsBelow(root);sel=std::max(0,sel-1);rebuild=true;
       }
@@ -4118,11 +4101,7 @@ static bool ensurePathMounted(const std::string &path){
   for(const auto &share:loadSmbSharesFromStore()){
     const std::string root=Vita3KLauncher::Storage::SmbRootPath(share.id);
     if(pathAtOrBelow(path,root)){
-      if(Vita3KLauncher::Storage::IsSmbMounted(share.id))return true;
-      if(!g_networkReady){modalMessageStatic("Network unavailable",{"Network services could not be initialized."});return false;}
-      std::string error;
-      if(mountSmbWithUi(share,false,error))return true;
-      modalMessage("SMB connection failed",{share.name,error});return false;
+      return Vita3KLauncher::Storage::IsSmbMounted(share.id)||mountSmbWithUi(share);
     }
   }
   return true;

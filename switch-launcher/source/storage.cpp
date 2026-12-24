@@ -76,9 +76,7 @@ struct CachedDirectory {
 };
 
 struct SmbFile {
-    // devoptab supplies raw unconstructed storage. Keep the shared owner in a
-    // separately constructed object so an open descriptor pins its mount even
-    // after the registration has been tombstoned.
+    // (raw storage of the devoptab: the owner, which keeps the mount as long as the file is open, is made apart)
     std::shared_ptr<SmbMount> *lifetime = nullptr;
     SmbMount *mount = nullptr;
     smb2fh *handle = nullptr;
@@ -89,6 +87,9 @@ struct SmbFile {
     std::size_t read_ahead_window = SMB_READ_AHEAD_MIN_BYTES;
     std::uint64_t position = 0;
     bool append = false;
+    bool opened = false;   // once, on any connection
+    int flags = 0;
+    char path[PATH_MAX]{};
 };
 
 struct SmbDir {
@@ -117,7 +118,6 @@ struct SmbMount {
     // The connection dropped (the console slept, the server restarted): nothing more is sent on it
     std::atomic_bool lost{false};
     std::atomic<SmbConnectionState> state{ SmbConnectionState::Disconnected };
-    std::string last_error;
     std::mutex io_mutex;
     std::size_t read_ahead_bytes = 0;
     std::unordered_map<std::string, CachedDirectory> directory_cache;
@@ -132,10 +132,7 @@ struct SmbMount {
     }
 };
 
-// Newlib may have dispatched a callback using deviceData before RemoveDevice
-// returns. Keep every registration record at a stable address for the process
-// lifetime and tombstone its shared owner on unmount; a remount receives a new
-// record, so an old callback can never acquire the replacement connection.
+// A registration is never freed: open files keep a pointer to it. A share that is mounted again gets a new one.
 struct SmbDevice {
     std::string device_name;
     std::string root_path;
@@ -155,12 +152,10 @@ std::condition_variable s_keeper_wake;
 std::thread s_keeper;
 std::atomic_bool s_keeper_stop{false};
 bool s_keeper_kick = false;
-struct SmbStatusRecord {
-    SmbConnectionState state = SmbConnectionState::Disconnected;
-    std::string error;
-};
-std::unordered_map<std::string, SmbStatusRecord> s_smb_status;
-bool s_usb_initialized = false;
+// Of shares that are not mounted
+std::unordered_map<std::string, SmbConnectionState> s_smb_status;
+std::mutex s_usb_init_mutex;
+std::atomic_bool s_usb_initialized{false};
 bool s_shutdown_requested = false;
 std::atomic<std::uint64_t> s_usb_generation{ 0 };
 std::mutex s_usb_mutex;
@@ -172,12 +167,6 @@ void *s_usb_callback_data = nullptr;
 void ClearError(std::string *error) {
     if (error)
         error->clear();
-}
-
-void SetSmbStatus(const std::string &id, SmbConnectionState state,
-                  const std::string &error = {}) {
-    std::lock_guard lock(s_mount_mutex);
-    s_smb_status[id] = {state, error};
 }
 
 void SetErrno(_reent *reent, int error) {
@@ -340,9 +329,7 @@ int FillStat(struct stat *output, const smb2_stat_64 &input) {
         break;
     }
 
-    // st_ino and st_nlink are advisory, and newlib types both as 16-bit here
-    // while SMB reports a 64-bit file id. Fold and clamp them instead of
-    // rejecting the entry, or every real share enumerates as empty.
+    // (16 bits here, 64 on the server: an entry that does not fit is not left out for that)
     const std::uint64_t id = input.smb2_ino;
     output->st_ino = static_cast<ino_t>(id ^ (id >> 16) ^ (id >> 32) ^ (id >> 48));
     const std::uint64_t links = input.smb2_nlink ? input.smb2_nlink : 1;
@@ -492,6 +479,55 @@ int AddFileOffset(const std::uint64_t base, const off_t displacement,
     return 0;
 }
 
+// With the I/O mutex held. A file that is opened again is not created or truncated, and keeps its position.
+bool OpenFile(SmbFile *file, SmbMount &mount) {
+    file->handle = smb2_open(mount.context, file->path,
+        file->opened ? file->flags & ~(O_CREAT | O_EXCL | O_TRUNC) : file->flags);
+    if (!file->handle)
+        return false;
+    file->opened = true;
+    std::uint64_t position = 0;
+    if (file->position != 0
+        && smb2_lseek(mount.context, file->handle, static_cast<std::int64_t>(file->position), SEEK_SET, &position) < 0) {
+        smb2_close(mount.context, file->handle);
+        file->handle = nullptr;
+    }
+    return file->handle != nullptr;
+}
+
+bool Usable(const SmbFile *file) {
+    return file->handle && !file->mount->lost.load(std::memory_order_acquire);
+}
+
+bool ReplaceLostConnection(const std::shared_ptr<SmbMount> &old);
+
+// After a dropped connection: opens the file on the share's new one, which is made here when the keeper has not yet.
+bool ReviveFile(SmbFile *file) {
+    const std::shared_ptr<SmbMount> old = MountFrom(file);
+    std::shared_ptr<SmbMount> fresh;
+    for (bool tried = false;; tried = true) {
+        {
+            std::lock_guard lock(s_mount_mutex);
+            fresh = old->device ? old->device->mount : nullptr;
+        }
+        if (!fresh)
+            return false;   // unmounted
+        if (!fresh->lost.load(std::memory_order_acquire))
+            break;
+        if (tried)
+            return false;
+        ReplaceLostConnection(fresh);
+    }
+    {
+        std::lock_guard lock(old->io_mutex);
+        ReleaseReadAhead(file);
+    }
+    std::lock_guard lock(fresh->io_mutex);
+    *file->lifetime = fresh;
+    file->mount = fresh.get();
+    return SmbBegin(*fresh) && OpenFile(file, *fresh);
+}
+
 int SmbOpen(_reent *reent, void *state, const char *source, int flags, int) {
     auto *file = static_cast<SmbFile *>(state);
     if (!file)
@@ -501,16 +537,15 @@ int SmbOpen(_reent *reent, void *state, const char *source, int flags, int) {
     std::shared_ptr<SmbMount> mount = MountFrom(reent);
     if (!mount)
         return Fail(reent, ENODEV);
-    char path[PATH_MAX]{};
-    const int path_error = NormalizePath(mount.get(), source, path, sizeof(path));
+    const int path_error = NormalizePath(mount.get(), source, file->path, sizeof(file->path));
     if (path_error != 0)
         return Fail(reent, path_error);
 
     std::lock_guard lock(mount->io_mutex);
     if (!SmbBegin(*mount))
         return Fail(reent, ENOTCONN);
-    file->handle = smb2_open(mount->context, path, flags);
-    if (!file->handle)
+    file->flags = flags;
+    if (!OpenFile(file, *mount))
         return Fail(reent, SmbError(*mount, 0));
     // What is cached of its folder (even that it is not there) changes with it
     if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))
@@ -536,7 +571,7 @@ int SmbOpen(_reent *reent, void *state, const char *source, int flags, int) {
 int SmbClose(_reent *reent, void *state) {
     auto *file = static_cast<SmbFile *>(state);
     std::shared_ptr<SmbMount> mount = MountFrom(file);
-    if (!file || !mount || !file->handle)
+    if (!mount)
         return Fail(reent, EBADF);
 
     int result = 0;
@@ -544,7 +579,7 @@ int SmbClose(_reent *reent, void *state) {
         std::lock_guard lock(mount->io_mutex);
         ReleaseReadAhead(file);
         // On a lost connection the handle goes with the context
-        if (SmbBegin(*mount)) {
+        if (file->handle && SmbBegin(*mount)) {
             result = smb2_close(mount->context, file->handle);
             if (result == -1 && smb2_get_nterror(mount->context) == 0) {
                 // The socket failed. smb2_close has freed what its queued request points at, so the
@@ -563,21 +598,12 @@ int SmbClose(_reent *reent, void *state) {
     return 0;
 }
 
-ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
-    auto *file = static_cast<SmbFile *>(state);
-    std::shared_ptr<SmbMount> mount = MountFrom(file);
-    if (!file || !mount || !file->handle)
-        return Fail(reent, EBADF);
-    if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
-        return Fail(reent, EOVERFLOW);
-    if (length != 0 && !output)
-        return Fail(reent, EFAULT);
-    if (length == 0) {
-        Succeed(reent);
-        return 0;
-    }
-
+// A negative result is an error's number.
+ssize_t ReadFile(SmbFile *file, char *output, std::size_t length) {
+    const std::shared_ptr<SmbMount> mount = MountFrom(file);
     std::lock_guard lock(mount->io_mutex);
+    if (!Usable(file))
+        return -ENOTCONN;
     const std::uint32_t maximum = std::max<std::uint32_t>(1, smb2_get_max_read_size(mount->context));
     std::size_t total = 0;
 
@@ -605,7 +631,7 @@ ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
         const std::uint64_t representable = MAX_FILE_POSITION - file->position;
         if (representable == 0) {
             if (total == 0)
-                return Fail(reent, EOVERFLOW);
+                return -EOVERFLOW;
             break;
         }
         const std::size_t remaining = length - total;
@@ -618,7 +644,7 @@ ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
                 representable, std::numeric_limits<std::size_t>::max())) }));
         if (amount == 0) {
             if (total == 0)
-                return Fail(reent, EOVERFLOW);
+                return -EOVERFLOW;
             break;
         }
 
@@ -632,15 +658,14 @@ ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
         }
         if (result < 0) {
             if (total == 0)
-                return Fail(reent, -result);
-            Succeed(reent);
+                return result;
             return static_cast<ssize_t>(total);
         }
         if (result == 0)
             break;
         if (result > static_cast<int>(amount)) {
             if (total == 0)
-                return Fail(reent, EIO);
+                return -EIO;
             break;
         }
 
@@ -668,8 +693,24 @@ ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
             break;
     }
 
-    Succeed(reent);
     return static_cast<ssize_t>(total);
+}
+
+ssize_t SmbRead(_reent *reent, void *state, char *output, std::size_t length) {
+    auto *file = static_cast<SmbFile *>(state);
+    if (!MountFrom(file))
+        return Fail(reent, EBADF);
+    if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
+        return Fail(reent, EOVERFLOW);
+    if (length != 0 && !output)
+        return Fail(reent, EFAULT);
+    ssize_t result = length ? ReadFile(file, output, length) : 0;
+    if (result == -ENOTCONN && ReviveFile(file))
+        result = ReadFile(file, output, length);
+    if (result < 0)
+        return Fail(reent, static_cast<int>(-result));
+    Succeed(reent);
+    return result;
 }
 
 ssize_t SmbWrite(_reent *reent, void *state, const char *input, std::size_t length) {
@@ -742,11 +783,11 @@ ssize_t SmbWrite(_reent *reent, void *state, const char *input, std::size_t leng
 
 off_t SmbSeek(_reent *reent, void *state, off_t displacement, int origin) {
     auto *file = static_cast<SmbFile *>(state);
-    std::shared_ptr<SmbMount> mount = MountFrom(file);
-    if (!file || !mount || !file->handle) {
-        Fail(reent, EBADF);
+    if (!MountFrom(file) || (!Usable(file) && !ReviveFile(file))) {
+        Fail(reent, ENOTCONN);
         return static_cast<off_t>(-1);
     }
+    const std::shared_ptr<SmbMount> mount = MountFrom(file);
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) {
         Fail(reent, EINVAL);
         return static_cast<off_t>(-1);
@@ -785,11 +826,9 @@ off_t SmbSeek(_reent *reent, void *state, off_t displacement, int origin) {
         && file->read_ahead_offset <= file->position) {
         const std::uint64_t cache_start = file->position - file->read_ahead_offset;
         const std::uint64_t cache_end = cache_start + file->read_ahead_size;
-        if (cache_end >= cache_start && target >= cache_start && target <= cache_end) {
+        if (cache_end >= cache_start && target >= cache_start && target < cache_end) {
             file->read_ahead_offset = static_cast<std::size_t>(target - cache_start);
             file->position = target;
-            if (file->read_ahead_offset == file->read_ahead_size)
-                DiscardReadAhead(file);
             Succeed(reent);
             return static_cast<off_t>(target);
         }
@@ -803,9 +842,6 @@ off_t SmbSeek(_reent *reent, void *state, off_t displacement, int origin) {
         return static_cast<off_t>(-1);
     }
     if (result_position != target || result_position > MAX_FILE_POSITION) {
-        // The requested target was representable, so a different response is a
-        // protocol/library inconsistency. Restore the logical cursor and drop
-        // any stale read-ahead state before returning an error.
         std::uint64_t ignored = 0;
         smb2_lseek(mount->context, file->handle,
             static_cast<std::int64_t>(file->position), SEEK_SET, &ignored);
@@ -824,11 +860,11 @@ off_t SmbSeek(_reent *reent, void *state, off_t displacement, int origin) {
 
 int SmbFstat(_reent *reent, void *state, struct stat *output) {
     auto *file = static_cast<SmbFile *>(state);
-    std::shared_ptr<SmbMount> mount = MountFrom(file);
-    if (!file || !mount || !file->handle)
-        return Fail(reent, EBADF);
     if (!output)
         return Fail(reent, EFAULT);
+    if (!MountFrom(file) || (!Usable(file) && !ReviveFile(file)))
+        return Fail(reent, ENOTCONN);
+    const std::shared_ptr<SmbMount> mount = MountFrom(file);
 
     std::lock_guard lock(mount->io_mutex);
     smb2_stat_64 info{};
@@ -864,9 +900,7 @@ int SmbStat(_reent *reent, const char *source, struct stat *output) {
     }
 
     std::lock_guard lock(mount->io_mutex);
-    // dirnext already receives complete SMB stat metadata. Publish it while a
-    // directory is being enumerated so the launcher's immediate stat() for the
-    // same entry remains a local lookup instead of one network request per row.
+    // What a listing has told a moment ago is not asked again.
     const std::string full_path(path);
     const std::size_t slash = full_path.find_last_of('/');
     const std::string parent = slash == std::string::npos ? std::string{} : full_path.substr(0, slash);
@@ -1281,19 +1315,12 @@ std::string UsbVolumeId(const UsbHsFsDevice &device) {
 
 Location MakeUsbLocation(const UsbHsFsDevice &device) {
     Location location;
-    location.id = UsbVolumeId(device); location.physical_id = UsbPhysicalId(device);
-    location.mount_alias = device.name; location.path = device.name;
-    if (!location.path.empty() && location.path.back() != '/') location.path += '/';
-    location.serial_number.assign(device.serial_number,
-        strnlen(device.serial_number, sizeof(device.serial_number)));
-    location.vendor_id = device.vid; location.product_id = device.pid;
-    location.lun = device.lun; location.partition = device.fs_idx;
-    location.filesystem_type = device.fs_type; location.capacity = device.capacity;
-    const std::uint64_t gib = device.capacity / (1024ULL * 1024ULL * 1024ULL);
+    location.id = UsbVolumeId(device);
+    location.path = std::string(device.name) + "/";
     char label[256];
     std::snprintf(label, sizeof(label), "%s - %s%s%s (%llu GiB)", device.name,
         LIBUSBHSFS_FS_TYPE_STR(device.fs_type), device.product_name[0] ? " - " : "",
-        device.product_name, static_cast<unsigned long long>(gib));
+        device.product_name, static_cast<unsigned long long>(device.capacity >> 30));
     location.label = label;
     return location;
 }
@@ -1400,7 +1427,6 @@ SmbConnectionState ConnectSmb(const SmbShare &share, std::shared_ptr<SmbMount> &
         return SmbConnectionState::Failed;
     }
     mount->connected = true;
-    mount->last_error.clear();
     mount->state.store(SmbConnectionState::Connected, std::memory_order_release);
     connected_mount = std::move(mount);
     return SmbConnectionState::Connected;
@@ -1442,7 +1468,7 @@ bool ReplaceLostConnection(const std::shared_ptr<SmbMount> &old) {
     }
     if (result != SmbConnectionState::Connected) {
         old->state.store(SmbConnectionState::Failed, std::memory_order_release);
-        s_smb_status[old->config.id] = { SmbConnectionState::Failed, error };
+        s_smb_status[old->config.id] = SmbConnectionState::Failed;
         return false;
     }
     SmbDevice *device = old->device;
@@ -1450,7 +1476,7 @@ bool ReplaceLostConnection(const std::shared_ptr<SmbMount> &old) {
     old->retired.store(true, std::memory_order_release);
     device->mount = fresh;
     *found = fresh;
-    s_smb_status[old->config.id] = { SmbConnectionState::Connected, {} };
+    s_smb_status[old->config.id] = SmbConnectionState::Connected;
     s_smb_closing.push_back(old);
     return true;
 }
@@ -1556,49 +1582,27 @@ void KickKeeper() {
 
 } // namespace
 
-Location SdLocation() {
-    Location location;
-    location.path = "sdmc:/";
-    location.label = "SD Card";
-    location.id = "sdmc";
-    location.mount_alias = "sdmc:";
-    return location;
-}
-
-std::vector<Location> ListLocalLocations() {
-    std::vector<Location> result;
-    result.emplace_back(SdLocation());
-    std::vector<Location> usb = ListUsbLocations();
-    result.insert(result.end(), std::make_move_iterator(usb.begin()),
-        std::make_move_iterator(usb.end()));
-    return result;
-}
-
 bool InitializeUsb(std::string *error) {
     ClearError(error);
-    {
-        std::lock_guard lock(s_mount_mutex);
-        if (s_shutdown_requested) {
-            if (error) *error = "Storage backend is shutting down";
-            return false;
+    // (a lock of its own: it can be held while a disk spins up)
+    std::lock_guard lock(s_usb_init_mutex);
+    if (s_usb_initialized)
+        return true;
+    // Before the start: afterwards the callback's registration can wait for drives that are being mounted.
+    // The flags are for NTFS drives.
+    usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal | UsbHsFsMountFlags_ShowHiddenFiles);
+    usbHsFsSetPopulateCallback(UsbStatusChanged, nullptr);
+    const Result result = usbHsFsInitialize(0);
+    if (R_FAILED(result)) {
+        usbHsFsSetPopulateCallback(nullptr, nullptr);
+        if (error) {
+            char message[96];
+            std::snprintf(message, sizeof(message), "USB initialization failed (0x%08x)", result);
+            *error = message;
         }
-        if (s_usb_initialized) return true;
-        // Replay an unclean NTFS journal and list hidden game folders. FAT and
-        // exFAT ignore both flags.
-        usbHsFsSetFileSystemMountFlags(UsbHsFsMountFlags_ReplayJournal |
-            UsbHsFsMountFlags_ShowHiddenFiles);
-        const Result result = usbHsFsInitialize(0);
-        if (R_FAILED(result)) {
-            if (error) { char message[96]; std::snprintf(message, sizeof(message),
-                "USB initialization failed (0x%08x)", result); *error = message; }
-            return false;
-        }
-        s_usb_initialized = true;
-        usbHsFsSetPopulateCallback(UsbStatusChanged, nullptr);
+        return false;
     }
-    std::array<UsbHsFsDevice, 32> devices{};
-    const u32 count = usbHsFsListMountedDevices(devices.data(), devices.size());
-    UsbStatusChanged(devices.data(), count, nullptr);
+    s_usb_initialized = true;
     return true;
 }
 
@@ -1613,7 +1617,6 @@ void SetUsbStatusCallback(UsbStatusCallback callback, void *user_data) {
 
 UsbSnapshot GetUsbSnapshot() {
     UsbSnapshot snapshot;
-    { std::lock_guard lock(s_mount_mutex); if (!s_usb_initialized) return snapshot; }
     std::lock_guard lock(s_usb_mutex);
     snapshot.generation = s_usb_generation.load(std::memory_order_acquire);
     snapshot.locations.reserve(s_usb_devices.size());
@@ -1624,22 +1627,8 @@ UsbSnapshot GetUsbSnapshot() {
 
 std::vector<Location> ListUsbLocations() { return GetUsbSnapshot().locations; }
 
-std::string ResolveUsbPath(const std::string &id) {
-    const auto locations = ListUsbLocations();
-    const auto found = std::find_if(locations.begin(), locations.end(),
-        [&id](const Location &location) { return location.id == id; });
-    return found == locations.end() ? std::string{} : found->path;
-}
-
 bool SafelyEjectUsb(const std::string &id, std::string *error) {
     ClearError(error);
-    {
-        std::lock_guard lock(s_mount_mutex);
-        if (!s_usb_initialized) {
-            if (error) *error = "USB storage is not initialized";
-            return false;
-        }
-    }
     UsbHsFsDevice target{}; bool found = false;
     { std::lock_guard lock(s_usb_mutex); for (const UsbHsFsDevice &device : s_usb_devices)
         if (UsbVolumeId(device) == id || UsbPhysicalId(device) == id) {
@@ -1704,8 +1693,7 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
         if (s_shutdown_requested) {
             if (error)
                 *error = "Storage backend is shutting down";
-            s_smb_status[share.id] = {SmbConnectionState::Failed,
-                "Storage backend is shutting down"};
+            s_smb_status[share.id] = SmbConnectionState::Failed;
             return false;
         }
         const auto exists = std::any_of(s_smb_mounts.begin(), s_smb_mounts.end(),
@@ -1713,10 +1701,10 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
                 return mount->config.id == share.id;
             });
         if (exists) {
-            s_smb_status[share.id]={SmbConnectionState::Connected,{}};
+            s_smb_status[share.id] = SmbConnectionState::Connected;
             return true;
         }
-        s_smb_status[share.id] = {SmbConnectionState::Connecting, {}};
+        s_smb_status[share.id] = SmbConnectionState::Connecting;
     }
 
     std::shared_ptr<SmbMount> mount;
@@ -1725,7 +1713,8 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
     if (connected != SmbConnectionState::Connected) {
         if (error)
             *error = failure;
-        SetSmbStatus(share.id, connected, failure);
+        std::lock_guard lock(s_mount_mutex);
+        s_smb_status[share.id] = connected;
         return false;
     }
     {
@@ -1733,7 +1722,7 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
         if (s_shutdown_requested) {
             if (error)
                 *error = "Storage backend is shutting down";
-            s_smb_status[share.id]={SmbConnectionState::Failed,"Storage backend is shutting down"};
+            s_smb_status[share.id] = SmbConnectionState::Failed;
             return false;
         }
         const auto duplicate = std::any_of(s_smb_mounts.begin(), s_smb_mounts.end(),
@@ -1743,7 +1732,7 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
         if (duplicate) {
             // Mounted meanwhile: this connection closes on the keeper
             s_smb_closing.push_back(std::move(mount));
-            s_smb_status[share.id]={SmbConnectionState::Connected,{}};
+            s_smb_status[share.id] = SmbConnectionState::Connected;
         } else {
             auto device=std::make_unique<SmbDevice>();
             device->device_name=DeviceNameForId(share.id);
@@ -1755,13 +1744,13 @@ bool MountSmb(const SmbShare &share, std::string *error, const std::atomic_bool 
                 mount->device=nullptr;
                 if (error)
                     *error = "No free filesystem slot is available for the SMB share";
-                s_smb_status[share.id]={SmbConnectionState::Failed,"No free filesystem slot is available for the SMB share"};
+                s_smb_status[share.id] = SmbConnectionState::Failed;
                 s_smb_closing.push_back(std::move(mount));
                 return false;
             }
             s_smb_devices.emplace_back(std::move(device));
             s_smb_mounts.emplace_back(std::move(mount));
-            s_smb_status[share.id]={SmbConnectionState::Connected,{}};
+            s_smb_status[share.id] = SmbConnectionState::Connected;
         }
     }
     // Keeps it connected, and closes the connections left in s_smb_closing
@@ -1791,9 +1780,7 @@ bool UnmountSmb(const std::string &id, std::string *error) {
                 *error = "Could not unregister the SMB filesystem";
             return false;
         }
-        // Tombstone the registration before RemoveDevice.  A callback already
-        // dispatched by newlib can still hold deviceData, but once it reaches
-        // MountFrom it can no longer acquire this (or a future) connection.
+        // (first, so that calls already on their way find no connection)
         std::shared_ptr<SmbMount> registered = std::move(device->mount);
         if (RemoveDevice(device->root_path.c_str()) < 0) {
             device->mount = std::move(registered);
@@ -1803,11 +1790,9 @@ bool UnmountSmb(const std::string &id, std::string *error) {
             return false;
         }
         released->state.store(SmbConnectionState::Disconnected, std::memory_order_release);
-        s_smb_status[id]={SmbConnectionState::Disconnected,{}};
+        s_smb_status[id] = SmbConnectionState::Disconnected;
         s_smb_mounts.erase(iterator);
-        // Closing the connection can wait on the network for the timeout: not on the caller's
-        // (the UI) thread. A callback that pinned the mount before RemoveDevice keeps it until it
-        // returns.
+        // (closing it can take until the timeout)
         s_smb_closing.push_back(std::move(released));
     }
     if (EnsureKeeper())
@@ -1832,53 +1817,7 @@ SmbConnectionState GetSmbConnectionState(const std::string &id) {
         [&id](const std::shared_ptr<SmbMount> &mount) { return mount->config.id == id; });
     if(found!=s_smb_mounts.end())return (*found)->state.load(std::memory_order_acquire);
     const auto status=s_smb_status.find(id);
-    return status==s_smb_status.end()?SmbConnectionState::Disconnected:status->second.state;
-}
-
-bool ReconnectSmb(const std::string &id, std::string *error, const std::atomic_bool *cancel) {
-    ClearError(error);
-    SmbShare config;
-    {
-        std::lock_guard lock(s_mount_mutex);
-        const auto found = std::find_if(s_smb_mounts.begin(), s_smb_mounts.end(),
-            [&id](const std::shared_ptr<SmbMount> &mount) { return mount->config.id == id; });
-        if (found == s_smb_mounts.end()) {
-            if (error) *error = "The SMB share is not mounted";
-            return false;
-        }
-        config = (*found)->config;
-        (*found)->state.store(SmbConnectionState::Reconnecting, std::memory_order_release);
-        s_smb_status[id]={SmbConnectionState::Reconnecting,{}};
-    }
-    // What a reconnect that did not happen leaves: Connected, unless the connection had dropped
-    const auto restore = [&id](const std::string &reason, SmbConnectionState unmounted) {
-        std::lock_guard lock(s_mount_mutex);
-        const auto active=std::find_if(s_smb_mounts.begin(),s_smb_mounts.end(),
-          [&id](const std::shared_ptr<SmbMount>&mount){return mount->config.id==id;});
-        SmbConnectionState state=unmounted;
-        if(active!=s_smb_mounts.end()){
-            state=(*active)->lost.load(std::memory_order_acquire)?SmbConnectionState::Failed:SmbConnectionState::Connected;
-            (*active)->state.store(state,std::memory_order_release);
-        }
-        s_smb_status[id]={state,reason};
-    };
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-        if (error) *error = "SMB reconnect cancelled";
-        restore("SMB reconnect cancelled", SmbConnectionState::Disconnected);
-        return false;
-    }
-    std::string unmountError;
-    if (!UnmountSmb(id, &unmountError)) {
-        if (error) *error = unmountError;
-        restore(unmountError, SmbConnectionState::Failed);
-        return false;
-    }
-    if (cancel && cancel->load(std::memory_order_acquire)) {
-        if (error) *error = "SMB reconnect cancelled";
-        SetSmbStatus(id,SmbConnectionState::Disconnected,"SMB reconnect cancelled");
-        return false;
-    }
-    return MountSmb(config, error, cancel);
+    return status==s_smb_status.end()?SmbConnectionState::Disconnected:status->second;
 }
 
 void Shutdown() {
@@ -1904,36 +1843,13 @@ void Shutdown() {
             const std::shared_ptr<SmbMount> mount=*iterator;
             mount->retired.store(true,std::memory_order_release);
             SmbDevice *device=mount->device;
-            if(!device){
-                mount->retired.store(false,std::memory_order_release);
-                std::fprintf(stderr,"Vita3K launcher: could not unregister SMB device %s\n",
-                    "<missing>");
-                ++iterator;
-                continue;
-            }
-            std::shared_ptr<SmbMount> registered=std::move(device->mount);
-            if(RemoveDevice(device->root_path.c_str())<0){
-                device->mount=std::move(registered);
-                mount->retired.store(false,std::memory_order_release);
-                std::fprintf(stderr,"Vita3K launcher: could not unregister SMB device %s\n",
-                    device->root_path.c_str());
-                ++iterator;
-                continue;
+            if(device){
+                device->mount.reset();
+                RemoveDevice(device->root_path.c_str());
             }
             mount->state.store(SmbConnectionState::Disconnected,std::memory_order_release);
             removed.emplace_back(mount);
             iterator = s_smb_mounts.erase(iterator);
-        }
-
-        if (s_usb_initialized) {
-            usbHsFsSetPopulateCallback(nullptr, nullptr);
-            usbHsFsExit();
-            s_usb_initialized = false;
-            {
-                std::lock_guard usb_lock(s_usb_mutex);
-                s_usb_devices.clear();
-            }
-            s_usb_generation.fetch_add(1, std::memory_order_release);
         }
     }
     for(const std::shared_ptr<SmbMount> &mount:removed){
@@ -1941,6 +1857,11 @@ void Shutdown() {
     }
     removed.clear();
     CloseUnmountedSmb();
+    if (s_usb_initialized) {
+        usbHsFsSetPopulateCallback(nullptr, nullptr);
+        usbHsFsExit();
+        s_usb_initialized = false;
+    }
 }
 
 } // namespace Vita3KLauncher::Storage
