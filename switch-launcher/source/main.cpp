@@ -6628,22 +6628,19 @@ static void cleanupLauncher() {
   g_romfsReady=false;
 }
 
+// (SDL has no message boxes on the Switch.)
 static int startupFailure(const char *message) {
-  if (g_sdlReady) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Vita3K Launcher",message,g_win);
   cleanupLauncher();
-  return 0;
-}
-
-static int earlyStartupFailure(const char *message,Result result){
   consoleInit(nullptr);
-  printf("Vita3K-nx - early startup failure\n\n%s\n\n",message);
-  printf("Result: 0x%08X (module %u, description %u)\n\n",result,R_MODULE(result),R_DESCRIPTION(result));
-  printf("Press A to exit.");consoleUpdate(nullptr);
-  PadState failurePad;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&failurePad);
+  printf("Vita3K could not start.\n\n%s\n\nPress A to exit.",message);
+  consoleUpdate(nullptr);
+  PadState pad;
+  padConfigureInput(1,HidNpadStyleSet_NpadStandard);
+  padInitializeDefault(&pad);
   while(appletMainLoop()){
-    padUpdate(&failurePad);
-    if(padGetButtonsDown(&failurePad)&HidNpadButton_A)break;
-    svcSleepThread(16000000ULL);
+    padUpdate(&pad);
+    if(padGetButtonsDown(&pad)&HidNpadButton_A) break;
+    svcSleepThread(16'000'000);
   }
   consoleExit(nullptr);
   return 0;
@@ -6712,7 +6709,21 @@ static void runAppletInstaller(){
   finishWorker();
 }
 
+// Closed from the HOME Menu, a program ends where it is, with settings that aren't saved yet. With the lock, appletMainLoop()
+// says so and the console waits for main() to return.
+struct ExitLock {
+  ExitLock(){ appletLockExit(); }
+  ~ExitLock(){
+#ifdef __SWITCH2__
+    nx2ExitReleaseLockLast();
+#else
+    appletUnlockExit();
+#endif
+  }
+};
+
 int main(int argc, char **argv){
+  const ExitLock exitLock;
 #ifdef __SWITCH2__
   nx2DisplayInit();
 #endif
@@ -6732,8 +6743,7 @@ int main(int argc, char **argv){
   g_launcherNroPath=LauncherUpdate_ResolveLauncherPath(g_forwarderSelfPath);
   std::string updateRecoveryError;
   const bool updateRecoveryOk=LauncherUpdate_RecoverInstallation(g_launcherNroPath,updateRecoveryError);
-  const Result romfsResult=romfsInit();
-  if(R_FAILED(romfsResult)) return earlyStartupFailure("Could not mount the embedded launcher RomFS.",romfsResult);
+  if(R_FAILED(romfsInit())) return startupFailure("Its files could not be read.");
   g_romfsReady=true;
   struct stat launcherStat{};
   recoverAtomicFile(LAUNCHER_INI);
@@ -6979,6 +6989,7 @@ int main(int argc, char **argv){
     keepLibrarySelection=true;g_settingsFocused=false;
   };
   const PageScope libraryPage([&]{ drawLibrary(sel); });
+libraryLoop:
   while(running&&beginUiFrame()){
     if(!g_libraryScan.finalized){
       const std::string selected=keepLibrarySelection&&visibleGame(sel)?visibleGame(sel)->key:std::string{};
@@ -7086,28 +7097,30 @@ int main(int argc, char **argv){
   const LauncherUpdateSnapshot updateToInstall=LauncherUpdate_GetSnapshot();
   if(installLauncherUpdate){launch=false;g_pendingInstall=false;}
 
-  // Prepare the chainload while SDL is still up. The bundled core is extracted
-  // only on demand, keeping first boot and ordinary launcher-only use instant.
-  bool willChain = false, willInstall = false;
+  bool ready=false;
   if(g_pendingInstall&&toastVisible()){ drawStatus(std::exchange(g_toastMessage,{})); presentUi(); }
-  if((launch || g_pendingInstall) && envHasNextLoad()){
-    const bool haveEmu=ensureEmu();
-    bool configOk=true;
-    if(launch){
-      appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-      configOk=writeConfigYml(buildEffectiveSettings(launchKey));   // global + per-game -> config.yml
-      appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+  if(launch||g_pendingInstall){
+    if(!envHasNextLoad())
+      modalMessageStatic("Launch failed",{"This loader cannot start another program: open Vita3K from the Homebrew Menu."});
+    else if(!ensureEmu()){
+      if(!g_exitRequested) modalMessageStatic("Emulator setup failed",{
+        "Could not prepare the bundled Vita3K core.",
+        "The SD card may be full or write-protected.",
+        "","Free up space and try again."});
+    }else if(launch&&!writeConfigYml(buildEffectiveSettings(launchKey)))
+      modalMessageStatic("Launch configuration failed",{
+        "Vita3K configuration could not be updated safely.",
+        "The previous settings were preserved.",
+        "Check free SD space and file permissions."});
+    else ready=true;
+    if(!ready&&!g_directForwarderBoot&&!g_exitRequested){
+      launch=g_pendingInstall=false;
+#ifdef __SWITCH2__
+      g_gameShareRequested=false;
+#endif
+      running=true;
+      goto libraryLoop;
     }
-    if(haveEmu&&configOk){ willInstall = g_pendingInstall; willChain = launch && !g_pendingInstall; }
-    else if(!haveEmu){ modalMessageStatic("Emulator setup failed",{
-      "Could not prepare the bundled Vita3K core.",
-      "The SD card may be full or write-protected.",
-      "","Free up space and try again."}); }
-    else { modalMessageStatic("Launch configuration failed",{
-      "Vita3K configuration could not be updated safely.",
-      "The previous settings were preserved.",
-      "Check free SD space and file permissions."
-    }); }
   }
 
   cleanupLauncher();
@@ -7119,7 +7132,7 @@ int main(int argc, char **argv){
     storeSave(g_global,LAUNCHER_INI);
     return 0;
   }
-  if(!willInstall&&!willChain) return 0;
+  if(!ready) return 0;
 
   // With --return, the emulator starts this launcher again at its end.
   std::string args=std::string(EMU_NRO)+(g_pendingInstall?" --install":" -r "+launchKey);
