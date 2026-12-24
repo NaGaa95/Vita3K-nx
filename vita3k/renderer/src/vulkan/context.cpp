@@ -142,6 +142,7 @@ bool VKState::wait_fence(uint64_t fence, bool wait) {
 
 // Brings what the GPU wrote to its copy of the memory to the guest
 void VKState::run_buffer_sync(const BufferSyncRequest &request) {
+    const SwitchBackgroundWork background_work;
     const auto span = request.rows.count ? request.rows.span_size() : std::optional<uint32_t>(request.size);
     if (!span || *span != request.size || !is_valid_addr_range_size(*mem, request.location, request.size)) {
         LOG_ERROR("Invalid surface readback range");
@@ -200,6 +201,7 @@ HostWork VKState::post_surface_sync_work(ColorSurfaceCacheInfo &surface) {
     const PostSurfaceSyncRequest request(surface);
     const Address begin = surface.data.address();
     return HostWork{ [this, request]() {
+                        const SwitchBackgroundWork background_work;
                         switch_trace(SwitchTrace::PostSyncBegin, request.rect.extent.width * request.rect.extent.height);
                         surface_cache.perform_post_surface_sync(*mem, request);
                         switch_trace(SwitchTrace::PostSyncEnd);

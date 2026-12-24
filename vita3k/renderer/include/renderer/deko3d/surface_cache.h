@@ -32,8 +32,6 @@
 #include <optional>
 #include <unordered_map>
 
-struct SwsContext;
-
 namespace renderer::deko3d {
 
 struct DKRenderTarget;
@@ -179,12 +177,16 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     bool write_watch_armed = false;
     bool write_watch_covers_all = false;
 #endif
+};
 
-    // pointer to decoder used for surface sync (if necessary)
-    SwsContext *sws_context = nullptr;
-
-    ColorSurfaceCacheInfo() = default;
-    ~ColorSurfaceCacheInfo();
+// What the completion thread needs of a surface to write it back, as the render thread goes on with the surface meanwhile
+struct SyncedSurface {
+    Ptr<void> data;
+    uint32_t total_bytes;
+    uint32_t stride_bytes;
+    SceGxmColorBaseFormat format;
+    DkImageFormat image_format;
+    Swizzle swizzle;
 };
 
 struct DepthSurfaceView {
@@ -290,7 +292,7 @@ private:
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held while the completion thread converts a surface
+    // for the generations and the synced hash of the surfaces
     std::mutex post_sync_mutex;
 
     DKRenderTarget *target = nullptr;
@@ -310,7 +312,7 @@ private:
     bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, DkScissor region);
     // looks for new guest writes in a small surface that is not drawn every frame
     bool update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, bool watch_triggered = false);
-    // compares guest memory against the last synced hash under post_sync_mutex
+    // compares guest memory against the last synced hash
     bool check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, uint64_t scene_timestamp);
 #ifdef VITA3K_IDENTITY_MEMORY
     bool write_watch_enabled = false;
@@ -318,6 +320,11 @@ private:
     bool consume_write_watch(ColorSurfaceCacheInfo &info);
     void disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem = nullptr);
 #endif
+
+    // On the completion thread, before it writes to the memory of a surface: empty if the surface was destroyed since
+    std::optional<SyncedSurface> begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation);
+    // and once the memory has everything the surface had
+    void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation, const SyncedSurface &surface);
 
     void update_rendered_extent(ColorSurfaceCacheInfo &surface);
     uint32_t retrieve_alternate_view(ColorSurfaceCacheInfo &info, DkImageFormat format, const Swizzle &mapping);

@@ -154,11 +154,11 @@ static void pack_rgba8_to_u4u4u4u4(uint8_t *dst, const uint8_t *src, uint32_t pi
 }
 
 #ifdef __SWITCH__
-static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCacheInfo &info) {
-    const uint8_t *bytes = info.data.cast<const uint8_t>().get(mem);
-    if (!bytes || info.total_bytes == 0)
+static uint64_t hash_synced_surface(const MemState &mem, Ptr<void> data, uint32_t total_bytes) {
+    const uint8_t *bytes = data.cast<const uint8_t>().get(mem);
+    if (!bytes || total_bytes == 0)
         return 0;
-    return change_hash(bytes, info.total_bytes);
+    return change_hash(bytes, total_bytes);
 }
 #endif
 
@@ -814,17 +814,18 @@ bool VKSurfaceCache::load_guest_content(const MemState &mem, ColorSurfaceCacheIn
 bool VKSurfaceCache::check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, const uint64_t scene_timestamp) {
     if (*info.dirty)
         return true;
+    if (info.hash_checked_scene == scene_timestamp)
+        return false;
 
-    bool hash_valid = false;
-    uint64_t expected_hash = 0;
-    {
+    const auto get_synced_hash = [&]() {
         const std::lock_guard<std::mutex> lock(post_sync_mutex);
-        hash_valid = info.synced_hash_valid;
-        expected_hash = info.synced_hash;
-    }
-    if (hash_valid && info.hash_checked_scene != scene_timestamp) {
+        return info.synced_hash_valid ? std::optional(info.synced_hash) : std::nullopt;
+    };
+    const std::optional<uint64_t> synced_hash = get_synced_hash();
+    if (synced_hash) {
         info.hash_checked_scene = scene_timestamp;
-        if (hash_synced_surface(mem, info) != expected_hash)
+        // the wait thread can have begun to write the surface back again
+        if (hash_synced_surface(mem, info.data, info.total_bytes) != *synced_hash && get_synced_hash() == synced_hash)
             *info.dirty = true;
     }
     return *info.dirty;
@@ -3238,56 +3239,26 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync(bool scene_end) {
 }
 
 template <typename T>
-static void swizzle_text_T_2(T *pixels, uint32_t nb_pixel) {
-    for (uint32_t i = 0; i < nb_pixel; i++) {
-        std::swap(pixels[2 * i], pixels[2 * i + 1]);
-    }
-}
-
-template <typename T, size_t type>
-static void swizzle_text_T_4(T *pixels, uint32_t nb_pixel) {
-    for (uint32_t i = 0; i < nb_pixel; i++) {
-        if constexpr (type == 0) {
-            // BGRA
-            std::swap(pixels[4 * i], pixels[4 * i + 2]);
-        } else if constexpr (type == 1) {
-            // ABGR
-            std::swap(pixels[4 * i], pixels[4 * i + 3]);
-            std::swap(pixels[4 * i + 1], pixels[4 * i + 2]);
-        } else {
-            // ARGB
-            T copy[] = { pixels[4 * i],
-                pixels[4 * i + 1],
-                pixels[4 * i + 2],
-                pixels[4 * i + 3] };
-            pixels[4 * i] = copy[3];
-            pixels[4 * i + 1] = copy[0];
-            pixels[4 * i + 2] = copy[1];
-            pixels[4 * i + 3] = copy[2];
-        }
-    }
-}
-
-template <typename T>
 static void swizzle_text_T(T *pixels, uint32_t nb_pixel, ColorSurfaceCacheInfo *surface) {
+    using renderer::texture::copy_channels_row;
     // there can only be 2 or 4 component textures here
     if (vk::componentCount(surface->texture.format) == 2) {
-        swizzle_text_T_2<T>(pixels, nb_pixel);
+        renderer::texture::swap_channels_row(pixels, pixels, nb_pixel);
     } else {
         // find the swizzle
         // swizzles are inversed
         switch (surface->swizzle.r) {
         case vk::ComponentSwizzle::eB:
             // BGRA
-            swizzle_text_T_4<T, 0>(pixels, nb_pixel);
+            copy_channels_row<{ 2, 1, 0, 3 }>(pixels, pixels, nb_pixel);
             break;
         case vk::ComponentSwizzle::eA:
             // ABGR
-            swizzle_text_T_4<T, 1>(pixels, nb_pixel);
+            copy_channels_row<{ 3, 2, 1, 0 }>(pixels, pixels, nb_pixel);
             break;
         case vk::ComponentSwizzle::eG:
             // ARGB
-            swizzle_text_T_4<T, 2>(pixels, nb_pixel);
+            copy_channels_row<{ 3, 0, 1, 2 }>(pixels, pixels, nb_pixel);
             break;
         default:
             // RGBA, nothing to swap
@@ -3545,55 +3516,67 @@ static void copy_readback_to_guest(const MemState &mem, Address address, const u
     }
 }
 
-void VKSurfaceCache::perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request, const uint8_t *source) {
-    if (!request.cache_info) {
-        copy_readback_to_guest(mem, request.location, source, request.size, request.rows);
-        return;
+bool VKSurfaceCache::begin_write_back(ColorSurfaceCacheInfo &info, const uint32_t generation) {
+    const std::lock_guard<std::mutex> lock(post_sync_mutex);
+    if (info.generation != generation)
+        return false;
+    info.synced_hash_valid = false;
+    return true;
+}
+
+void VKSurfaceCache::end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, const uint32_t generation, const uint32_t sync_generation) {
+    const auto is_current = [&]() { return info.generation == generation && info.sync_generation == sync_generation; };
+    Ptr<void> data;
+    uint32_t total_bytes = 0;
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        if (!is_current())
+            return;
+        data = info.data;
+        total_bytes = info.total_bytes;
     }
+    const uint64_t hash = hash_synced_surface(mem, data, total_bytes);
 
     const std::lock_guard<std::mutex> lock(post_sync_mutex);
-    ColorSurfaceCacheInfo &surface = *request.cache_info;
-    if (surface.generation != request.generation)
-        return;
-
-    copy_readback_to_guest(mem, request.location, source, request.size, request.rows);
-
-    if (surface.sync_generation == request.sync_generation) {
-        surface.synced_hash_valid = !request.partial;
-        if (surface.synced_hash_valid)
-            surface.synced_hash = hash_synced_surface(mem, surface);
+    if (is_current()) {
+        info.synced_hash = hash;
+        info.synced_hash_valid = true;
     }
 }
 
+void VKSurfaceCache::perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request, const uint8_t *source) {
+    if (request.cache_info && !begin_write_back(*request.cache_info, request.generation))
+        return;
+
+    copy_readback_to_guest(mem, request.location, source, request.size, request.rows);
+    if (request.cache_info && !request.partial)
+        end_write_back(mem, *request.cache_info, request.generation, request.sync_generation);
+}
+
 void VKSurfaceCache::record_buffer_sync_hash(const MemState &mem, const BufferSyncRequest &request) {
-    if (!request.cache_info)
-        return;
-    const std::lock_guard<std::mutex> lock(post_sync_mutex);
-    ColorSurfaceCacheInfo &surface = *request.cache_info;
-    if (surface.generation != request.generation || surface.sync_generation != request.sync_generation)
-        return;
-    surface.synced_hash_valid = !request.partial;
-    if (surface.synced_hash_valid)
-        surface.synced_hash = hash_synced_surface(mem, surface);
+    if (request.cache_info && begin_write_back(*request.cache_info, request.generation) && !request.partial)
+        end_write_back(mem, *request.cache_info, request.generation, request.sync_generation);
 }
 #endif
 
 void VKSurfaceCache::perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request) {
-    const std::lock_guard<std::mutex> lock(post_sync_mutex);
     ColorSurfaceCacheInfo &surface = *request.cache_info;
-    if (surface.generation != request.generation)
-        return;
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        if (surface.generation != request.generation)
+            return;
 
-    convert_synced_surface(mem, &surface, request.rect);
+#ifdef __SWITCH__
+        surface.synced_hash_valid = false;
+#endif
+        convert_synced_surface(mem, &surface, request.rect);
+    }
 #ifdef __SWITCH__
     // Part of the target written back leaves the rest of guest memory behind
     // the GPU copy: there is nothing to compare CPU writes against, as with
     // sync off.
-    if (surface.sync_generation == request.sync_generation) {
-        surface.synced_hash_valid = !request.partial;
-        if (surface.synced_hash_valid)
-            surface.synced_hash = hash_synced_surface(mem, surface);
-    }
+    if (!request.partial)
+        end_write_back(mem, surface, request.generation, request.sync_generation);
 #endif
 }
 

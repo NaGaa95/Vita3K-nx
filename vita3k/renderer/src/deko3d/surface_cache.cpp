@@ -35,10 +35,6 @@
 #include <bit>
 #include <cmath>
 
-extern "C" {
-#include <libswscale/swscale.h>
-}
-
 namespace renderer::deko3d {
 
 // surfaces drawn at least this often are not checked for guest writes
@@ -59,10 +55,6 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
     if (!bytes || info.total_bytes == 0)
         return 0;
     return change_hash(bytes, info.total_bytes);
-}
-
-ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
-    sws_freeContext(sws_context);
 }
 
 DKSurfaceCache::DKSurfaceCache(DKState &state)
@@ -386,17 +378,18 @@ void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
 bool DKSurfaceCache::check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, const uint64_t scene_timestamp) {
     if (info.dirty)
         return true;
+    if (info.hash_checked_scene == scene_timestamp)
+        return false;
 
-    bool hash_valid = false;
-    uint64_t expected_hash = 0;
-    {
+    const auto get_synced_hash = [&]() {
         const std::lock_guard<std::mutex> lock(post_sync_mutex);
-        hash_valid = info.synced_hash_valid;
-        expected_hash = info.synced_hash;
-    }
-    if (hash_valid && info.hash_checked_scene != scene_timestamp) {
+        return info.synced_hash_valid ? std::optional(info.synced_hash) : std::nullopt;
+    };
+    const std::optional<uint64_t> synced_hash = get_synced_hash();
+    if (synced_hash) {
         info.hash_checked_scene = scene_timestamp;
-        if (hash_synced_surface(mem, info) != expected_hash)
+        // the completion thread can have begun to write the surface back again
+        if (hash_synced_surface(mem, info) != *synced_hash && get_synced_hash() == synced_hash)
             info.dirty = true;
     }
     return info.dirty;

@@ -344,8 +344,14 @@ private:
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held by the completion thread while it converts a surface
+    // held by the completion thread while it converts a surface, for the generations and the synced hash too
     std::mutex post_sync_mutex;
+#ifdef __SWITCH__
+    // on the completion thread, before the memory of a surface is written: false if the surface was destroyed since
+    bool begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation);
+    // and once the memory has everything the surface had
+    void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation);
+#endif
 
     VKRenderTarget *target = nullptr;
     ColorSurfaceCacheInfo *last_written_surface = nullptr;

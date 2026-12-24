@@ -153,6 +153,20 @@ public:
 private:
     bool m_held = false;
 };
+
+// Puts the calling thread behind the system's threads while it does work that takes
+// milliseconds on the helper core. On the app cores and on the Switch 2, whose helper
+// core has no system threads, it changes nothing.
+class SwitchBackgroundWork {
+public:
+    SwitchBackgroundWork();
+    ~SwitchBackgroundWork();
+    SwitchBackgroundWork(const SwitchBackgroundWork &) = delete;
+    SwitchBackgroundWork &operator=(const SwitchBackgroundWork &) = delete;
+
+private:
+    int32_t m_priority = -1;
+};
 #else
 inline void switch_pin_to_app_cores(const char *) {}
 inline void switch_apply_guest_thread_affinity(int32_t) {}
@@ -171,5 +185,10 @@ inline void switch_trace(SwitchTrace, uint32_t = 0) {}
 class SwitchCpuBoost {
 public:
     explicit SwitchCpuBoost(const char *) {}
+};
+
+class SwitchBackgroundWork {
+public:
+    SwitchBackgroundWork() {}
 };
 #endif

@@ -542,4 +542,18 @@ SwitchCpuBoost::~SwitchCpuBoost() {
     }
 }
 
+SwitchBackgroundWork::SwitchBackgroundWork() {
+#ifndef __SWITCH2__
+    s32 priority = 0;
+    if (svcGetCurrentProcessorNumber() == HELPER_CORE && R_SUCCEEDED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE))
+        && R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, BACKGROUND_PRIORITY)))
+        m_priority = priority;
+#endif
+}
+
+SwitchBackgroundWork::~SwitchBackgroundWork() {
+    if (m_priority >= 0)
+        svcSetThreadPriority(CUR_THREAD_HANDLE, m_priority);
+}
+
 #endif
