@@ -52,24 +52,10 @@ static std::string g_updatedAt;
 
 bool compatdb_loaded() { return !g_db.empty(); }
 int compatdb_count() { return (int)g_db.size(); }
-const std::string &compatdb_updated_at() { return g_updatedAt; }
 
 int compatdb_state(const std::string &titleId) {
   const auto it = g_db.find(titleId);
   return it == g_db.end() ? COMPAT_UNKNOWN : it->second;
-}
-
-const char *compatdb_state_label(int state) {
-  switch (state) {
-  case COMPAT_NOTHING: return "Nothing";
-  case COMPAT_BOOTABLE: return "Bootable";
-  case COMPAT_INTRO: return "Intro";
-  case COMPAT_MENU: return "Menu";
-  case COMPAT_INGAME_LESS: return "In-game (less)";
-  case COMPAT_INGAME_MORE: return "In-game (more)";
-  case COMPAT_PLAYABLE: return "Playable";
-  default: return "Untested";
-  }
 }
 
 // Matches AppsListTable::compat_color in the desktop frontend.
@@ -275,8 +261,7 @@ static uint32_t rd32(const unsigned char *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// Extracts one named member. The compat archive holds a single XML file, so a
-// full zip reader (and a dependency on miniz) would not earn its keep.
+// The archive has a single file.
 static bool zip_extract(const std::string &zip, const char *name, std::string &out) {
   if (zip.size() < 22)
     return false;
@@ -319,8 +304,7 @@ static bool zip_extract(const std::string &zip, const char *name, std::string &o
     if (!match)
       continue;
 
-    // Zip64 saturates these 32-bit fields. The DB is a couple of megabytes, so
-    // treat that as corruption instead of parsing the extra field.
+    // (no Zip64: the file has a few megabytes)
     if (compressed == 0xFFFFFFFFu || uncompressed == 0xFFFFFFFFu
         || localAt == 0xFFFFFFFFu || uncompressed > kMaxXml)
       return false;

@@ -1,10 +1,7 @@
 // Copyright (C) 2026 Vita3K team
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Vita3K's game compatibility database, consumed directly by the launcher.
-// The emulator's vita3k/compat library needs miniz + pugixml + spdlog, none of
-// which the launcher links, so the format is reimplemented here on top of the
-// vendored tinyxml2 and the zlib already pulled in for covers.
+// Vita3K's game compatibility database. (The emulator's own reader needs libraries that the launcher doesn't have.)
 
 #pragma once
 
@@ -32,17 +29,14 @@ enum {
   COMPATDB_CANCELLED,
 };
 
-// Reads <cacheDir>/app_compat_db.xml into memory. Safe to call when absent.
+// Reads the file in cacheDir, if there is one.
 bool compatdb_load(const std::string &cacheDir);
 
-// Checks GitHub for a newer release and installs it. Returns COMPATDB_UP_TO_DATE
-// when the local copy already matches. Blocking; run it off the UI thread.
+// Gets a newer one from GitHub, if there is one. Blocks.
 int compatdb_update(const std::string &cacheDir, const std::atomic_bool *cancel);
 
 bool compatdb_loaded();
 int compatdb_count();
-const std::string &compatdb_updated_at();
 
 int compatdb_state(const std::string &titleId);
-const char *compatdb_state_label(int state);
 void compatdb_state_color(int state, unsigned char rgb[3]);

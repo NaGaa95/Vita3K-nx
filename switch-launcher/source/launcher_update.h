@@ -66,7 +66,6 @@ void LauncherUpdate_Shutdown();
 bool LauncherUpdate_RecoverInstallation(const std::string &launcherPath, std::string &error);
 
 #ifndef __SWITCH2__
-// Downloads the latest release of Vista to
-// sdmc:/switch/vista/vista.nro. Blocks; transfer can be read and cancelled from another thread.
+// Downloads the latest release of Vista to sdmc:/switch/vista/vista.nro. Blocks.
 bool LauncherUpdate_DownloadVista(LauncherTransfer &transfer, std::string &error);
 #endif

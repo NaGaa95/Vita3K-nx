@@ -57,17 +57,13 @@
 #include "ui_text.h"
 #include <touch/controller_mapping.h>
 
-// ---------------------------------------------------------------------------
-// paths
-// ---------------------------------------------------------------------------
-// Switch face buttons vs SDL's Xbox naming: Nintendo A=SDL B, B=SDL A, X=SDL Y.
+// SDL names the buttons after the Xbox's.
 #define BTN_CONFIRM  SDL_CONTROLLER_BUTTON_B  // Nintendo A
 #define BTN_CANCEL   SDL_CONTROLLER_BUTTON_A  // Nintendo B
 #define BTN_X        SDL_CONTROLLER_BUTTON_Y  // Nintendo X
 #define BTN_Y        SDL_CONTROLLER_BUTTON_X  // Nintendo Y
 
-// All under sdmc:/switch/vita3k/ (the emulator hardcodes the same dir). On the
-// Switch's case-insensitive FS "vita3k" and "Vita3K" are the same folder.
+// (the emulator has the same folders)
 static const char *DATA_DIR    = "sdmc:/switch/vita3k";
 static const char *LAUNCHER_INI= "sdmc:/switch/vita3k/launcher.ini"; // launcher's own prefs (sort, griddb key)
 static const char *COVERS_DIR  = "sdmc:/switch/vita3k/covers";
@@ -105,9 +101,7 @@ static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTag";
 static const char *UPDATE_ERROR_KEY = "Wrapper/UpdateError";
 static const char *FRONTEND_REQUEST = "sdmc:/switch/vita3k/.frontend_request"; // one-shot request surviving a clean Application restart
 
-// ---------------------------------------------------------------------------
-// flat "Section/Key = value" ini store (global launcher.ini + per-game override)
-// ---------------------------------------------------------------------------
+// Files of "Section/Key = value" lines: launcher.ini, and one for a game with settings of its own
 struct KV { std::string k, v; };
 struct Store {
   std::vector<KV> kv;
@@ -127,11 +121,6 @@ static std::string trim(const std::string &s) {
   size_t b = s.find_last_not_of(" \t\r\n");
   return s.substr(a, b - a + 1);
 }
-
-// Consume the request left by Vita3K before appletRestartProgram(). The restart
-// intentionally discards the old process/argv, so this is the only state carried
-// into the pristine launcher process. Always remove a file we opened: malformed
-// or stale requests must never become a permanent startup action.
 
 // Left by the emulator before it restarts the program: the library, not the shortcut's game again.
 static bool consumeFrontendRequest() {
@@ -180,8 +169,7 @@ static void storeLoad(Store &s, const char *path) {
   if (!recoverAtomicFile(path)) return;
   FILE *f = fopen(path, "r");
   if (!f) return;
-  // Whole-line reads: the module picker stores a comma-joined list that can run
-  // past any fixed buffer, and a split line would corrupt the store.
+  // (the list of modules has no limit)
   setvbuf(f, nullptr, _IOFBF, 64 * 1024);
   std::string line;
   for (;;) {
@@ -225,9 +213,7 @@ static bool regularFileExists(const std::string &path) {
   return queryRegularFile(path,exists)&&exists;
 }
 
-// How many CPU cores this process may actually use. The NPDM of whatever
-// launched us decides it: a shortcut built by the installer grants all four,
-// while the album-applet path grants three and leaves core 3 unused.
+// As many as the loader has: four from a HOME Menu shortcut, three from the album.
 static int allowedCpuCores() {
 #ifdef __SWITCH2__
   return nx2CoreCount();
@@ -328,9 +314,7 @@ static const char *iniGet(const char *key, const char *def) {
 }
 static void iniSet(const char *key, const char *val) { storeSet(*g_active, key, val); }
 
-// ---------------------------------------------------------------------------
-// settings model (data-driven; one renderer drives every settings screen)
-// ---------------------------------------------------------------------------
+// The settings' pages. The values are those of config.yml.
 enum OType { OT_CHOICE, OT_RANGE, OT_SUBMENU, OT_TEXT, OT_STATUS, OT_MULTI };
 struct Choice { const char *label, *val; };
 struct Opt {
@@ -353,8 +337,6 @@ struct Opt {
 #define O_STATUS(l,k)           { l, k, OT_STATUS, nullptr,0, 0,0,0, nullptr, 0, nullptr, nullptr }
 #define O_MULTIG(l,k,d,gk,go)   { l, k, OT_MULTI, nullptr,0, 0,0,0, d, 0, gk, go }
 
-// Vita3K settings. Values are the literal strings written into config.yml
-// (see vita3k/config/include/config/config.h). Bools are yaml "true"/"false".
 static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_gyroSource[] = { {"Right Joy-Con","right"}, {"Left Joy-Con","left"} };
 #ifdef __SWITCH2__
@@ -479,8 +461,6 @@ static const Opt S_framegen[] = {
   O_CHOICE("MAKO SMAA", "switch-mako-smaa", C_bool, "false"),
 };
 
-// Emulation: module loading plus CPU execution (-> config.yml). The module list
-// is only consulted when the mode is not Automatic, so the picker is gated on it.
 #ifdef __SWITCH2__
 static constexpr char CPU_BOOST_KEY[]="switch-keep-cpu-boost";
 // GameShare (Minus on a game): the other console plays with this one, or alone. The core gets it as an
@@ -499,7 +479,6 @@ static const Opt S_emulation[] = {
   O_STATUS("Allowed CPU cores", "cpu-cores"),
   O_RANGE("File loading delay (ms)", "file-loading-delay", 0, 30, 1, "0"),
 };
-// GPU / Graphics (-> config.yml). All three renderers live in one unified NRO.
 static const Opt S_graphics[] = {
   O_CHOICE("Renderer",                "backend-renderer",            C_backend, DEFAULT_BACKEND),
   O_CHOICE("GL Thread",               "switch-gl-thread",            C_bool,    "true"),
@@ -528,12 +507,10 @@ static const Opt S_graphics[] = {
   O_CHOICE("Overlay detail",          "performance-overlay-detail",   C_perfdetail, "0"),
   O_CHOICE("Overlay position",        "performance-overlay-position", C_perfpos,    "0"),
 };
-// Audio (-> config.yml).
 static const Opt S_audio[] = {
   O_RANGE ("Audio volume",      "audio-volume",  0, 100, 5, "100"),
   O_CHOICE("NGS audio support", "ngs-enable",    C_bool,    "true"),
 };
-// System (-> config.yml).
 static const Opt S_system[] = {
   O_CHOICE("System language",   "sys-lang",        C_syslang, "1"),
   O_CHOICE("Enter button",      "sys-button",      C_sysbtn,  "1"),
@@ -541,7 +518,6 @@ static const Opt S_system[] = {
   O_CHOICE("Time format",       "sys-time-format", C_timefmt, "0"),
   O_CHOICE("PS TV mode",        "pstv-mode",       C_bool,    "false"),
 };
-// Network (-> config.yml).
 static const Opt S_network[] = {
   O_CHOICE("HTTP enable",              "http-enable",            C_bool,      "true"),
   O_RANGE ("HTTP timeout attempts",    "http-timeout-attempts",  0, 200,  5,  "50"),
@@ -552,8 +528,6 @@ static const Opt S_network[] = {
   O_CHOICE("Skip PSN network check",   "netcheck-offline",       C_bool,      "false"),
   O_RANGE ("Ad-hoc address index",     "adhoc-addr",             0, 16,   1,  "0"),
 };
-// Controller (-> config.yml). The direct libnx input path consumes these Switch
-// settings; SDL controller bind arrays remain unused on Horizon.
 static const Opt S_controller[] = {
   O_CHOICE("Disable motion",      "disable-motion",               C_bool,      "false"),
   O_CHOICEG("Gyro source",        "switch-gyro-source",           C_gyroSource, "right", "disable-motion", "true"),
@@ -575,7 +549,7 @@ static const Opt S_touch[] = {
   O_CHOICE("Rear touch modifier", "switch-rear-touch", C_reartouch, "zl"),
 };
 
-// Launcher-only preferences. These keys never enter Vita3K's config.yml.
+// (these are not in config.yml)
 static const Opt S_launcher[] = {
   O_CHOICE("Language",          "Wrapper/Language",       C_launcherLanguage, "system"),
   O_CHOICE("Theme",             "Wrapper/Theme",          C_launcherTheme, "xmb"),
@@ -607,7 +581,7 @@ static const Screen g_screens[SCR_COUNT] = {
   { "Touch controls",    S_touch,      (int)(sizeof(S_touch)/sizeof(Opt)) },
 };
 
-// commit every managed option of the active store (so what was shown persists)
+// Every option of the active store gets the value that its page shows.
 static void commitAll() {
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
@@ -662,8 +636,7 @@ static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
 
 static std::vector<std::string> splitCsv(const std::string &value);
 
-// Write sdmc:/switch/vita3k/config.yml (flat "key: value" YAML) from the effective
-// settings. Vita3K fills any unspecified option from its own defaults on load.
+// config.yml, which the emulator reads. What it doesn't have gets the emulator's default.
 static bool writeConfigYml(const std::vector<KV> &eff) {
   std::string text = "# Written by the Vita3K launcher\n";
   std::string modules;
@@ -676,8 +649,7 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
     }
     text += e.k + ": " + e.v + "\n";
   }
-  // lle-modules has to be a real YAML sequence: yaml-cpp throws on a scalar and
-  // Vita3K then discards the entire config file rather than just this key.
+  // (anything but a sequence makes yaml-cpp throw, and Vita3K then ignores the whole file)
   text += "lle-modules: [";
   bool firstModule = true;
   for (const std::string &name : splitCsv(modules)) {
@@ -686,13 +658,9 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
     firstModule = false;
   }
   text += "]\n";
-  // Vector-typed keys the launcher doesn't edit -> empty YAML lists, so the
-  // emulator keeps its default controller mapping.
+  // (the default mapping)
   text += "controller-binds: []\ncontroller-axis-binds: []\n";
-  // The emulator picks a user of its own when none is selected, but the launcher
-  // rewrites config.yml on every launch, so an explicit choice has to be restated.
-  // Emitted only when set: a bare "user-id:" parses as YAML null, and as<std::string>
-  // then throws, which makes Vita3K discard the whole config file rather than one key.
+  // (without a value, this would throw as well)
   const std::string selectedUser = storeGet(g_global, "Wrapper/UserId", "");
   if (!selectedUser.empty())
     text += "user-id: " + selectedUser + "\n";
@@ -701,9 +669,6 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
   return writeAtomicText(CONFIG_YML, text);
 }
 
-// ---------------------------------------------------------------------------
-// SDL / assets
-// ---------------------------------------------------------------------------
 static SDL_Window   *g_win = nullptr;
 static SDL_Renderer *g_ren = nullptr;
 static SDL_Texture  *g_logo = nullptr;
@@ -1196,13 +1161,9 @@ struct SettingsPage {
 static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int current,
                     bool localizeChoices=false);
 static void beginScreenFx();
-static void drawFadeIn();
 static void firmwareSetupFlow();
 static void runUpdateScreen();
-static std::string installedReleaseTag();
 static std::string launcherUpdateStatusText();
-static void pollUpdateNotification();
-static void drawUpdateNotification();
 static SDL_Texture *g_flag[4] = { nullptr, nullptr, nullptr, nullptr }; // [1]=US [2]=EU [3]=JP
 static void fillCircle(int cx,int cy,int r,SDL_Color c){
   SDL_SetRenderDrawColor(g_ren,c.r,c.g,c.b,c.a);
@@ -1382,7 +1343,6 @@ static Uint32 g_lastUiActivity=0;
 static std::deque<SDL_Event> g_pendingEvents;
 static void pumpCoverDecodeResults();
 static void cancelQueuedCoverDecodes();
-static void stopCoverDecodeWorker();
 
 // While one exists the console doesn't go to sleep by itself: that would cut off the network and USB drives.
 struct StayAwake {
@@ -1569,9 +1529,6 @@ static void navRepeat(bool useStick=true){
   SDL_PushEvent(&s);
 }
 
-// ---------------------------------------------------------------------------
-// game scanning
-// ---------------------------------------------------------------------------
 struct Game {
   std::string path;      // full sdmc path of the app dir (ux0/app/<TITLEID>)
   std::string title;     // display title from param.sfo / SteamGridDB search term
@@ -1717,7 +1674,7 @@ static void applySort(){
   std::sort(g_games.begin(),g_games.end(),[](const Game &left,const Game &right){return strcasecmp(left.title.c_str(),right.title.c_str())<0;});
   rebuildVisibleGames();
 }
-// stamp a game as just-played (monotonic sequence; no wall clock on Switch).
+// The game played last has the highest number.
 static void recordPlayed(const std::string &key){
   long long seq = atoll(storeGet(g_global,"Wrapper/PlaySeq","0")) + 1;
   char b[24]; snprintf(b,sizeof(b),"%lld",seq);
@@ -1989,7 +1946,7 @@ static void editGameCollections(Game &game){
   }
 }
 
-// param.sfo: extract a string value (TITLE / STITLE) via the binary SFO layout.
+// A text of a param.sfo file
 static std::string sfoString(const std::string &path, const char *want) {
   if(!want||!*want)return {};
   FILE *f = fopen(path.c_str(), "rb");
@@ -2038,8 +1995,7 @@ static std::string sfoString(const std::string &path, const char *want) {
   }
   return result;
 }
-// Scanning never touches SDL objects or the mutable stores off the main thread.
-// Results are published progressively and wake the event-driven UI.
+// A worker thread finds the games, which are shown as they come.
 struct LibraryScanState {
   std::atomic<bool> cancel{false};
   std::atomic<bool> complete{true};
@@ -2170,8 +2126,6 @@ static void pumpGameScan(){
 
 static std::string coverPath(const Game &g) { return std::string(COVERS_DIR) + "/" + g.key + ".png"; }
 
-// Explicit artwork previews still use this renderer-side helper. Grid covers
-// are decoded by the worker below and uploaded with a strict per-frame budget.
 static std::string backgroundPath(const Game &game){
   return std::string(COVERS_DIR)+"/"+game.key+".background.png";
 }
@@ -2478,7 +2432,7 @@ static void drawClassicBackground(){
   drawGradient({0,SH/2,SW,SH-SH/2},{0,0,0,0},{0,0,0,220});
 }
 
-// Switch software keyboard (libnx swkbd, an overlay applet). true + fills out on OK.
+// The console's keyboard. False when it was cancelled.
 static bool promptTextAdvanced(const char *header, const char *initial, char *out,
                                size_t outSize, bool password, bool allowEmpty) {
   SwkbdConfig kbd;
@@ -2518,8 +2472,6 @@ static int choiceIdx(const Opt &o) {
   for (int i=0;i<o.nch;i++) if (!strcmp(o.ch[i].val, cur)) return i;
   return -1;
 }
-// Inspect the choices before translation so modes such as Off / Auto / On
-// and text summaries keep their full value.
 static bool isSwitchOption(const Opt &option) {
   if(option.type!=OT_CHOICE || option.nch!=2 || choiceIdx(option)<0) return false;
   const std::string_view first = option.ch[0].label;
@@ -2542,7 +2494,7 @@ static bool hasVulkanOptions() {
 static bool isUnavailableVulkanOption(const Opt &o) {
   return isVulkanOnlyOption(o) && !hasVulkanOptions();
 }
-// a gated option is inactive (greyed, non-adjustable) while its parent is off
+// Whether an option has an effect with the others as they are
 static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"switch-touch-bindings") &&
      strcmp(iniGet("switch-touch-mode","rear"),"custom")) return false;
@@ -2609,9 +2561,7 @@ static void optValue(const Opt &o, char *out, int n) {
   }
 }
 
-// A status row reports a measured fact rather than a stored value, so it paints
-// its own verdict: green when the console is set up as intended, red when it is
-// not. Returns false for rows that follow the normal selection colours.
+// The colour of a measured value: green when it is as it should be, else red. False for the other rows.
 static bool optValueVerdictColor(const Opt &o, SDL_Color *out) {
   if(o.type!=OT_STATUS || !o.key) return false;
 #ifdef __SWITCH2__
@@ -2792,7 +2742,6 @@ static void showHelpCard(const char *section,const char *title,const char *kind,
   std::string metadata=uiText(section&&*section?section:"Settings");
   for(const char *part:{kind,scope}) if(part&&*part&&uiText(part)!=metadata) metadata+="  -  "+uiText(part);
   const std::string heading=uiText(title&&*title?title:"Setting help");
-  // If a locale has no reviewed translation for this exact sentence, the English text is kept.
   const auto lines=ui::Wrap(uiText(description.c_str()),width-inset*2,20);
   const int shown=std::min(g_launcherPortrait?16:12,(int)lines.size());
   const bool hasCurrent=current&&*current;
@@ -2925,9 +2874,6 @@ static int choicePanel(const char *title,const char *const *labels,int count) {
   }
   return -1;
 }
-// ---------------------------------------------------------------------------
-// LLE module picker
-// ---------------------------------------------------------------------------
 
 static std::vector<std::string> splitCsv(const std::string &value){
   std::vector<std::string> out; std::string current;
@@ -2945,10 +2891,7 @@ static std::string joinCsv(const std::vector<std::string> &values){
   return out;
 }
 
-// Decrypted firmware modules the emulator can load. Vita3K matches the stem of
-// vs0:sys/external/<name>.suprx case-sensitively, so the names are reported
-// exactly as they sit on disk and the .suprx test is lower-case only, mirroring
-// config::get_modules_list.
+// Decrypted firmware modules. The emulator looks for their names in the same case.
 static std::vector<std::string> installedModules(){
   std::vector<FolderEntry> entries;
   ListFolder(MODULES_DIR,entries);
@@ -2963,7 +2906,6 @@ static std::vector<std::string> installedModules(){
   return names;
 }
 
-// Multi-select over those modules. A toggles, Y clears, B applies and closes.
 static void moduleListPicker(const Opt &option){
   const std::vector<std::string> modules=installedModules();
   if(modules.empty()){
@@ -2977,8 +2919,7 @@ static void moduleListPicker(const Opt &option){
   std::vector<char> enabled(modules.size(),0);
   for(size_t i=0;i<modules.size();i++)
     enabled[i]=std::find(chosen.begin(),chosen.end(),modules[i])!=chosen.end()?1:0;
-  // Names saved earlier whose .suprx is no longer installed. They are preserved
-  // across edits so removing a module temporarily does not silently drop it.
+  // Chosen modules that are not installed now stay chosen.
   std::vector<std::string> missing;
   for(const std::string &name:chosen)
     if(std::find(modules.begin(),modules.end(),name)==modules.end()) missing.push_back(name);
@@ -3024,7 +2965,6 @@ static void moduleListPicker(const Opt &option){
   }
 }
 
-// Open the dropdown for an OT_CHOICE option and store the chosen value.
 static void optChoosePopup(const Opt &o,const SDL_FRect &row) {
   if(o.type!=OT_CHOICE || o.nch<=0) return;
   std::vector<const char*> labels;
@@ -3364,11 +3304,9 @@ static void runSettings(int scr,const char *ctx) {
     waitForNextFrame();
   }
 }
-// The settings root separates launcher/library tools from Vita3K emulator
-// settings. Content selected in the full file manager is staged here before
-// Vita3K.nro --install is chainloaded.
-static bool g_rescanAfterSettings = false;    // reserved: main() re-scans on return
-static bool g_pendingInstall = false;         // set by the firmware/install flows → main() chainloads Vita3K --install
+// What the settings leave to main()
+static bool g_rescanAfterSettings=false;
+static bool g_pendingInstall=false;
 
 static std::string joinPath(const std::string &base,const std::string &name){
   std::string result=base;
@@ -4468,9 +4406,6 @@ static void launcherSettingsScreen() {
   storeSave(g_global,LAUNCHER_INI);
 }
 
-// Optional modules fetched from GitHub. Not firmware and not shipped with the
-// launcher: a title that wants one simply fails without it, so what each row
-// reports is whether the file is on the card, not whether a download ever ran.
 static void homebrewModulesScreen(){
   static int sel=0;
   const int rowCount=modules_count();
@@ -4499,8 +4434,6 @@ static void homebrewModulesScreen(){
     item.label=modules_entry(index).name;
     item.icon=ui::Icon::Wrench;
     item.value=uiText(modules_installed(index)?"Installed":"Not installed");
-    // Green only ever means the file is on the card, so a failed install can
-    // never read as a successful one.
     if(modules_installed(index)){
       if(tag&&*tag) item.value+=std::string(" ")+tag;
       item.valueColor=ui::GOOD;
@@ -4626,15 +4559,7 @@ static const char *settingsCategoryDescription(int screen){
   }
 }
 
-// ---------------------------------------------------------------------------
-// Vita users
-//
-// One directory per user under ux0/user/<ID>, each holding a user.xml the
-// emulator parses in app::load_users. A user owns its savedata and its trophy
-// tree, so switching users switches saves. The launcher owns the choice and
-// emits it as config.yml's user-id, because it rewrites that file on every
-// launch and would otherwise clobber whatever the emulator picked.
-// ---------------------------------------------------------------------------
+// Vita users have their own save data and trophies in ux0/user/<ID>. The chosen one goes into config.yml.
 
 struct VitaUser { std::string id, name; };
 
@@ -4655,8 +4580,6 @@ static std::vector<VitaUser> loadVitaUsers(){
     if(!root) continue;
 
     VitaUser user;
-    // The directory name is the identity, not the id attribute: every path here
-    // is built from it, and saveVitaUser keeps the attribute in step.
     user.id=name;
     const char *label=root->Attribute("name");
     user.name=(label&&*label)?label:user.id;
@@ -4666,7 +4589,6 @@ static std::vector<VitaUser> loadVitaUsers(){
   return users;
 }
 
-// Matches app::next_free_id: the lowest unused two-digit id.
 static std::string nextFreeUserId(const std::vector<VitaUser> &users){
   for(int candidate=0;candidate<100;candidate++){
     char id[4]; snprintf(id,sizeof(id),"%02d",candidate);
@@ -4677,7 +4599,7 @@ static std::string nextFreeUserId(const std::vector<VitaUser> &users){
   return {};
 }
 
-// Rewrites only the name, so a theme or background the emulator stored survives.
+// (the emulator's own data in the file stays)
 static bool saveVitaUser(const std::string &id,const std::string &name){
   const std::string path=userDirectory(id);
   if(!ensureDirectory(USER_DIR)||!ensureDirectory(path.c_str())) return false;
@@ -4798,7 +4720,6 @@ static void userPage(const VitaUser &user){
 static void usersScreen(){
   std::vector<VitaUser> users=loadVitaUsers();
   std::string active=currentUserId();
-  // A user deleted outside the launcher must not stay selected.
   if(!active.empty()&&std::none_of(users.begin(),users.end(),
        [&](const VitaUser &user){return user.id==active;})){
     active.clear();
@@ -5536,9 +5457,7 @@ static void coverSettings(Game &g){
     drawFadeIn();presentUi();waitForNextFrame();
   }
 }
-// Fetches the Vita3K compatibility database into CACHE_DIR. The emulator reads
-// the very same file at boot (switch_bootstrap.cpp calls compat::load_from_disk
-// on its cache path), so one download serves both processes.
+// (the emulator reads the same file)
 static void downloadCompatibilityDatabase(){
   if(!g_networkReady){toastStatic("No network connection is available");return;}
   int result=COMPATDB_NO_NET;
@@ -5633,7 +5552,7 @@ static void downloadAllCovers() {
 }
 
 #ifndef __SWITCH2__
-// Pick an image for the forwarder icon: the game's Vita icon, its cover, or SteamGridDB icons.
+// For a shortcut's icon: the game's own, its cover, or one from SteamGridDB.
 static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   std::string base = std::string(DATA_DIR) + "/forwarders", tmp = base + "/iconpick";
   mkdir(base.c_str(),0777); mkdir(tmp.c_str(),0777);
@@ -5704,9 +5623,6 @@ static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   return false;
 }
 
-// Create + auto-install a HOME shortcut. Single window: icon on the left (A opens the picker),
-// name on the right (auto-filled, A edits), and a Create button. Author and
-// version are preserved from the launcher's bundled NACP.
 static void forwarderWizard(Game &g) {
   char name[256]; snprintf(name,sizeof(name),"%s",g.title.c_str());
   char icon[300]={0};
@@ -5926,7 +5842,6 @@ static bool deleteGame(const Game &game){
 
 static int perGameMenu(Game &g) {
   int sel=0;
-  // load this game's override store
   std::string gp = std::string(GAMECFG_DIR) + "/" + g.key + ".ini";
   storeLoad(g_game, gp.c_str());
   const PageScope page([&]{ drawGameMenu(g,sel); });
@@ -5961,13 +5876,13 @@ static int perGameMenu(Game &g) {
             case GameAction::Launch: return 1;
             case GameAction::Settings:
               g_active=&g_game;
-              runSettingsRoot(g.title.c_str());   // edits only write changed keys into g_game
+              runSettingsRoot(g.title.c_str());
               g_active=&g_global;
               if(g_game.kv.empty()) remove(gp.c_str());
               else { mkdir(GAMECFG_DIR,0777); storeSave(g_game,gp.c_str()); }
               g.hasCfg = !g_game.kv.empty();
               break;
-            case GameAction::Rename: {                          // software keyboard
+            case GameAction::Rename: {
               char buf[128];
               if(promptText("Rename game", g.title.c_str(), buf, sizeof(buf))){
                 g.title = buf;
@@ -6014,9 +5929,6 @@ static int perGameMenu(Game &g) {
   }
 }
 
-// cover grid (main screen). Returns the chosen game index, or -1 to quit.
-// ---------------------------------------------------------------------------
-// The grid and touch targets share the same layout.
 static std::string libraryTabLabel(int tab){
   static const char *labels[]={"Recent","All games","Favorites"};
   return tab>=0&&tab<libraryTabCount()?uiText(labels[tab]):std::string{};
@@ -6293,11 +6205,7 @@ static void renderGrid(int selection){
   presentUi();
 }
 
-// Firmware setup screen: shows install status + three actions -- "Download &
-// install" (fetch the 3 PUPs), the full file manager, and "Install staged
-// files" for PUPs already copied into install/. All end at the same chainload via g_pendingInstall; the
-// actual crypto install runs in the emulator. Reachable from Settings and the
-// first-start prompt; returns when the user backs out or an install starts.
+// The firmware's files: downloaded, or copied from elsewhere. The emulator installs them.
 static void firmwareSetupFlow() {
   bool installed = firmware_is_installed();
   int sel = 0;
@@ -6326,8 +6234,6 @@ static void firmwareSetupFlow() {
   });
   beginScreenFx();
 
-  // Fetch all 3 PUPs, then hand off to the emulator installer. Returns true when
-  // the flow should return to the caller (install pending), false to stay open.
   auto doDownload = [&]() -> bool {
     if(!g_networkReady){
       modalMessageStatic("Network unavailable",{"Firmware download needs an initialized network connection.",
@@ -6367,8 +6273,6 @@ static void firmwareSetupFlow() {
     beginScreenFx();
     return ready;
   };
-  // Skip the download: verify the 3 PUPs are already in install/, then chainload
-  // the same emulator installer. If any are missing, tell the user what to copy.
   auto doLocal = [&]() -> bool {
     std::vector<std::string> missing;
     if(firmware_local_files_present(&missing)) return requestInstall({});
@@ -6401,8 +6305,7 @@ static void firmwareSetupFlow() {
   }
 }
 
-// Extract the bundled emulator to the SD so it can be chainloaded (the Switch can't chainload a
-// file embedded in another .nro's romfs). Runs once; skipped by a build stamp on later launches.
+// The emulator is copied from romfs to the SD card, where it can be started: at the first start after an update.
 static bool validNro(const std::string &path, long long expectedSize) {
   struct stat fileStat{};
   if (stat(path.c_str(), &fileStat) != 0 || fileStat.st_size <= 0 ||
@@ -6563,8 +6466,7 @@ static void cleanupLauncher() {
   stopCoverDecodeWorker();
   stopStorageWorker();
   LauncherUpdate_Shutdown();
-  // Import jobs and browser directory handles have unwound before cleanup.
-  // Retire SMB/USB while sockets are still alive, then tear networking down last.
+  // (before the network ends)
   Vita3KLauncher::Storage::Shutdown();
   for(auto &game:g_games)releaseGameArtwork(game);
   for (int i=1;i<4;i++) {
@@ -6772,7 +6674,6 @@ int main(int argc, char **argv){
     LauncherUpdate_SetWakeCallback(storageStatusWake,nullptr);
   }
 
-  // First-launch bootstrap: create and validate the SD folder skeleton.
   const char *directories[]={
     "sdmc:/switch",DATA_DIR,COVERS_DIR,GAMECFG_DIR,
     "sdmc:/switch/vita3k/vita","sdmc:/switch/vita3k/vita/ux0",APP_DIR,
@@ -6789,8 +6690,6 @@ int main(int argc, char **argv){
   storeLoad(g_titles, TITLES_INI);
   storeLoad(g_recent, RECENT_INI);
   if (firstRun) {
-    // Seed a fresh launcher.ini with defaults + a blank SteamGridDB key line.
-    // First launch only - never rewrite an existing config (would clobber a set key).
     g_active = &g_global;
     storeSet(g_global, "Wrapper/SteamGridDBKey", "");
     storeSet(g_global, "Wrapper/UiSounds", "true");
@@ -6806,16 +6705,15 @@ int main(int argc, char **argv){
     storeSet(g_global, "Wrapper/CheckUpdatesOnStartup", "true");
     storeSet(g_global, "Storage/SmbCount", "0");
     storeSet(g_global, "Browser/FavoriteCount", "0");
-    commitAll();                        // write every managed setting at its default
-    storeSave(g_global, LAUNCHER_INI);  // create launcher.ini immediately
+    commitAll();
+    storeSave(g_global, LAUNCHER_INI);
   } else {
     bool changed=false;
     if(storeHas(g_global,"Wrapper/LauncherPortrait")&&!storeHas(g_global,"Wrapper/LauncherRotation")){
       storeSet(g_global,"Wrapper/LauncherRotation",!strcmp(storeGet(g_global,"Wrapper/LauncherPortrait","false"),"true")?"1":"0");
       storeRemove(g_global,"Wrapper/LauncherPortrait");changed=true;
     }
-    // Migrate the old one-off SMB fields into the reusable Library & storage
-    // share list, then remove them from the Launcher settings namespace.
+    // The network share of the first versions
     if(!storeHas(g_global,"Storage/SmbCount")){
       const std::string server=trim(storeGet(g_global,"Wrapper/SmbServer",""));
       const std::string share=trim(storeGet(g_global,"Wrapper/SmbShare",""));
@@ -6900,16 +6798,15 @@ int main(int argc, char **argv){
   }
 #endif
 
-  // First-start firmware nudge (once): games need the PS Vita firmware for fonts,
-  // video and dialogs. Skipped on a forwarder headless boot (launch already set).
+  // Once
   if(!launch && !firmware_is_installed() && strcmp(storeGet(g_global,"Wrapper/FwPromptShown","0"),"1")!=0){
-    storeSet(g_global,"Wrapper/FwPromptShown","1"); storeSave(g_global,LAUNCHER_INI);   // nag only once
+    storeSet(g_global,"Wrapper/FwPromptShown","1"); storeSave(g_global,LAUNCHER_INI);
     if(confirmBoxStatic("PS Vita firmware not installed", {
           "Vita games need the PS Vita firmware for fonts, videos and system dialogs.",
           "",
           "Set it up now? About 350 MB are downloaded." })){
       firmwareSetupFlow();
-      if(g_pendingInstall) running=false;   // download done -> skip the grid, chainload Vita3K --install
+      if(g_pendingInstall) running=false;
     }
   }
 
@@ -7043,7 +6940,6 @@ libraryLoop:
     pollUpdateNotification();renderGrid(sel);waitForNextFrame(!g_libraryScan.finalized);
   }
 
-  // persist the launcher's global store (the emulator never touches launcher.ini).
   g_active=&g_global;
   if(launch) commitAll();
   storeSave(g_global, LAUNCHER_INI);

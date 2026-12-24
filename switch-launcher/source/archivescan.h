@@ -1,8 +1,7 @@
 // Copyright (C) 2026 Vita3K team
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Enough of a zip reader to tell what an archive holds. Only the central
-// directory is read, so this stays fast on a multi-gigabyte file.
+// What a zip archive holds, from its list of files.
 
 #pragma once
 

@@ -19,11 +19,9 @@
 
 namespace {
 
-constexpr const char *VITA_DIR = "sdmc:/switch/vita3k/vita";
 constexpr const char *UR0_DATA_DIR = "sdmc:/switch/vita3k/vita/ur0/data";
 constexpr const char *TAI_DIR = "sdmc:/switch/vita3k/vita/ur0/tai";
-// A ledger of what the launcher installed, so a module can report the release
-// it came from rather than only that some file of the right name exists.
+// The releases of the modules that the launcher has installed
 constexpr const char *STATE_PATH = "sdmc:/switch/vita3k/vita/ur0/tai/installed_modules.txt";
 constexpr curl_off_t MAX_DOWNLOAD = 64ll * 1024 * 1024;
 
@@ -110,9 +108,7 @@ void save_state() {
   write_file(STATE_PATH, text);
 }
 
-// taiHEN only loads what config.txt lists, so a freshly copied plugin has to be
-// added to its section. Rewritten rather than appended so installing twice does
-// not list the same plugin twice.
+// taiHEN only loads what its config.txt lists. The module's old line goes.
 bool register_with_taihen(const ModuleEntry &entry) {
   const std::string configPath = std::string(TAI_DIR) + "/config.txt";
   const std::string wanted = std::string("ur0:tai/") + entry.asset;
@@ -132,8 +128,7 @@ bool register_with_taihen(const ModuleEntry &entry) {
       lines.push_back(line);
   }
 
-  // Insert directly under the section header, creating the section if the file
-  // does not have one yet.
+  // (right below the section, which can be missing)
   std::vector<std::string> output;
   bool placed = false;
   for (const std::string &line : lines) {
@@ -218,9 +213,7 @@ bool http_get(const std::string &url, bool githubApi, std::string &out,
   return rc == CURLE_OK;
 }
 
-// The releases payload only has to give up two fields per asset, and both are
-// plain ASCII, so the value is read directly rather than through a parser. The
-// one escape that appears in practice is the slash in a URL.
+// The text of a field. (Slashes are escaped.)
 std::string json_value(const std::string &json, size_t from, const char *field) {
   const std::string needle = std::string("\"") + field + "\"";
   const size_t key = json.find(needle, from);
@@ -245,8 +238,7 @@ std::string json_value(const std::string &json, size_t from, const char *field) 
   return {};
 }
 
-// The asset whose name matches what this module installs, falling back to the
-// only asset when a release publishes a single differently-named file.
+// The asset with the module's name, or else the first one
 bool find_asset(const std::string &json, const ModuleEntry &entry, std::string &url) {
   const size_t assets = json.find("\"assets\"");
   if (assets == std::string::npos)
@@ -317,9 +309,7 @@ int modules_install(int index, const std::atomic_bool *cancel, std::string &erro
   long code = 0;
 
   if (entry.branch) {
-    // Committed to the repository, so the version is the commit that last
-    // touched the file. A failure here only costs the version label, not the
-    // install, so it is not treated as fatal.
+    // (the version is the file's last commit; it is only shown)
     std::string commits;
     const std::string api = std::string("https://api.github.com/repos/") + entry.repo
       + "/commits?path=" + entry.asset + "&per_page=1";
@@ -338,8 +328,7 @@ int modules_install(int index, const std::atomic_bool *cancel, std::string &erro
       error = "Could not reach GitHub.";
       return MODULE_NO_NET;
     }
-    // A repository whose only releases are pre-releases answers 404 here, so
-    // fall back to the full list and take the newest entry it reports.
+    // (404: there are only pre-releases)
     if (code == 404) {
       json.clear();
       const std::string list = std::string("https://api.github.com/repos/") + entry.repo + "/releases";
@@ -370,8 +359,6 @@ int modules_install(int index, const std::atomic_bool *cancel, std::string &erro
     return MODULE_BAD_DATA;
   }
 
-  // Written beside the target and renamed, so an interrupted download cannot
-  // leave a half-written module where a whole one used to be.
   const std::string target = install_path(index);
   const std::string temporary = target + ".part";
   if (!ensure_dir(entry.directory) || !write_file(temporary, payload)) {
