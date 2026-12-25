@@ -28,12 +28,39 @@ extern "C" {
 #include <algorithm>
 #include <cstring>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static void split_chroma_row(const uint8_t *uv, uint8_t *u, uint8_t *v, int width) {
+    int x = 0;
+#if defined(__ARM_NEON)
+    for (; x + 16 <= width; x += 16) {
+        const uint8x16x2_t planes = vld2q_u8(uv + 2 * x);
+        vst1q_u8(u + x, planes.val[0]);
+        vst1q_u8(v + x, planes.val[1]);
+    }
+#endif
+    for (; x < width; ++x) {
+        u[x] = uv[2 * x];
+        v[x] = uv[2 * x + 1];
+    }
+}
+
 static void copy_yuv(const AVFrame *frame, uint8_t *dest, int width, int height, int pitch, bool planar) {
     av_image_copy_plane(dest, pitch, frame->data[0], frame->linesize[0], width, height);
     dest += pitch * height;
 
     const int chroma_pitch = pitch / 2;
-    if (planar) {
+    if (frame->format == AV_PIX_FMT_NV12) {
+        if (!planar) {
+            av_image_copy_plane(dest, 2 * chroma_pitch, frame->data[1], frame->linesize[1], width / 2 * 2, height / 2);
+            return;
+        }
+        uint8_t *const v = dest + chroma_pitch * (height / 2);
+        for (int row = 0; row < height / 2; ++row)
+            split_chroma_row(frame->data[1] + row * frame->linesize[1], dest + row * chroma_pitch, v + row * chroma_pitch, width / 2);
+    } else if (planar) {
         for (int plane = 1; plane <= 2; ++plane) {
             av_image_copy_plane(dest, chroma_pitch, frame->data[plane], frame->linesize[plane], width / 2, height / 2);
             dest += chroma_pitch * (height / 2);
@@ -51,7 +78,7 @@ static void copy_yuv(const AVFrame *frame, uint8_t *dest, int width, int height,
     }
 }
 
-void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3) {
+void copy_yuv_data_from_frame(const AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3) {
     copy_yuv(frame, dest, width, height, width, is_p3);
 }
 
@@ -64,7 +91,7 @@ uint32_t H264DecoderState::available_size() {
     return buffer_size({ { static_cast<uint32_t>(context->width), static_cast<uint32_t>(context->height) } });
 }
 
-H264DecoderState::H264DecoderState(uint32_t width, uint32_t height) {
+H264DecoderState::H264DecoderState(uint32_t width, uint32_t height, bool use_hardware) {
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec)
         return;
@@ -80,6 +107,8 @@ H264DecoderState::H264DecoderState(uint32_t width, uint32_t height) {
     context->height = height;
     context->pkt_timebase = { 1, 90000 };
     context->apply_cropping = 0;
+    if (use_hardware)
+        hardware.attach(context);
     const int result = avcodec_open2(context, codec, nullptr);
     if (result < 0)
         LOG_ERROR("Error opening H264 decoder: {}", codec_error_name(result));
@@ -152,9 +181,11 @@ int H264DecoderState::receive(const H264Output &output, H264Picture &picture) {
 int H264DecoderState::copy_picture(const H264Output &output, H264Picture &picture) {
     const int width = std::min(frame->width, output.width);
     const int height = std::min(frame->height, output.height);
-    const auto format = static_cast<AVPixelFormat>(frame->format);
-    const AVFrame *source = frame;
-    if (width != frame->width || height != frame->height || (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P)) {
+    const AVFrame *source = hardware.read_back(frame);
+    if (!source)
+        return AVERROR_EXTERNAL;
+    const auto format = static_cast<AVPixelFormat>(source->format);
+    if (width != frame->width || height != frame->height || (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P && format != AV_PIX_FMT_NV12)) {
         const auto dest_format = format == AV_PIX_FMT_YUVJ420P ? format : AV_PIX_FMT_YUV420P;
         scaler = sws_getCachedContext(scaler, frame->width, frame->height, format, width, height, dest_format, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!scaler)
@@ -174,7 +205,7 @@ int H264DecoderState::copy_picture(const H264Output &output, H264Picture &pictur
             if (alloc_result < 0)
                 return alloc_result;
         }
-        const int rows = sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, scaled->data, scaled->linesize);
+        const int rows = sws_scale(scaler, source->data, source->linesize, 0, frame->height, scaled->data, scaled->linesize);
         if (rows != height)
             return rows == AVERROR(ENOMEM) ? rows : AVERROR_INVALIDDATA;
         source = scaled;

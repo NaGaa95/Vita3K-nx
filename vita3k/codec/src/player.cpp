@@ -122,6 +122,8 @@ void PlayerState::switch_video(const std::string &path) {
         const AVCodec *video_codec = avcodec_find_decoder(video_stream->codecpar->codec_id);
         video_context = avcodec_alloc_context3(video_codec);
         avcodec_parameters_to_context(video_context, video_stream->codecpar);
+        if (use_hardware)
+            hardware.attach(video_context);
         avcodec_open2(video_context, video_codec, nullptr);
     }
 
@@ -254,7 +256,8 @@ std::vector<uint8_t> PlayerState::receive_video() {
 
         data.resize(H264DecoderState::buffer_size(
             { { static_cast<uint32_t>(video_context->width), static_cast<uint32_t>(video_context->height) } }));
-        copy_yuv_data_from_frame(frame, data.data(), frame->width, frame->height, false);
+        if (const AVFrame *const picture = hardware.read_back(frame))
+            copy_yuv_data_from_frame(picture, data.data(), picture->width, picture->height, false);
 
         break;
     }

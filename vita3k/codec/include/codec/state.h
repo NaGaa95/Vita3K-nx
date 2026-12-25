@@ -22,6 +22,7 @@
 #include <queue>
 #include <string>
 
+struct AVBufferRef;
 struct AVFrame;
 struct AVPacket;
 struct AVCodecContext;
@@ -84,6 +85,24 @@ struct DecoderState {
     virtual ~DecoderState();
 };
 
+// The video decoder of the Switch 1. Its pictures are read back as NV12.
+class HardwareVideo {
+public:
+    HardwareVideo() = default;
+    HardwareVideo(const HardwareVideo &) = delete;
+    HardwareVideo &operator=(const HardwareVideo &) = delete;
+    ~HardwareVideo();
+
+    // Before avcodec_open2. FFmpeg still decodes what the hardware does not support.
+    void attach(AVCodecContext *context);
+    // The picture in memory: the same one if it was decoded in software, nullptr if it could not be read
+    const AVFrame *read_back(const AVFrame *picture);
+
+private:
+    AVBufferRef *device{};
+    AVFrame *copy{};
+};
+
 struct H264Output {
     uint8_t *data;
     int width;
@@ -106,7 +125,7 @@ enum class H264Result { NoPicture,
 
 class H264DecoderState {
 public:
-    H264DecoderState(uint32_t width, uint32_t height);
+    H264DecoderState(uint32_t width, uint32_t height, bool use_hardware);
     ~H264DecoderState();
     bool initialized() const;
     static uint32_t buffer_size(DecoderSize size);
@@ -123,6 +142,7 @@ private:
     AVFrame *frame{};
     AVFrame *scaled{};
     SwsContext *scaler{};
+    HardwareVideo hardware;
     bool started = false;
     bool draining = false;
     bool has_sei_clock = false;
@@ -276,6 +296,8 @@ struct PlayerState {
     AVFormatContext *format{};
     AVCodecContext *video_context{};
     AVCodecContext *audio_context{};
+    HardwareVideo hardware;
+    bool use_hardware = false;
     int32_t video_stream_id = -1;
     int32_t audio_stream_id = -1;
 
@@ -312,6 +334,6 @@ struct PlayerState {
 void convert_rgb_to_yuv(const uint8_t *rgba, uint8_t *yuv, uint32_t width, uint32_t height, const DecoderColorSpace color_space, bool is_bgra, int32_t in_pitch);
 void convert_yuv_to_rgb(const uint8_t *yuv, uint8_t *rgba, uint32_t frame_width, const DecoderColorSpace color_space, bool is_bgra, MJpegPitch pitch[4]);
 int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint32_t height, uint32_t max_size, const DecoderColorSpace color_space, int32_t compress_ratio);
-void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3);
+void copy_yuv_data_from_frame(const AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3);
 void calculate_pitch_info(uint32_t width, uint32_t height, int downscale_ratio, DecoderColorSpace color_space, bool use_standard_decoder, MJpegPitch output_pitch[4]);
 std::string codec_error_name(int error);

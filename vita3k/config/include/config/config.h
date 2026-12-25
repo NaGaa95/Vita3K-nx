@@ -188,6 +188,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "switch-handheld-gpu-boost", true, switch_handheld_gpu_boost)                            \
     code(bool, "switch-fast-imports", true, switch_fast_imports)                                        \
     code(bool, "switch-low-latency", false, switch_low_latency)                                         \
+    code(bool, "switch-hardware-video", false, switch_hardware_video)                                   \
     code(bool, "switch-buffer-protection", true, switch_buffer_protection)                              \
     code(bool, "switch-texture-protection", true, switch_texture_protection)                            \
     code(bool, "switch-batched-clean", true, switch_batched_clean)                                      \

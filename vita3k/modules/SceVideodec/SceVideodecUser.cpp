@@ -173,7 +173,7 @@ EXPORT(int, sceAvcdecCreateDecoder, uint32_t codec_type, SceAvcdecCtrl *decoder,
     const auto state = emuenv.kernel.obj_store.get<VideodecState>();
     std::lock_guard<std::mutex> lock(state->mutex);
 
-    auto codec = std::make_shared<H264DecoderState>(query->horizontal, query->vertical);
+    auto codec = std::make_shared<H264DecoderState>(query->horizontal, query->vertical, emuenv.cfg.switch_hardware_video);
     if (!codec->initialized())
         return RET_ERROR(SCE_AVCDEC_ERROR_INITIALIZE);
     decoder->handle = emuenv.kernel.get_next_uid();

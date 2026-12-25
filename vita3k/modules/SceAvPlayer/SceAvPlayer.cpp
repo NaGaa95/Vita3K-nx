@@ -454,6 +454,7 @@ EXPORT(SceUID, sceAvPlayerInit, SceAvPlayerInfo *info) {
     PlayerPtr player = std::make_shared<PlayerInfoState>();
     state->players[player_handle] = player;
 
+    player->player.use_hardware = emuenv.cfg.switch_hardware_video;
     player->last_frame_time = current_time();
     player->memory_allocator = info->memory_allocator;
     player->file_manager = info->file_manager;
