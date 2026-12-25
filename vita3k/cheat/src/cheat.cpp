@@ -716,8 +716,8 @@ bool save(CheatState &state, const fs::path &cheats_dir) {
         const fs::path copy = cheats_dir / state.file.path.filename();
         std::error_code error;
         if (!fs::equivalent(copy, state.file.path, error)) {
-            if (!fs::copy_file(state.file.path, copy, fs::copy_options::overwrite_existing, error)) {
-                LOG_ERROR("Failed to copy cheat file {} to {}: {}", state.file.path, copy, error.message());
+            if (!fs_utils::copy_file(state.file.path, copy)) {
+                LOG_ERROR("Failed to copy cheat file {} to {}", state.file.path, copy);
                 return false;
             }
             state.file.path = copy;
