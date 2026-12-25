@@ -18,6 +18,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -27,6 +29,7 @@ struct AVFrame;
 struct AVPacket;
 struct AVCodecContext;
 struct AVFormatContext;
+struct AVStream;
 struct AVCodecParserContext;
 struct AVCodec;
 struct SwrContext;
@@ -101,6 +104,27 @@ public:
 private:
     AVBufferRef *device{};
     AVFrame *copy{};
+};
+
+// The video decoder of the Switch 2. It keeps ten pictures or more until it gets more of the video or its end,
+// so it can only play a video that is read ahead.
+class HardwareVideoStream {
+public:
+    HardwareVideoStream();
+    ~HardwareVideoStream();
+
+    // False if the console does not decode this video
+    bool open(const AVStream *stream);
+    void close();
+    bool is_open() const { return session != nullptr; }
+
+    // The next picture, as NV12, valid until the next call. AVERROR_EOF after the last one.
+    // next_packet gives the packets of the video, then nullptr.
+    int receive(AVFrame *picture, const std::function<AVPacket *()> &next_packet);
+
+private:
+    struct Session;
+    std::unique_ptr<Session> session;
 };
 
 struct H264Output {
@@ -297,6 +321,7 @@ struct PlayerState {
     AVCodecContext *video_context{};
     AVCodecContext *audio_context{};
     HardwareVideo hardware;
+    HardwareVideoStream hardware_stream;
     bool use_hardware = false;
     int32_t video_stream_id = -1;
     int32_t audio_stream_id = -1;
@@ -321,6 +346,7 @@ struct PlayerState {
     void free_video();
     void switch_video(const std::string &path);
 
+    AVPacket *read_packet(int32_t stream_id);
     bool next_packet(int32_t stream_id);
 
     std::vector<int16_t> receive_audio();

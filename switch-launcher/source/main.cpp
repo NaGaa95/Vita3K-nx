@@ -475,9 +475,7 @@ static const Opt S_emulation[] = {
   O_CHOICE("Modules mode",      "modules-mode",  C_modules, "0"),
   O_MULTIG("Manual module list", "lle-modules",  "", "modules-mode", "0"),
   O_CHOICE("CPU optimisations", "cpu-opt",       C_bool,    "true"),
-#ifndef __SWITCH2__
   O_CHOICE("Hardware video decoding", "switch-hardware-video", C_bool, "false"),
-#endif
   O_CHOICE("Accurate thread scheduling", "accurate-thread-scheduling", C_bool, "false"),
   O_STATUS("Allowed CPU cores", "cpu-cores"),
   O_RANGE("File loading delay (ms)", "file-loading-delay", 0, 30, 1, "0"),
@@ -2638,7 +2636,9 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"modules-mode","Compatibility","Controls whether Vita system modules are loaded automatically or from a manual list. Automatic is recommended for most games."},
   {"lle-modules","Compatibility","Chooses which decrypted firmware modules are loaded natively instead of being emulated. It needs Modules mode set to something other than Automatic, and installed firmware. Picking nothing in Manual mode loads no modules at all, which is usually worse than Automatic."},
   {"cpu-opt","Performance","Enables Vita3K CPU optimisations. Disable only when diagnosing a title-specific CPU emulation problem."},
-#ifndef __SWITCH2__
+#ifdef __SWITCH2__
+  {"switch-hardware-video","Performance","Decodes videos with the console's video decoder and leaves the CPU to the game. It works for games that use the Vita's own video player. Turn it off if a video stops or shows wrong pictures."},
+#else
   {"switch-hardware-video","Performance","Decodes the videos of games with the console's video decoder and leaves the CPU to the game. Turn it off if a video stops or shows wrong pictures."},
 #endif
   {"accurate-thread-scheduling","Compatibility","Runs the game's threads the way a PS Vita schedules them: threads left at the default CPU affinity take turns by priority instead of all running at once. Fixes games that freeze or misbehave from threads running out of order; slower, so leave it off unless a game needs it."},

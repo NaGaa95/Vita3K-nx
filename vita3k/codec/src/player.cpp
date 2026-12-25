@@ -67,6 +67,8 @@ void PlayerState::pop_video() {
 }
 
 void PlayerState::free_video() {
+    hardware_stream.close();
+
     if (video_context)
         avcodec_free_context(&video_context);
 
@@ -122,7 +124,7 @@ void PlayerState::switch_video(const std::string &path) {
         const AVCodec *video_codec = avcodec_find_decoder(video_stream->codecpar->codec_id);
         video_context = avcodec_alloc_context3(video_codec);
         avcodec_parameters_to_context(video_context, video_stream->codecpar);
-        if (use_hardware)
+        if (use_hardware && !hardware_stream.open(video_stream))
             hardware.attach(video_context);
         avcodec_open2(video_context, video_codec, nullptr);
     }
@@ -136,7 +138,7 @@ void PlayerState::switch_video(const std::string &path) {
     }
 }
 
-bool PlayerState::next_packet(int32_t stream_id) {
+AVPacket *PlayerState::read_packet(int32_t stream_id) {
     std::queue<AVPacket *> &this_queue = stream_id == video_stream_id ? video_packets : audio_packets;
     std::queue<AVPacket *> &other_queue = stream_id != video_stream_id ? video_packets : audio_packets;
 
@@ -144,24 +146,14 @@ bool PlayerState::next_packet(int32_t stream_id) {
         if (!this_queue.empty()) {
             AVPacket *this_packet = this_queue.front();
             this_queue.pop();
-
-            if (stream_id == video_stream_id) {
-                int err = avcodec_send_packet(video_context, this_packet);
-                assert(err == 0);
-            }
-
-            if (stream_id == audio_stream_id) {
-                int err = avcodec_send_packet(audio_context, this_packet);
-                assert(err == 0);
-            }
-
-            av_packet_free(&this_packet);
-            return true;
+            return this_packet;
         }
 
         AVPacket *packet = av_packet_alloc();
-        if (av_read_frame(format, packet) != 0)
-            return false;
+        if (av_read_frame(format, packet) != 0) {
+            av_packet_free(&packet);
+            return nullptr;
+        }
 
         if (packet->stream_index == stream_id) {
             this_queue.push(packet);
@@ -169,6 +161,25 @@ bool PlayerState::next_packet(int32_t stream_id) {
             other_queue.push(packet);
         }
     }
+}
+
+bool PlayerState::next_packet(int32_t stream_id) {
+    AVPacket *packet = read_packet(stream_id);
+    if (!packet)
+        return false;
+
+    if (stream_id == video_stream_id) {
+        int err = avcodec_send_packet(video_context, packet);
+        assert(err == 0);
+    }
+
+    if (stream_id == audio_stream_id) {
+        int err = avcodec_send_packet(audio_context, packet);
+        assert(err == 0);
+    }
+
+    av_packet_free(&packet);
+    return true;
 }
 
 std::vector<int16_t> PlayerState::receive_audio() {
@@ -234,7 +245,9 @@ std::vector<uint8_t> PlayerState::receive_video() {
     AVFrame *frame = av_frame_alloc();
     std::vector<uint8_t> data;
     while (true) {
-        int error = avcodec_receive_frame(video_context, frame);
+        int error = hardware_stream.is_open()
+            ? hardware_stream.receive(frame, [this] { return read_packet(video_stream_id); })
+            : avcodec_receive_frame(video_context, frame);
 
         if (error == AVERROR(EAGAIN) && next_packet(video_stream_id))
             continue;
