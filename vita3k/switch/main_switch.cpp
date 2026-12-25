@@ -1996,6 +1996,31 @@ static void hide_switch_quick_menu(app::AppSessionController &controller,
         emuenv->renderer->async_flip_requested.store(true, std::memory_order_release);
 }
 
+#ifndef __SWITCH2__
+// The system runs the GPU at 307.2 MHz handheld, unless a game asks for the 460.8 MHz it also has for them
+class HandheldGpuBoost {
+public:
+    explicit HandheldGpuBoost(bool enabled) {
+        constexpr u32 GPU_460_MHZ = 0x92220007; // and 1020 MHz for the CPU, 1600 MHz for the memory
+        m_active = enabled
+            && R_SUCCEEDED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &m_previous))
+            && R_SUCCEEDED(apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, GPU_460_MHZ));
+        if (m_active)
+            LOG_INFO("Handheld GPU clock: 460.8 MHz");
+    }
+    ~HandheldGpuBoost() {
+        if (m_active)
+            apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, m_previous);
+    }
+    HandheldGpuBoost(const HandheldGpuBoost &) = delete;
+    HandheldGpuBoost &operator=(const HandheldGpuBoost &) = delete;
+
+private:
+    u32 m_previous = 0;
+    bool m_active = false;
+};
+#endif
+
 // Per-game boot + event loop. Mirrors main_android.cpp's SDL_main body without
 // the JNI/IME plumbing.
 SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
@@ -2102,6 +2127,9 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             return result;
         }
 
+#ifndef __SWITCH2__
+        const HandheldGpuBoost handheld_gpu_boost(emuenv->cfg.switch_handheld_gpu_boost);
+#endif
         if (!session_controller->initialize_runtime()) {
             LOG_ERROR("Failed late initialisation.");
             cleanup_launch(app::AppSessionStopReason::LaunchFailure);
