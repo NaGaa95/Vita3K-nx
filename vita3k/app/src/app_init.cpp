@@ -577,6 +577,8 @@ void shutdown_app_runtime(EmuEnvState &state) {
 
     // trophy (maybe namespace this?)
     deinit(state.np);
+    // the game can end and start the trophy library as often as it likes, these stay for the whole session
+    state.np.trophy_state.clear_trophy_unlock_callbacks();
 
     state.http.deinit();
 

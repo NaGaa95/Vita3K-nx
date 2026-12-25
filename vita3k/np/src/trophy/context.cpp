@@ -442,9 +442,11 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
             context.comm_id = *custom_comm;
             context.trophy_file_stream = trophy_file;
             context.trophy_progress_output_file_path = trophy_progress_save_file;
+            context.trophy_detail_xml.clear();
             context.valid = true;
 
             new_context = &context;
+            break;
         }
     }
 
@@ -475,7 +477,7 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
 }
 
 np::trophy::Context *get_trophy_context(NpTrophyState &state, const np::trophy::ContextHandle handle) {
-    if (handle < 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
+    if (handle <= 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
         return nullptr;
     }
 
@@ -483,7 +485,7 @@ np::trophy::Context *get_trophy_context(NpTrophyState &state, const np::trophy::
 }
 
 bool destroy_trophy_context(NpTrophyState &state, const np::trophy::ContextHandle handle) {
-    if (handle < 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
+    if (handle <= 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
         return false;
     }
 

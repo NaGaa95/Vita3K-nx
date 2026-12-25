@@ -22,6 +22,7 @@
 
 #include <mem/util.h> // Address.
 
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -52,7 +53,8 @@ struct NpTrophyState {
     bool inited = false;
     std::mutex access_mutex;
 
-    std::vector<np::trophy::Context> contexts;
+    // the functions of a context that read its file point to it, so it must stay where it is
+    std::deque<np::trophy::Context> contexts;
     std::mutex callback_mutex;
     std::vector<NpTrophyUnlockCallback> trophy_unlock_callbacks;
 
