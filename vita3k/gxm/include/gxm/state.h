@@ -121,6 +121,8 @@ struct GxmState {
     // The ones of a heap in order of base. Mappings of a heap that have a size never overlap, and
     // those of size 0 stack at one base before the one with a size.
     std::vector<MemoryMapInfo> memory_mapped_regions;
+    // The one that held the last uniform buffer of an unknown size
+    size_t last_buffer_region = 0;
     Ptr<uint32_t> notification_region;
     // Set by sceGxmInitialize and cleared by sceGxmTerminate
     bool initialized = false;

@@ -533,6 +533,10 @@ std::pair<Address, Address> store_skipped_surfaces(State &state, MemState &mem, 
 }
 
 bool may_have_unfinished_writes(const State &state) {
+    // A backend that can't see what the CPU reads stores the surface of every scene, and waiting for those would stop the
+    // GPU for each draw that reads near one
+    if (!state.tracks_surfaces)
+        return state.completions.has_transfer();
     return state.can_protect_memory || state.completions.has_writes();
 }
 
@@ -541,8 +545,6 @@ void finish_writes_to(State &state, MemState &mem, Address begin, Address end) {
         return;
 
     const auto [stored_begin, stored_end] = store_skipped_surfaces(state, mem, begin, end);
-    // A backend that can't see what the CPU reads stores the surface of every scene, and waiting for those would stop the
-    // GPU for each draw that reads near one
     const bool transfers_only = !state.tracks_surfaces;
     const std::optional<uint32_t> position = state.completions.find_write_to(stored_begin, stored_end, transfers_only);
     if (!position)

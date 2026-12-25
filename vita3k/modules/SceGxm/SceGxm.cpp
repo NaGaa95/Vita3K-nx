@@ -2991,10 +2991,15 @@ static void gxmSetUniformBuffers(renderer::State &state, GxmState &gxm, SceGxmCo
         // The bytes left in the mapped region that holds the buffer
         uint32_t region_left = UINT32_MAX;
         if (sizes.at(i) == SCE_GXM_MAX_UB_IN_FLOAT_UNIT) {
-            // Bound the size by the mapping that holds the address
+            // Bound the size by the mapping that holds the address, mostly the one of the last draw
             const std::lock_guard<std::mutex> guard(gxm.gpu_mem_blocks_mutex);
-            const auto region = std::ranges::find_if(gxm.memory_mapped_regions, [&](const MemoryMapInfo &mapped) { return mapped.heap == GpuHeap::Memory && address - mapped.base < mapped.size; });
-            if (region != gxm.memory_mapped_regions.end()) {
+            const auto &regions = gxm.memory_mapped_regions;
+            const auto holds_buffer = [&](const MemoryMapInfo &mapped) { return mapped.heap == GpuHeap::Memory && address - mapped.base < mapped.size; };
+            auto region = regions.begin() + std::min(gxm.last_buffer_region, regions.size());
+            if (region == regions.end() || !holds_buffer(*region))
+                region = std::ranges::find_if(regions, holds_buffer);
+            if (region != regions.end()) {
+                gxm.last_buffer_region = region - regions.begin();
                 region_left = region->size - (address - region->base);
                 bytes_to_copy = std::min(region_left, bytes_to_copy);
             }

@@ -122,9 +122,12 @@ public:
     bool has_writes() const {
         return pending_writes.load(std::memory_order_acquire) != 0;
     }
+    // The same for transfers only
+    bool has_transfer() const {
+        return pending_transfers.load(std::memory_order_acquire) != 0;
+    }
     // Whether queued work writes guest memory between begin and end
     bool overlaps(Address begin, Address end);
-    bool has_transfer();
     // The position after the last queued work, or transfer, that writes guest memory between begin and end, see finish()
     std::optional<uint32_t> find_write_to(Address begin, Address end, bool transfers_only = false);
     // Whether a signal of the sync object is queued
@@ -166,8 +169,17 @@ private:
     // How many works were queued and done, they wrap around
     uint32_t pushed_count = 0;
     uint32_t popped_count = 0;
-    // The queued works that write guest memory
+    // The queued works that write guest memory. Draws look for one there, so they are apart from the others.
+    struct Write {
+        Address begin;
+        Address end;
+        // pushed_count with this work
+        uint32_t position;
+        bool is_transfer;
+    };
+    std::deque<Write> writes;
     std::atomic<uint32_t> pending_writes{ 0 };
+    std::atomic<uint32_t> pending_transfers{ 0 };
     bool stopping = false;
     std::thread thread;
 };

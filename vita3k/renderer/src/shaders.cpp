@@ -34,6 +34,7 @@
 #include <util/switch_storage.h>
 #include <util/switch_thread.h>
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -58,18 +59,32 @@
 
 namespace renderer {
 
-// What the translation of a program depends on in the format of a texture
+// The keys of all base formats (bits 24 to 28 and 31) and swizzles (bits 12 to 14)
+static const auto TEXTURE_KEYS = []() {
+    const auto make_key = [](SceGxmTextureFormat format) -> uint8_t {
+        return static_cast<uint8_t>(shader::get_texture_component_type(format)) << 3 | shader::get_texture_component_count(format);
+    };
+    std::array<uint8_t, 512> keys;
+    for (uint32_t i = 0; i < keys.size(); i++) {
+        const auto format = static_cast<SceGxmTextureFormat>((i >> 8) << 31 | (i >> 3 & 0x1F) << 24 | (i & 7) << 12);
+        keys[i] = make_key(format) ^ make_key(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    }
+    return keys;
+}();
+
+// What the translation of a program depends on in the format of a texture, 0 for four 8 bit components, which most have.
+// Every lookup of a pipeline needs it for each texture.
 static uint8_t get_texture_key(SceGxmTextureFormat format) {
-    return static_cast<uint8_t>(shader::get_texture_component_type(format)) << 3 | shader::get_texture_component_count(format);
+    const uint32_t bits = format;
+    return TEXTURE_KEYS[(bits >> 31) << 8 | (bits >> 24 & 0x1F) << 3 | (bits >> 12 & 7)];
 }
 
-// The hash of the shader translated from a program for its textures. Each texture changes a byte of its own,
-// and one with four 8 bit components, which most have, changes nothing.
+// The hash of the shader translated from a program for its textures. Each texture changes a byte of its own.
 static Sha256Hash get_shader_hash(const Sha256Hash &program_hash, const SceGxmTextureFormat *textures, const TextureInfo &textures_used) {
     Sha256Hash hash = program_hash;
     for (uint32_t used = static_cast<uint32_t>(textures_used.to_ulong()); used != 0; used &= used - 1) {
         const int i = std::countr_zero(used);
-        hash[i] ^= get_texture_key(textures[i]) ^ get_texture_key(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+        hash[i] ^= get_texture_key(textures[i]);
     }
     return hash;
 }

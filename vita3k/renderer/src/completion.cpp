@@ -94,20 +94,24 @@ static void run_color_store(State &state, MemState &mem, ColorStore &store) {
         state.cpu_read_watch.watch(state, mem, surface);
 }
 
-static bool writes_memory(const CompletionWork &work) {
-    if (const auto *host_work = std::get_if<HostWork>(&work))
-        return host_work->begin < host_work->end;
-    return std::holds_alternative<ColorStore>(work);
-}
-
 void CompletionQueue::push(CompletionWork &&work) {
+    Write write{};
+    if (const auto *store = std::get_if<ColorStore>(&work))
+        write = { store->surface.address, store->surface.end() };
+    else if (const auto *host_work = std::get_if<HostWork>(&work))
+        write = { host_work->begin, host_work->end, 0, host_work->is_transfer };
+
     bool wake;
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        if (writes_memory(work))
-            pending_writes.fetch_add(1, std::memory_order_release);
         queue.push_back(std::move(work));
-        pushed_count++;
+        write.position = ++pushed_count;
+        if (write.is_transfer || write.begin < write.end) {
+            writes.push_back(write);
+            pending_writes.fetch_add(1, std::memory_order_release);
+            if (write.is_transfer)
+                pending_transfers.fetch_add(1, std::memory_order_release);
+        }
         wake = thread_waits;
     }
     if (wake)
@@ -119,32 +123,15 @@ bool CompletionQueue::empty() {
     return queue.empty();
 }
 
-static bool writes_to(const CompletionWork &work, Address begin, Address end, bool transfers_only = false) {
-    if (const auto *store = std::get_if<ColorStore>(&work))
-        return !transfers_only && store->surface.address < end && begin < store->surface.end();
-    if (const auto *host_work = std::get_if<HostWork>(&work))
-        return (host_work->is_transfer || !transfers_only) && host_work->begin < end && begin < host_work->end;
-    return false;
-}
-
 bool CompletionQueue::overlaps(Address begin, Address end) {
     return find_write_to(begin, end).has_value();
 }
 
-bool CompletionQueue::has_transfer() {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return std::ranges::any_of(queue, [](const CompletionWork &work) {
-        const auto *host_work = std::get_if<HostWork>(&work);
-        return host_work && host_work->is_transfer;
-    });
-}
-
 std::optional<uint32_t> CompletionQueue::find_write_to(Address begin, Address end, bool transfers_only) {
     const std::lock_guard<std::mutex> lock(mutex);
-    uint32_t position = pushed_count;
-    for (auto work = queue.rbegin(); work != queue.rend(); ++work, --position) {
-        if (writes_to(*work, begin, end, transfers_only))
-            return position;
+    for (auto write = writes.rbegin(); write != writes.rend(); ++write) {
+        if ((write->is_transfer || !transfers_only) && write->begin < end && begin < write->end)
+            return write->position;
     }
     return std::nullopt;
 }
@@ -220,8 +207,12 @@ bool CompletionQueue::run_front(State &state, MemState &mem, bool wait, bool ski
         finished = std::move(queue.front());
         queue.pop_front();
         popped_count++;
-        if (writes_memory(finished))
+        if (!writes.empty() && writes.front().position == popped_count) {
+            if (writes.front().is_transfer)
+                pending_transfers.fetch_sub(1, std::memory_order_release);
+            writes.pop_front();
             pending_writes.fetch_sub(1, std::memory_order_release);
+        }
         wake = finish_waits != 0;
     }
     if (wake)
@@ -302,7 +293,9 @@ void CompletionQueue::stop(State &state) {
     {
         const std::lock_guard<std::mutex> lock(mutex);
         queue.clear();
+        writes.clear();
         pending_writes = 0;
+        pending_transfers = 0;
         // Older positions stay done
         popped_count = pushed_count;
     }
