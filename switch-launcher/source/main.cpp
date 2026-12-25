@@ -2506,6 +2506,9 @@ static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"spirv-shader") &&
      strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Zink") &&
      strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"OpenGL")) return false;
+  // Vulkan picks how it presents by itself
+  if(o.key && !strcmp(o.key,"v-sync") &&
+     !strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Vulkan")) return false;
   if(o.type!=OT_STATUS && isUnavailableVulkanOption(o)) return false;
   if(o.type!=OT_STATUS && o.key && !strncmp(o.key,"switch-lsfg-",12) &&
      !lsfgDllInstalled()) return false;

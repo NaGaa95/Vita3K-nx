@@ -560,6 +560,7 @@ struct VirtualMouseState {
     float y = 0.5f;
     bool pressed = false;
     bool was_pressed = false;
+    u64 last_poll_tick = 0;
     std::shared_ptr<VirtualMouseCursor> cursor;
 #ifdef __SWITCH2__
     // Mouse mode (Switch 2): both detached Joy-Cons as a pointer (HID Nmouse).
@@ -831,6 +832,7 @@ struct SwitchSixAxis {
     bool configured = false;
     u32 configured_style = 0;
     u32 configured_attributes = 0;
+    u64 last_sample = 0;
 
     void acquire(const u32 style, const u32 attributes) {
         add(0, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
@@ -923,6 +925,9 @@ struct SwitchSixAxis {
             emuenv.ctrl.has_motion_support = false;
             return;
         }
+        // The sensor has a new sample every 5 ms
+        if (std::exchange(last_sample, sensor.sampling_number) == sensor.sampling_number)
+            return;
 
         send(emuenv, handle_index == 0, sensor.acceleration, sensor.angular_velocity);
     }
@@ -959,10 +964,18 @@ struct SwitchControllerFrame {
     bool connected = false;
 };
 
+static bool is_menu_chord(const SwitchControllerFrame &frame) {
+    return frame.connected
+        && (frame.held & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R)
+        && (frame.down & HidNpadButton_Plus);
+}
+
 struct SwitchControllerStatus {
     bool initialized = false;
     bool connected = false;
     u32 style = 0;
+    // Pressed for the quick menu or the keyboard and still held, so the game must not get them
+    u64 swallowed = 0;
 };
 
 // Buttons the pointer claims while it is on. The Vita has no mouse, so a game
@@ -1037,8 +1050,10 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         emuenv.touch.button_touch_held.store(0, std::memory_order_relaxed);
         if (!frame.connected)
             emuenv.ctrl.has_motion_support = false;
+        status.swallowed = frame.held;
         return frame;
     }
+    status.swallowed &= frame.held;
 
 #ifdef __SWITCH2__
     // (the guest's sensor drives the Vita's motion while it has one)
@@ -1058,6 +1073,7 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
     if (guest_only)
         held = guest_held;
 #endif
+    held &= ~status.swallowed;
 
 #ifdef __SWITCH2__
     if (vmouse.enabled && vmouse.mouse_mode) {
@@ -1072,6 +1088,8 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         // Full deflection crosses the screen in about a second and a half, which
         // is quick enough to be useful and slow enough to hit a menu entry.
         constexpr float pointer_speed = 0.7f;
+        const u64 now = armGetSystemTick();
+        const float seconds = std::min(static_cast<float>(armTicksToNs(now - std::exchange(vmouse.last_poll_tick, now))) / 1e9f, 0.05f);
         constexpr float pointer_deadzone = 0.15f;
         const HidAnalogStickState stick = padGetStickPos(&pad, 0);
         float sx = static_cast<float>(stick.x) / 32767.0f;
@@ -1080,7 +1098,7 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         if (magnitude > pointer_deadzone) {
             // Rescale past the deadzone so the first movement is not a jump.
             const float scale = (magnitude - pointer_deadzone) / (1.0f - pointer_deadzone) / magnitude;
-            const float step = pointer_speed / 60.0f;
+            const float step = pointer_speed * seconds;
             vmouse.x = std::clamp(vmouse.x + sx * scale * step, 0.0f, 1.0f);
             // The stick's Y grows upwards, the screen's downwards.
             vmouse.y = std::clamp(vmouse.y - sy * scale * step, 0.0f, 1.0f);
@@ -1557,6 +1575,9 @@ static std::vector<int> shown_live_settings(const EmuEnvState &emuenv) {
         if (setting == LIVE_FSR_SHARPNESS && cc.screen_filter != "FSR")
             continue;
         if ((setting == LIVE_PERF_DETAIL || setting == LIVE_PERF_POSITION) && !emuenv.cfg.performance_overlay)
+            continue;
+        // The Vulkan renderer picks how it presents by itself
+        if (setting == LIVE_VSYNC && emuenv.backend_renderer == renderer::Backend::Vulkan)
             continue;
         shown.push_back(setting);
     }
@@ -2178,6 +2199,21 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
         uint64_t last_loop_tick = switch_guest_clock();
         bool session_was_paused = false;
 
+        // The buttons that went down since the loop last looked at them
+        u64 buttons_down = 0;
+        // The minimal SDL3 Switch backend doesn't expose either device.
+        const auto poll_controller = [&] {
+            const bool input_intercepted = quick_menu_open || session_controller->is_paused();
+            const SwitchControllerFrame frame = switch_poll_controller(
+                *emuenv, pad, six_axis, controller_status, input_intercepted, virtual_mouse);
+            buttons_down |= frame.down;
+            return frame;
+        };
+        const auto poll_touch = [&] {
+            switch_poll_touch(*emuenv, touch_tracker,
+                !quick_menu_open && !session_controller->is_paused(), virtual_mouse);
+        };
+
         while (running) {
             if (!appletMainLoop()) {
                 // appletMainLoop() returns false as soon as Horizon requests
@@ -2279,19 +2315,15 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 session_controller->set_pause_reason(app::AppSessionPauseReason::User, true);
                 clear_switch_controller_input(*emuenv);
                 ime::process_pending_request(*emuenv);
+                // The next poll keeps the ones that are held
+                controller_status.swallowed = ~u64{ 0 };
                 session_controller->set_pause_reason(app::AppSessionPauseReason::User, false);
                 lifecycle.focus_state.store(static_cast<int>(appletGetFocusState()), std::memory_order_release);
             }
 
-            // The minimal SDL3 Switch backend doesn't expose either device.
-            const bool input_intercepted = quick_menu_open || session_controller->is_paused();
-            const SwitchControllerFrame controller = switch_poll_controller(
-                *emuenv, pad, six_axis, controller_status, input_intercepted, virtual_mouse);
-
-            const bool menu_chord = controller.connected
-                && (controller.held & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R)
-                && (controller.down & HidNpadButton_Plus);
-            if (menu_chord) {
+            SwitchControllerFrame controller = poll_controller();
+            controller.down = std::exchange(buttons_down, 0);
+            if (is_menu_chord(controller)) {
                 if (quick_menu_open) {
                     hide_switch_quick_menu(*session_controller, quick_menu_overlay);
                     quick_menu_overlay.reset();
@@ -2599,8 +2631,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                     menu_repeat_frames = 0;
             }
 
-            switch_poll_touch(*emuenv, touch_tracker,
-                !quick_menu_open && !session_controller->is_paused(), virtual_mouse);
+            poll_touch();
 
             if (!pending_launch_request) {
                 if (auto request = emuenv->take_app_launch_request()) {
@@ -2614,8 +2645,17 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             if (!session_controller->is_running())
                 running = false;
 
-            if (running)
-                SDL_Delay(16);
+            // The game gets the pad and the touch screen as they were at most 4 ms ago, the rest of the loop runs
+            // every 16 ms. The menu opens at once, before the game reads the buttons for it.
+            for (int polls = 3; running; polls--) {
+                SDL_Delay(4);
+                if (polls == 0)
+                    break;
+                const bool menu_chord = is_menu_chord(poll_controller());
+                poll_touch();
+                if (menu_chord)
+                    break;
+            }
         }
 
         LOG_INFO("Shutting down game");

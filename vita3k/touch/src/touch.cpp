@@ -444,9 +444,9 @@ int handle_touch_event(TouchState &state, SDL_TouchFingerEvent &finger) {
     case SDL_EVENT_FINGER_MOTION: {
         for (int i = 0; i < state.finger_count; i++) {
             if (finger.fingerID == state.finger_buffer[i].fingerID) {
-                SDL_TouchID touch_id = state.finger_buffer[i].touchID;
+                // The panel can be sampled meanwhile, and must not see another id
+                finger.touchID = state.finger_buffer[i].touchID;
                 state.finger_buffer[i] = finger;
-                state.finger_buffer[i].touchID = touch_id;
             }
         }
         break;
