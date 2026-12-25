@@ -1,16 +1,16 @@
 diff --git a/externals/oaknut/include/oaknut/code_block.hpp b/externals/oaknut/include/oaknut/code_block.hpp
-index bfa87d96..6fdf1d25 100644
+index bfa87d96..b169828b 100644
 --- a/externals/oaknut/include/oaknut/code_block.hpp
 +++ b/externals/oaknut/include/oaknut/code_block.hpp
-@@ -17,10 +17,263 @@
+@@ -17,10 +17,297 @@
  #    include <pthread.h>
  #    include <sys/mman.h>
  #    include <unistd.h>
 +#elif defined(__SWITCH__)
 +// Horizon forbids RWX mappings. libnx's Jit object provides a writable alias
 +// (rw_addr) and a separate executable alias (rx_addr) of the same physical
-+// pages. Code is written through rw_addr and executed from rx_addr after the
-+// CodeMemory object has been transitioned to executable state.
++// pages. Code is written through rw_addr and executed from rx_addr once
++// invalidate() has flushed it.
 +#    include <switch.h>
 +// libnx defines function-like macros BIT()/BITL() that collide with oaknut's own
 +// BIT identifier (used throughout its instruction encoders). Drop them; oaknut
@@ -24,6 +24,7 @@ index bfa87d96..6fdf1d25 100644
 +#    include <chrono>
 +#    include <condition_variable>
 +#    include <iterator>
++#    include <malloc.h>
 +#    include <map>
 +#    include <memory>
 +#    include <mutex>
@@ -103,12 +104,51 @@ index bfa87d96..6fdf1d25 100644
 +    return kCodeSliceSize;
 +}
 +
++// jitCreate(), but the memory and both of its views start on 2 MiB, so that the
++// kernel can map them with large pages. jitClose() releases it.
++inline ::Result code_region_create_jit(::Jit* jit, std::size_t size) {
++    // svcCreateCodeMemory and svcControlCodeMemory
++    if (!envIsSyscallHinted(0x4B) || !envIsSyscallHinted(0x4C))
++        return jitCreate(jit, size);
++
++    constexpr std::size_t large_page_size = 0x200000;
++    *jit = {};
++    jit->type = JitType_CodeMemory;
++    jit->size = size;
++    jit->src_addr = memalign(large_page_size, size);
++    if (!jit->src_addr)
++        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
++
++    const auto map_view = [jit, size](void** view, CodeMapOperation operation, u32 permission) {
++        virtmemLock();
++        const auto found = reinterpret_cast<std::uintptr_t>(virtmemFindCodeMemory(size + large_page_size, 0x1000));
++        *view = reinterpret_cast<void*>((found + large_page_size - 1) & ~(large_page_size - 1));
++        const ::Result rc = svcControlCodeMemory(jit->handle, operation, *view, size, permission);
++        virtmemUnlock();
++        return rc;
++    };
++
++    ::Result rc = svcCreateCodeMemory(&jit->handle, jit->src_addr, size);
++    if (R_SUCCEEDED(rc)) {
++        rc = map_view(&jit->rw_addr, CodeMapOperation_MapOwner, Perm_Rw);
++        if (R_SUCCEEDED(rc)) {
++            rc = map_view(&jit->rx_addr, CodeMapOperation_MapSlave, Perm_Rx);
++            if (R_SUCCEEDED(rc))
++                return rc;
++            (void)svcControlCodeMemory(jit->handle, CodeMapOperation_UnmapOwner, jit->rw_addr, size, 0);
++        }
++        (void)svcCloseHandle(jit->handle);
++    }
++    free(jit->src_addr);
++    return rc;
++}
++
 +// Caller holds p.mtx. Adds one more code-memory region, or returns nullptr.
 +inline CodeRegion* code_pool_add_region(CodePool& p) {
 +    if (p.no_more_regions || p.regions.size() >= kMaxCodeRegions)
 +        return nullptr;
 +    auto r = std::make_unique<CodeRegion>();
-+    const ::Result rc = jitCreate(&r->jit, kCodeRegionSize);
++    const ::Result rc = code_region_create_jit(&r->jit, kCodeRegionSize);
 +    ::g_switch_last_jit_rc = static_cast<unsigned int>(rc);
 +    if (R_FAILED(rc)) {
 +        p.no_more_regions = true; // don't hammer Horizon on every alloc
@@ -124,14 +164,8 @@ index bfa87d96..6fdf1d25 100644
 +        p.no_more_regions = true;
 +        return nullptr;
 +    }
-+
-+    const ::Result executable_rc = jitTransitionToExecutable(&r->jit);
-+    ::g_switch_last_jit_rc = static_cast<unsigned int>(executable_rc);
-+    if (R_FAILED(executable_rc)) {
-+        (void)jitClose(&r->jit);
-+        p.no_more_regions = true;
-+        return nullptr;
-+    }
++    // No jitTransitionToExecutable(): it would only flush the whole region,
++    // where nothing is written yet
 +
 +    r->open = true;
 +    r->rw = static_cast<std::uint8_t*>(jitGetRwAddr(&r->jit));
@@ -266,7 +300,7 @@ index bfa87d96..6fdf1d25 100644
  namespace oaknut {
  
  class CodeBlock {
-@@ -40,6 +293,24 @@ public:
+@@ -40,6 +327,24 @@ public:
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_MPROTECT(PROT_READ | PROT_WRITE | PROT_EXEC), MAP_ANON | MAP_PRIVATE, -1, 0);
  #elif defined(__OpenBSD__)
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -291,7 +325,7 @@ index bfa87d96..6fdf1d25 100644
  #else
          m_memory = (std::uint32_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
  #endif
-@@ -55,6 +326,8 @@ public:
+@@ -55,6 +360,8 @@ public:
  
  #if defined(_WIN32)
          VirtualFree((void*)m_memory, 0, MEM_RELEASE);
@@ -300,7 +334,7 @@ index bfa87d96..6fdf1d25 100644
  #else
          munmap(m_memory, m_size);
  #endif
-@@ -70,12 +343,32 @@ public:
+@@ -70,12 +377,32 @@ public:
          return m_memory;
      }
  
@@ -333,7 +367,7 @@ index bfa87d96..6fdf1d25 100644
  #endif
      }
  
-@@ -85,15 +378,54 @@ public:
+@@ -85,15 +412,54 @@ public:
          pthread_jit_write_protect_np(0);
  #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
          mprotect(m_memory, m_size, PROT_READ | PROT_WRITE);
@@ -388,7 +422,7 @@ index bfa87d96..6fdf1d25 100644
  #else
          static std::size_t icache_line_size = 0x10000, dcache_line_size = 0x10000;
  
-@@ -138,6 +470,10 @@ public:
+@@ -138,6 +504,10 @@ public:
  protected:
      std::uint32_t* m_memory;
      std::size_t m_size = 0;
@@ -421,7 +455,7 @@ index 6f0813ca..81768110 100644
      endif()
  
 diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
-index bbdf925f..4e57a4e7 100644
+index bbdf925f..3fcb49c5 100644
 --- a/src/dynarmic/backend/arm64/a32_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
 @@ -5,17 +5,25 @@
@@ -525,7 +559,17 @@ index bbdf925f..4e57a4e7 100644
          };
  
          code.align(8);
-@@ -414,11 +472,108 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+@@ -362,7 +420,8 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
++    // Nothing else has been written yet
++    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
+     ProtectCodeMemory();
+ }
+ 
+@@ -414,11 +473,108 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
      };
  }
  
@@ -938,10 +982,20 @@ index 00000000..145bab4f
 +    size_t chunk_used = chunk_size;
 +};
 diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
-index d4fe9a9c..de4e0616 100644
+index d4fe9a9c..85b1d2f9 100644
 --- a/src/dynarmic/backend/arm64/a64_address_space.cpp
 +++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
-@@ -590,10 +590,9 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
+@@ -538,7 +538,8 @@ void A64AddressSpace::EmitPrelude() {
+ 
+     prelude_info.end_of_prelude = code.offset();
+ 
+-    mem.invalidate_all();
++    // Nothing else has been written yet
++    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
+     ProtectCodeMemory();
+ }
+ 
+@@ -590,10 +591,9 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
      };
  }
  

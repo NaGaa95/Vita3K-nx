@@ -13,7 +13,7 @@
  #    include <chrono>
  #    include <condition_variable>
  #    include <iterator>
-@@ -77,8 +83,12 @@
+@@ -78,8 +84,12 @@
          // Jit is a libnx C object, so destroying the struct alone does not
          // release its source allocation or RW/RX aliases. This fallback also
          // covers shutdown paths that do not explicitly drain the shared pool.
@@ -27,12 +27,26 @@
      }
  };
  
-@@ -121,11 +131,17 @@
-     auto r = std::make_unique<CodeRegion>();
-     const ::Result rc = jitCreate(&r->jit, kCodeRegionSize);
-     ::g_switch_last_jit_rc = static_cast<unsigned int>(rc);
-     if (R_FAILED(rc)) {
-         p.no_more_regions = true; // don't hammer Horizon on every alloc
+@@ -118,6 +128,10 @@
+ // jitCreate(), but the memory and both of its views start on 2 MiB, so that the
+ // kernel can map them with large pages. jitClose() releases it.
+ inline ::Result code_region_create_jit(::Jit* jit, std::size_t size) {
++#if defined(__SWITCH2__)
++    // kaiHEN makes the views itself
++    return jitCreate(jit, size);
++#else
+     // svcCreateCodeMemory and svcControlCodeMemory
+     if (!envIsSyscallHinted(0x4B) || !envIsSyscallHinted(0x4C))
+         return jitCreate(jit, size);
+@@ -152,6 +166,7 @@
+     }
+     free(jit->src_addr);
+     return rc;
++#endif
+ }
+ 
+ // Caller holds p.mtx. Adds one more code-memory region, or returns nullptr.
+@@ -166,6 +181,12 @@
          return nullptr;
      }
  
@@ -45,15 +59,15 @@
      // The shared-pool implementation depends on CodeMemory's distinct RW and
      // RX aliases. The SetProcessMemoryPermission fallback exposes one mapping
      // whose permission must be toggled, so it cannot safely back concurrent
-@@ -143,6 +163,7 @@
-         p.no_more_regions = true;
-         return nullptr;
+@@ -177,6 +198,7 @@
      }
+     // No jitTransitionToExecutable(): it would only flush the whole region,
+     // where nothing is written yet
 +#endif
  
      r->open = true;
      r->rw = static_cast<std::uint8_t*>(jitGetRwAddr(&r->jit));
-@@ -153,6 +174,10 @@
+@@ -187,6 +209,10 @@
          p.no_more_regions = true;
          return nullptr;
      }
@@ -64,7 +78,7 @@
      r->total = kCodeRegionSize;
      r->free_runs.emplace(std::size_t{ 0 }, kCodeRegionSize);
      p.regions.push_back(std::move(r));
-@@ -249,8 +274,14 @@
+@@ -283,8 +309,14 @@
              continue;
          }
  
@@ -79,7 +93,7 @@
              if (result.close_rc == 0)
                  result.close_rc = static_cast<unsigned int>(rc);
              ++it;
-@@ -364,6 +395,13 @@
+@@ -398,6 +430,13 @@
          pthread_jit_write_protect_np(1);
  #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
          mprotect(m_memory, m_size, PROT_READ | PROT_EXEC);
@@ -93,7 +107,7 @@
  #elif defined(__SWITCH__)
          // No-op: the shared code region's rw and rx aliases are permanently
          // mapped (writable and executable respectively), so there is no
-@@ -378,6 +416,9 @@
+@@ -412,6 +451,9 @@
          pthread_jit_write_protect_np(0);
  #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
          mprotect(m_memory, m_size, PROT_READ | PROT_WRITE);
@@ -103,7 +117,7 @@
  #elif defined(__SWITCH__)
          // No-op: the rw alias is always writable (see protect()).
  #endif
-@@ -423,8 +464,16 @@
+@@ -457,8 +499,16 @@
                  || rw_base > std::uintptr_t(-1) - off
                  || rx_base > std::uintptr_t(-1) - off)
                  return;
@@ -120,33 +134,3 @@
          }
  #else
          static std::size_t icache_line_size = 0x10000, dcache_line_size = 0x10000;
---- a/src/dynarmic/backend/arm64/a32_address_space.cpp
-+++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
-@@ -383,7 +383,12 @@
- 
-     prelude_info.end_of_prelude = code.offset();
- 
-+#ifdef __SWITCH2__
-+    // kaiHEN publishes what it is given: only the prelude has been written.
-+    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
-+#else
-     mem.invalidate_all();
-+#endif
-     ProtectCodeMemory();
- }
- 
---- a/src/dynarmic/backend/arm64/a64_address_space.cpp
-+++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
-@@ -543,7 +543,12 @@
- 
-     prelude_info.end_of_prelude = code.offset();
- 
-+#ifdef __SWITCH2__
-+    // kaiHEN publishes what it is given: only the prelude has been written.
-+    mem.invalidate(mem.ptr(), static_cast<std::size_t>(prelude_info.end_of_prelude));
-+#else
-     mem.invalidate_all();
-+#endif
-     ProtectCodeMemory();
- }
- 

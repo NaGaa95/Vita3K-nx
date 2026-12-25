@@ -615,7 +615,13 @@ static constexpr PagePtr SWITCH_UNBACKED_PAGE = nullptr;
 static bool switch_pool_init(size_t pool_bytes, uint32_t total_pages) {
     if (g_switch_pool_ready)
         return true;
-    g_switch_pool = static_cast<uint8_t *>(memalign(0x1000, pool_bytes));
+#ifdef __SWITCH2__
+    constexpr size_t ALIGN = GUEST_PAGE_SIZE;
+#else
+    // As the addresses it is mapped to, so that the kernel can map it with large pages
+    constexpr size_t ALIGN = 0x200000; // 2 MiB
+#endif
+    g_switch_pool = static_cast<uint8_t *>(memalign(ALIGN, pool_bytes));
     if (!g_switch_pool) {
         LOG_CRITICAL("Failed to allocate {} byte guest memory pool", pool_bytes);
         return false;
