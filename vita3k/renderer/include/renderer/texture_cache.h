@@ -63,6 +63,8 @@ struct TextureCacheInfo {
     uint64_t hashed_generation = 0;
     SceGxmTexture texture;
     int index = 0;
+    // goes up when its image is replaced, or gets other colors
+    uint32_t version = 0;
     uint32_t texture_size = 0;
     bool use_hash = false;
     // no need for it to be atomic
@@ -147,8 +149,21 @@ public:
     void invalidate_hashes() {
         hash_generation++;
     }
-    // goes up when a texture or a sampler is created, which can replace another one
-    uint64_t cache_changes = 0;
+    // goes up when a sampler is created, which can replace another one
+    uint64_t sampler_changes = 0;
+    // The image and the sampler that a texture got, until one of them is replaced
+    struct Binding {
+        const TextureCacheInfo *info = nullptr;
+        uint32_t version = 0;
+        uint64_t sampler_changes = 0;
+    };
+    // of the last cache_and_bind_texture
+    Binding get_binding() const {
+        return { current_info, current_info->version, sampler_changes };
+    }
+    bool is_current(const Binding &binding) const {
+        return binding.info && binding.version == binding.info->version && binding.sampler_changes == sampler_changes;
+    }
     YUVConversionCache yuv_conversion_cache;
     // use a separate sampler cache
     bool use_sampler_cache = false;

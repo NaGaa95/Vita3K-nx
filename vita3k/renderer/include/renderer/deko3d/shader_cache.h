@@ -210,6 +210,8 @@ private:
 
         std::mutex mutex;
         unordered_map_fast<std::string, Entry> entries;
+        // by their offset, the shaders that open() came across, until they are read
+        unordered_map_fast<uint64_t, std::vector<uint8_t>> loaded;
         std::vector<NewEntry> new_entries;
         size_t new_bytes = 0;
 

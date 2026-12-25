@@ -52,28 +52,32 @@ DKRenderTarget::DKRenderTarget(DKState &state, const SceGxmRenderTargetParams &p
     base_width = width;
     base_height = height;
 
-    uint32_t ds_width = width;
-    uint32_t ds_height = height;
+    sample_width = width;
+    sample_height = height;
     if (params.multisampleMode == SCE_GXM_MULTISAMPLE_4X) {
         // the depth buffer may need to be 4x bigger if we use a texture without downscale
-        ds_width *= 2;
-        ds_height *= 2;
+        sample_width *= 2;
+        sample_height *= 2;
     }
-
-    state.create_image(depthstencil, DkImageFormat_Z24S8, ds_width, ds_height, DkImageFlags_UsageRender);
 }
 
-bool DKRenderTarget::ensure_color() {
+Image *DKRenderTarget::get_color() {
     // fragment programs can read the color as a texture
     if (!color && state.create_image(color, DkImageFormat_RGBA8_Unorm, base_width, base_height, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine))
         color.slot = state.allocate_image_slot(color.view());
-    return static_cast<bool>(color);
+    return color ? &color : nullptr;
 }
 
-bool DKRenderTarget::ensure_mask() {
-    if (!mask && state.create_image(mask, DkImageFormat_RGBA8_Unorm, depthstencil.width, depthstencil.height, DkImageFlags_UsageRender))
+Image *DKRenderTarget::get_depthstencil() {
+    if (!depthstencil)
+        state.create_image(depthstencil, DkImageFormat_Z24S8, sample_width, sample_height, DkImageFlags_UsageRender);
+    return depthstencil ? &depthstencil : nullptr;
+}
+
+Image *DKRenderTarget::get_mask() {
+    if (!mask && state.create_image(mask, DkImageFormat_RGBA8_Unorm, sample_width, sample_height, DkImageFlags_UsageRender))
         mask.slot = state.allocate_image_slot(mask.view());
-    return static_cast<bool>(mask);
+    return mask ? &mask : nullptr;
 }
 
 DKRenderTarget::~DKRenderTarget() {
@@ -90,10 +94,8 @@ bool create(DKState &state, std::unique_ptr<Context> &context, MemState &mem) {
 }
 
 bool create(DKState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRenderTargetParams &params, const FeatureState &features) {
-    auto target = std::make_unique<DKRenderTarget>(state, params);
-    const bool created = static_cast<bool>(target->depthstencil);
-    rt = std::move(target);
-    return created;
+    rt = std::make_unique<DKRenderTarget>(state, params);
+    return true;
 }
 
 void destroy(DKState &state, std::unique_ptr<RenderTarget> &rt) {

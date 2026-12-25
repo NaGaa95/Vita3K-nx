@@ -124,7 +124,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const uint32_t descriptor_hash = (descriptor[0] * 0x9E3779B1U) ^ (descriptor[1] * 0x85EBCA77U) ^ (descriptor[2] * 0xC2B2AE3DU) ^ (descriptor[3] * 0x27D4EB2FU);
     VKContext::BoundTexture &bound = context.bound_textures[descriptor_hash >> 23];
     const bool already_bound = bound.descriptor == descriptor && bound.scene_timestamp == context.scene_timestamp
-        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes;
+        && bound.hash_generation == texture_cache.hash_generation && texture_cache.is_current(bound.binding);
     if (already_bound) {
         lookup_result = TextureLookupResult{ bound.view, bound.layout, bound.format };
         sampler = bound.sampler;
@@ -192,7 +192,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         sampler = texture_cache.get_retrieved_sampler();
         // the palette is checked each time
         if (!gxm::is_paletted_format(base_format))
-            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, image.view, sampler, image.layout, image.format };
+            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.get_binding(), image.view, sampler, image.layout, image.format };
     }
 
     if (!is_vertex) {

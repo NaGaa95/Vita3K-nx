@@ -102,6 +102,8 @@ struct DKState : public renderer::State {
 
     // a program wrote to guest memory since the last barrier
     bool memory_stores_pending = false;
+    // a storage buffer has other data than when the caches of the shaders were invalidated last
+    bool storage_changed = true;
 
     uint64_t frame_timestamp = 1;
     // submission_head at the end of the last frames
@@ -127,11 +129,16 @@ struct DKState : public renderer::State {
     struct CleanedRange {
         uintptr_t begin;
         uintptr_t end;
+        // clean_count after its last part was cleaned
+        uint64_t clean;
     };
     std::array<CleanedRange, 16> cleaned_ranges{};
     uint32_t cleaned_range_count = 0;
     uint32_t cleaned_range_next = 0;
     uint64_t cleaned_generation = 0;
+    uint64_t clean_count = 0;
+    // clean_count when the caches of the shaders were invalidated last
+    uint64_t invalidated_clean = 0;
 #ifndef VITA3K_IDENTITY_MEMORY
     // and the last one that was flushed
     uintptr_t flushed_begin = 0;
@@ -192,8 +199,8 @@ struct DKState : public renderer::State {
     DkGpuAddr get_matching_mapping(Address address, uint32_t size);
     // at most up to the end of the mapping, size 0 if it is not imported
     DkBufExtents get_mapping_from(Address address, uint32_t size);
-    // before the GPU reads imported memory
-    void clean_guest_range(void *host, uint32_t size);
+    // before the GPU reads imported memory, returns the clean that brought the range up to date
+    uint64_t clean_guest_range(void *host, uint32_t size);
 #ifndef VITA3K_IDENTITY_MEMORY
     // before the GPU writes to it: a later write-back of the CPU caches must not undo that
     void flush_guest_range(void *host, uint32_t size);

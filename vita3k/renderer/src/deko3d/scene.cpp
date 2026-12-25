@@ -145,7 +145,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             && state.guest_mirror.is_hot(data.address(), size)) {
             extents = {};
         } else {
-            state.clean_guest_range(data.get(mem), size);
+            state.storage_changed |= state.clean_guest_range(data.get(mem), size) > state.invalidated_clean;
             if (is_store)
                 state.guest_mirror.keep_gpu_writes(data.address(), size);
         }
@@ -153,7 +153,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
         if (is_store)
             state.flush_guest_range(data.get(mem), size);
         else
-            state.clean_guest_range(data.get(mem), size);
+            state.storage_changed |= state.clean_guest_range(data.get(mem), size) > state.invalidated_clean;
 #endif
     }
     if (is_store)
@@ -169,6 +169,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             if (!copy)
                 return;
             memcpy(copy, data.get(mem), size);
+            state.storage_changed = true;
             extents.size = size;
             // the allocation can have submitted what was recorded
             if (!is_store) {
@@ -550,7 +551,7 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     GxmRecordState &record = context.record;
     const SceGxmFragmentProgram &gxm_fragment_program = *record.fragment_program.get(mem);
     // Without a mask attachment, mask updates would overwrite the color surface.
-    if (!state.features.use_mask_bit && gxm_fragment_program.is_maskupdate)
+    if (gxm_fragment_program.is_maskupdate && !(state.features.use_mask_bit && context.render_target->get_mask()))
         return;
 
     state.hold_draw_data();
@@ -604,13 +605,13 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     const ShaderProgram &vertex_data = *record.vertex_program.get(mem)->renderer_data;
     const ShaderProgram &fragment_data = *gxm_fragment_program.renderer_data;
     const bool stores = vertex_data.buffer_store || fragment_data.buffer_store;
-    if (stores || state.memory_stores_pending) {
-        // order it with the draws around it
-        dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Shader);
+    const bool reads_changed_storage = state.storage_changed && (vertex_data.deko3d_buffers.storage || fragment_data.deko3d_buffers.storage);
+    if (stores || state.memory_stores_pending || reads_changed_storage) {
+        // The shaders can still have old data cached. What a program stores is also ordered with the draws around it.
+        dkCmdBufBarrier(cmd, stores || state.memory_stores_pending ? DkBarrier_Primitives : DkBarrier_None, DkInvalidateFlags_Shader);
         state.memory_stores_pending = stores;
-    } else if (vertex_data.deko3d_buffers.storage || fragment_data.deko3d_buffers.storage) {
-        // the shaders can still have old data cached
-        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Shader);
+        state.storage_changed = false;
+        state.invalidated_clean = state.clean_count;
     }
     state.pending_cpu_read |= stores;
     // the color the program reads is its own target: the draws before must have reached it

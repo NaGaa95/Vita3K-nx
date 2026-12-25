@@ -522,11 +522,11 @@ DkBufExtents DKState::get_mapping_from(Address address, uint32_t size) {
 }
 #endif
 
-void DKState::clean_guest_range(void *host, uint32_t size) {
+uint64_t DKState::clean_guest_range(void *host, uint32_t size) {
 #ifdef VITA3K_IDENTITY_MEMORY
     // faster than the ranges below, which are for the pages that the game keeps writing to
     if (guest_mirror.is_current(static_cast<Address>(reinterpret_cast<uintptr_t>(host)), size))
-        return;
+        return clean_count;
 #endif
     if (cleaned_generation != texture_cache.hash_generation) {
         cleaned_generation = texture_cache.hash_generation;
@@ -534,6 +534,7 @@ void DKState::clean_guest_range(void *host, uint32_t size) {
     }
 
     const auto clean = [this](const uintptr_t from, const uintptr_t to) {
+        clean_count++;
 #ifdef VITA3K_IDENTITY_MEMORY
         guest_mirror.update(*mem, static_cast<Address>(from), to - from);
 #else
@@ -549,19 +550,22 @@ void DKState::clean_guest_range(void *host, uint32_t size) {
             if (end > range.end) {
                 clean(range.end, end);
                 range.end = end;
+                range.clean = clean_count;
             }
-            return;
+            return range.clean;
         }
         if (end >= range.begin && end <= range.end) {
             clean(begin, range.begin);
             range.begin = begin;
-            return;
+            range.clean = clean_count;
+            return range.clean;
         }
     }
 
     clean(begin, end);
     const uint32_t slot = cleaned_range_count < cleaned_ranges.size() ? cleaned_range_count++ : cleaned_range_next++ % cleaned_ranges.size();
-    cleaned_ranges[slot] = { begin, end };
+    cleaned_ranges[slot] = { begin, end, clean_count };
+    return clean_count;
 }
 
 #ifndef VITA3K_IDENTITY_MEMORY

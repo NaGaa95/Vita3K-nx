@@ -37,20 +37,20 @@ constexpr uint32_t QUERY_REPORTS_SIZE = 2 * REPORT_SIZE;
 // the next draw binds the targets of the scene again
 static void clear_mask(DKContext &context, const float value) {
     DKRenderTarget &rt = *context.render_target;
-    const DkCmdBuf cmd = context.state.cmd;
-
     rt.mask_clear_pending = false;
-    if (!rt.ensure_mask())
+    const Image *const mask = rt.get_mask();
+    if (!mask)
         return;
+    const DkCmdBuf cmd = context.state.cmd;
 
     if (context.in_renderpass)
         context.stop_render_pass();
 
     dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
-    const DkImageView mask_view = rt.mask.view();
+    const DkImageView mask_view = mask->view();
     dkCmdBufBindRenderTarget(cmd, &mask_view, nullptr);
     // a clear is clipped by the scissor
-    const DkScissor whole{ 0, 0, rt.mask.width, rt.mask.height };
+    const DkScissor whole{ 0, 0, mask->width, mask->height };
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
     context.scissor_dirty = true;
     context.state.draw_barrier();
@@ -196,8 +196,8 @@ void DKContext::bind_targets() {
     } else {
         DkImageView color_view = current_color_image->view();
         color_view.format = raw_color_bound ? DkImageFormat_RGBA16_Uint : current_color_format;
-        const DkImageView ds_view = current_ds_image->view();
-        dkCmdBufBindRenderTarget(cmd, &color_view, &ds_view);
+        const DkImageView ds_view = current_ds_image ? current_ds_image->view() : DkImageView{};
+        dkCmdBufBindRenderTarget(cmd, &color_view, current_ds_image ? &ds_view : nullptr);
     }
 
     // for programs that read the color back or test the mask
@@ -337,7 +337,7 @@ void DKContext::stop_recording(bool submit) {
     }
 
     // the depth and stencil are cleared even if nothing was drawn
-    if (is_first_scene_draw && (clear_depth || clear_stencil) && current_ds_image != &render_target->depthstencil) {
+    if (is_first_scene_draw && (clear_depth || clear_stencil) && current_ds_image && current_ds_image != &render_target->depthstencil) {
         if (in_renderpass)
             stop_render_pass();
         // no macroblock is selected without draws, clear the whole target

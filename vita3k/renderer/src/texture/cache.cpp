@@ -1068,7 +1068,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     if (paletted && info->palette_hash != palette_hash) {
         upload = true;
         // the image can also be bound with another sampler, for the colors that it had
-        cache_changes++;
+        info->version++;
     }
     info->palette_hash = palette_hash;
     current_info = info;
@@ -1123,7 +1123,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     select(index, gxm_texture);
 
     if (configure) {
-        cache_changes++;
+        info->version++;
         bool need_configure = true;
 
         if (importing_texture)
@@ -1203,7 +1203,7 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool 
     }
 
     // we didn't find a matching sampler, create a new one
-    cache_changes++;
+    sampler_changes++;
     SamplerCacheInfo *info = sampler_queue.get_lru();
     if (info->value != 0) {
         // the compact representation can never be 0, so we can erase the previous value

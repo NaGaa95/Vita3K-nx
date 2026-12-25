@@ -206,6 +206,7 @@ static std::vector<uint32_t> copy_program(const SceGxmProgram &program) {
 void ShaderCache::Pack::open(const fs::path &path) {
     const std::scoped_lock lock(file_mutex, mutex);
     entries.clear();
+    loaded.clear();
     new_entries.clear();
     new_bytes = 0;
     end = 0;
@@ -256,6 +257,9 @@ void ShaderCache::Pack::open(const fs::path &path) {
     uint32_t header[2] = {};
     if (read_at(0, header, sizeof(header)) && header[0] == PACK_MAGIC && header[1] == PACK_VERSION) {
         end = sizeof(header);
+        // the whole file is read for the names, and a draw should not wait for the SD card to read it again
+        constexpr size_t MAX_LOADED_BYTES = 32 * 1024 * 1024;
+        size_t loaded_bytes = 0;
         // a record cut by a power off ends the pack and is written over
         uint32_t record[3];
         while (read_at(end, record, sizeof(record))) {
@@ -267,6 +271,13 @@ void ShaderCache::Pack::open(const fs::path &path) {
             std::string name(name_size, '\0');
             if (!read_at(end + sizeof(record), name.data(), name_size))
                 break;
+            if (shader_size <= block.size() && loaded_bytes + shader_size <= MAX_LOADED_BYTES) {
+                std::vector<uint8_t> dksh(shader_size);
+                if (!read_at(data, dksh.data(), shader_size))
+                    break;
+                loaded.emplace(data, std::move(dksh));
+                loaded_bytes += shader_size;
+            }
             entries[std::move(name)] = { data, shader_size, record[1] };
             end = data + shader_size;
         }
@@ -305,6 +316,7 @@ void ShaderCache::Pack::close() {
     if (file.is_open())
         file.close();
     entries.clear();
+    loaded.clear();
     new_entries.clear();
     new_bytes = 0;
 }
@@ -316,6 +328,14 @@ std::optional<ShaderCache::Pack::Entry> ShaderCache::Pack::find(const std::strin
 }
 
 bool ShaderCache::Pack::read(const Entry &entry, std::vector<uint8_t> &dksh) {
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (const auto it = loaded.find(entry.offset); it != loaded.end()) {
+            dksh = std::move(it->second);
+            loaded.erase(it);
+            return true;
+        }
+    }
     const std::lock_guard<std::mutex> lock(file_mutex);
     if (!file.is_open())
         return false;

@@ -72,6 +72,8 @@ struct CastedTexture {
     // holds the words before they are resized
     Image raw_copy_image;
     uint64_t scene_timestamp = 0;
+    // written_scene of the surface in the copy, 0 if the surface was drawn to after it
+    uint64_t written_scene = 0;
     uint32_t cropped_x = 0;
     uint32_t cropped_y = 0;
     uint32_t cropped_width = 0;
@@ -277,6 +279,10 @@ private:
 
     void copy_word(ColorSurfaceCacheInfo &info, const Image &destination, uint32_t word);
 
+    // The rows of a typeless copy go through it. The GPU makes these copies one after the other, so they share it.
+    Block typeless_buffer;
+    bool reserve_typeless_buffer(uint32_t size);
+
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
 
     // last frame the surface of an address was drawn in, as games use the same memory for several surfaces
@@ -328,6 +334,9 @@ private:
     std::optional<SyncedSurface> begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation);
     // and once the memory has everything the surface had
     void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation, const SyncedSurface &surface);
+
+    // the image of the render target, for a scene without a color surface
+    SurfaceRetrieveResult get_target_color();
 
     void update_rendered_extent(ColorSurfaceCacheInfo &surface);
     uint32_t retrieve_alternate_view(ColorSurfaceCacheInfo &info, DkImageFormat format, const Swizzle &mapping);

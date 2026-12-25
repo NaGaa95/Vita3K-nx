@@ -213,12 +213,12 @@ struct DKContext : public renderer::Context {
     int32_t small_draw_x1 = 0;
     int32_t small_draw_y1 = 0;
 
-    // last lookups of textures that are not surfaces, valid until the scene, the guest memory or the cache changes
+    // last lookups of textures that are not surfaces, valid until the scene, the guest memory or their binding changes
     struct BoundTexture {
         std::array<uint32_t, 4> descriptor{};
         uint64_t scene_timestamp = 0;
         uint64_t hash_generation = 0;
-        uint64_t cache_changes = 0;
+        TextureCache::Binding binding;
         uint64_t palette_hash = 0;
         DkResHandle handle = 0;
     };
@@ -354,6 +354,9 @@ struct DKRenderTarget : public renderer::RenderTarget {
     // Original dimensions, restored before applying per-scene MSAA scaling.
     uint16_t base_width;
     uint16_t base_height;
+    // of the depth and the mask, 4 times bigger with MSAA for surfaces without downscale
+    uint32_t sample_width;
+    uint32_t sample_height;
     // used when the scene has no surface of its own
     Image color;
     Image depthstencil;
@@ -366,9 +369,10 @@ struct DKRenderTarget : public renderer::RenderTarget {
     DKRenderTarget(DKState &state, const SceGxmRenderTargetParams &params);
     ~DKRenderTarget() override;
 
-    // Few scenes have no color surface or use the mask, so these images are only created once needed
-    bool ensure_color();
-    bool ensure_mask();
+    // The images are made when a scene needs them, nullptr if there is no memory for one
+    Image *get_color();
+    Image *get_depthstencil();
+    Image *get_mask();
 };
 
 struct DKFragmentProgram : public renderer::FragmentProgram {

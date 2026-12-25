@@ -497,6 +497,7 @@ void DKSurfaceCache::cleanup() {
         free_image(cube.texture);
     cube_surfaces.clear();
 
+    typeless_buffer.destroy();
     color_address_lookup.clear();
     phase_view_surfaces.clear();
     depth_address_lookup.clear();
@@ -817,13 +818,21 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         color_address_lookup.erase(address);
         info_added.data = Ptr<void>(0);
         last_written_surface = nullptr;
-        target->ensure_color();
-        return { &target->color, target->color.format, target->color.slot };
+        return get_target_color();
     }
 
     last_written_surface = &info_added;
 
     return view_of(info_added);
+}
+
+bool DKSurfaceCache::reserve_typeless_buffer(const uint32_t size) {
+    if (typeless_buffer && typeless_buffer.size >= size)
+        return true;
+    if (typeless_buffer)
+        state.defer([old_buffer = typeless_buffer]() mutable { old_buffer.destroy(); });
+    typeless_buffer = {};
+    return typeless_buffer.create(state.device, size, DkMemBlockFlags_GpuCached);
 }
 
 static DkImageFormat unsigned_sibling(DkImageFormat format) {
@@ -1090,8 +1099,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
                 casted = nullptr;
                 break;
             }
-            if (casted->scene_timestamp == scene_timestamp)
-                // already copied for this scene, don't do it again
+            if (casted->scene_timestamp == scene_timestamp || (casted->scene_timestamp != 0 && casted->written_scene == info.written_scene))
+                // already copied for this scene, or since the surface was last drawn to
                 return cast_lookup(*casted);
             break;
         }
@@ -1154,6 +1163,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
     }
 
     casted->scene_timestamp = scene_timestamp;
+    // the scene can still draw to its target
+    casted->written_scene = is_same_image ? 0 : info.written_scene;
 
     const DkCmdBuf cmd = state.pre_cmd;
     const DkImageView src_view = info.texture.view();
@@ -1225,17 +1236,17 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         const uint32_t copy_w = std::min<uint32_t>({ width, casted->texture.width,
             start_bytes < row_bytes ? (row_bytes - start_bytes) / bytes_per_pixel_requested : 0 });
 
-        DkGpuAddr buffer;
         if (store_row_bytes > row_bytes || copy_w == 0 || copy_h == 0
-            || !state.rings[RING_STAGING].allocate(row_bytes * copy_h + start_bytes, buffer)) {
+            || !reserve_typeless_buffer(row_bytes * copy_h + start_bytes)) {
             LOG_ERROR_ONCE("A typeless copy of a surface could not be made");
+            casted->written_scene = 0;
         } else {
             state.pre_copy_barrier();
-            const DkCopyBuf rows{ buffer, row_bytes, 0 };
+            const DkCopyBuf rows{ typeless_buffer.gpu, row_bytes, 0 };
             const DkImageRect src_rect{ 0, start_sourced_line, 0, info.width, copy_h, 1 };
             dkCmdBufCopyImageToBuffer(cmd, &src_view, &src_rect, &rows, 0);
 
-            const DkCopyBuf words{ buffer + start_bytes, row_bytes, 0 };
+            const DkCopyBuf words{ typeless_buffer.gpu + start_bytes, row_bytes, 0 };
             const DkImageRect dst_rect{ 0, 0, 0, copy_w, copy_h, 1 };
             dkCmdBufCopyBufferToImage(cmd, &words, &dst_view, &dst_rect, 0);
         }
@@ -1566,7 +1577,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
         if (depth_stencil->stencil_data)
             stencil_address_lookup.erase(depth_stencil->stencil_data.address());
         cached_info->surface = {};
-        return { &target->depthstencil, target->depthstencil.format };
+        return { target->get_depthstencil() };
     }
     clear_depth_stencil_image(image);
 
@@ -1797,6 +1808,12 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
     return result;
 }
 
+SurfaceRetrieveResult DKSurfaceCache::get_target_color() {
+    Image *const color = target->get_color();
+    Image &image = color ? *color : state.blank_image;
+    return { &image, image.format, image.slot };
+}
+
 void DKSurfaceCache::retrieve_scene_targets(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
     SurfaceRetrieveResult &color_result, SurfaceRetrieveResult &ds_result, uint32_t &width, uint32_t &height) {
     if (!color && !depth_stencil)
@@ -1806,17 +1823,20 @@ void DKSurfaceCache::retrieve_scene_targets(MemState &mem, SceGxmColorSurface *c
         color_result = retrieve_color_surface_for_framebuffer(mem, color);
     } else {
         last_written_surface = nullptr;
-        target->ensure_color();
-        color_result = { &target->color, target->color.format, target->color.slot };
+        color_result = get_target_color();
     }
 
     if (depth_stencil)
         ds_result = retrieve_depth_stencil_for_framebuffer(depth_stencil, target->width, target->height);
     else
-        ds_result = { &target->depthstencil, target->depthstencil.format };
+        ds_result = { target->get_depthstencil() };
 
-    width = std::min(color_result.image->width, ds_result.image->width);
-    height = std::min(color_result.image->height, ds_result.image->height);
+    width = color_result.image->width;
+    height = color_result.image->height;
+    if (ds_result.image) {
+        width = std::min(width, ds_result.image->width);
+        height = std::min(height, ds_result.image->height);
+    }
 }
 
 } // namespace renderer::deko3d

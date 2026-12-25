@@ -410,12 +410,12 @@ struct VKContext : public renderer::Context {
     DrawUniforms fragment_uniforms;
 
     // The last lookups of textures that are not surfaces, as draws often share them. One is
-    // valid until the scene, the guest memory or the texture cache changes.
+    // valid until the scene, the guest memory or its binding changes.
     struct BoundTexture {
         std::array<uint32_t, 4> descriptor{};
         uint64_t scene_timestamp = 0;
         uint64_t hash_generation = 0;
-        uint64_t cache_changes = 0;
+        TextureCache::Binding binding;
         vk::ImageView view;
         vk::Sampler sampler;
         vkutil::ImageLayout layout{};
