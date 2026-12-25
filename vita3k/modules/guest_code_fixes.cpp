@@ -803,6 +803,9 @@ void find_ratchet_ticks(EmuEnvState &emuenv, const SceKernelModuleInfo &module) 
     constexpr uint16_t end[] = { 0x7800, 0x4770 };
     if (!is_valid_addr_range_size(mem, hidden, 12) || std::memcmp(Ptr<const uint8_t>(hidden + 8).get(mem), end, sizeof(end)) != 0)
         return;
+    // The fixes for the Ratchet & Clank Collection, a plugin, have a hook in place of the first two
+    if (!is_mov(mem, hidden, 0xF240, 0) || !is_mov(mem, hidden + 4, 0xF2C0, 0))
+        return;
     const Address flag = mov_value(mem, hidden, hidden + 4);
     const Address stub = create_hle_stub(mem, 0x795231B8, "ratchetHideNextTick");
     const auto jump = branch_code(stub, false);

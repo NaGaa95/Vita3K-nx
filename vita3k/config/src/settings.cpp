@@ -562,9 +562,12 @@ void apply_game_defaults(Config::CurrentConfig &cc, const std::string &app_path)
     // shows whatever was in that memory, as noise (tested on the Switch).
     // Call of Duty Black Ops: Declassified and Resistance: Burning Skies need it as
     // well (every region).
+    // PixelJunk Shooter Ultimate (EU, US, JP): draws the distances to the rocks and
+    // reads them for its collisions; without surface sync the game is over at once.
     static constexpr const char *SURFACE_SYNC_ALL[] = { "PCSE00294",
         "PCSE00097", "PCSB00213", "PCSB00232", "PCSG00135",
-        "PCSA00008", "PCSA00063", "PCSC00017", "PCSF00003", "PCSF00140", "PCSF00141", "PCSF00142" };
+        "PCSA00008", "PCSA00063", "PCSC00017", "PCSF00003", "PCSF00140", "PCSF00141", "PCSF00142",
+        "PCSB00548", "PCSE00451", "PCSG00384" };
     for (const char *id : SURFACE_SYNC_ALL)
         if (title_id == id) {
             cc.disable_surface_sync = false;
