@@ -1997,6 +1997,27 @@ static void hide_switch_quick_menu(app::AppSessionController &controller,
         emuenv->renderer->async_flip_requested.store(true, std::memory_order_release);
 }
 
+static bool exit_locked = false;
+
+// Without it "Close" in the HOME Menu ends the process where it is. With it appletMainLoop() returns false and the
+// system waits up to 15 seconds, for the play time, the shader caches and a save that is being written.
+class ExitLock {
+public:
+    ExitLock() {
+        exit_locked = R_SUCCEEDED(appletLockExit());
+    }
+    ~ExitLock() {
+        exit_locked = false;
+#ifdef __SWITCH2__
+        nx2ExitReleaseLockLast();
+#else
+        appletUnlockExit();
+#endif
+    }
+    ExitLock(const ExitLock &) = delete;
+    ExitLock &operator=(const ExitLock &) = delete;
+};
+
 #ifndef __SWITCH2__
 // The system runs the GPU at 307.2 MHz handheld, unless a game asks for the 460.8 MHz it also has for them
 class HandheldGpuBoost {
@@ -2144,6 +2165,8 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             result.exit_code = -1;
             return result;
         }
+
+        const ExitLock exit_lock;
 
         if (auto request = emuenv->take_app_launch_request())
             pending_launch_request = std::move(request);
@@ -2726,6 +2749,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 }
 
 } // namespace
+
+// std::abort() comes by here with the lock still held
+extern "C" void userAppExit() {
+    if (exit_locked)
+        appletUnlockExit();
+}
 
 int main(int argc, char *argv[]) {
 #ifdef __SWITCH2__
