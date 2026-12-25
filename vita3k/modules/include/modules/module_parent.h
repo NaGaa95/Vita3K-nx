@@ -36,6 +36,10 @@ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID 
 // change if the function isn't one of them, or if it has to enter the kernel.
 bool call_light_import(ThreadState &thread, uint32_t nid);
 bool call_light_gxm_import(CPUState &cpu, uint32_t nid);
+// Whether call_import can run a function without leaving the translated code: it must not call the game or end the
+// thread with the arguments in the registers
+bool is_light_import(CPUState &cpu, uint32_t nid);
+bool is_light_gxm_import(CPUState &cpu, uint32_t nid);
 
 // Returns true if the NID has an HLE (C++) implementation in nids.inc.
 // Used to determine if an LLE export should be overridden with HLE dispatch.

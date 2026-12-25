@@ -1984,6 +1984,40 @@ bool call_light_import(ThreadState &thread, uint32_t nid) {
     }
 }
 
+bool is_light_import(CPUState &cpu, uint32_t nid) {
+    switch (nid) {
+    case 0x9CC2BFDF: // sceClibMemcmp
+    case 0x14E9DBD7: // sceClibMemcpy
+    case 0x736753C8: // sceClibMemmove
+    case 0x632980D7: // sceClibMemset
+    case 0x678374AD: // sceClibMspaceCalloc
+    case 0x9C56B4D1: // sceClibMspaceFree
+    case 0x86EF7680: // sceClibMspaceMalloc
+    case 0x46A02279: // sceClibMspaceMallocUsableSize
+    case 0x3C847D57: // sceClibMspaceMemalign
+    case 0x774891D6: // sceClibMspaceRealloc
+    case 0x614076B7: // sceClibStrchr
+    case 0xA2FB4D9D: // sceClibStrcmp
+    case 0x660D1F6D: // sceClibStrncmp
+    case 0xC458D60A: // sceClibStrncpy
+    case 0xAC595E68: // sceClibStrnlen
+    case 0xE9F973B1: // sceKernelGetProcessTimeLow
+    case 0xF4EE4FA9: // sceKernelGetSystemTimeWide
+    case 0x98703DBC: // sceNgsPatchGetInfo
+    case 0x5551410D: // sceNgsVoiceGetInfo
+    case 0xC9B8C0B4: // sceNgsVoiceGetStateData
+    case 0xAB6BEF8F: // sceNgsVoiceLockParams
+    case 0xA3C807BC: // sceNgsVoicePatchSetVolume
+    case 0xBD6F57F0: // sceNgsVoicePatchSetVolumes
+    case 0xA0F5402D: // sceNgsVoicePatchSetVolumesMatrix
+    case 0x3D46D8A7: // sceNgsVoiceUnlockParams
+    case 0x23F79274: // sceRtcGetCurrentTick
+        return true;
+    default:
+        return is_light_gxm_import(cpu, nid);
+    }
+}
+
 EXPORT(int, sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout) {
     TRACY_FUNC(sceKernelLockLwMutex, workarea, lock_count, ptimeout);
     return lock_lw_mutex(emuenv, export_name, thread_id, workarea, lock_count, ptimeout, false);

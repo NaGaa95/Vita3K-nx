@@ -128,6 +128,7 @@ constexpr uint64_t lib_export_key(uint32_t library_nid, uint32_t nid) {
 using NotFoundVars = std::map<Address, uint32_t>;
 using CallImportFunc = std::function<CallResult(CPUState &cpu, uint32_t nid, SceUID thread_id)>;
 using CallLightImportFunc = bool(ThreadState &thread, uint32_t nid);
+using IsLightImportFunc = bool(CPUState &cpu, uint32_t nid);
 
 struct CodecEngineBlock {
     uint32_t size;
@@ -245,6 +246,8 @@ struct KernelState {
     CallImportFunc call_import;
     // Runs a kernel call that doesn't wait, or returns false if it has to go through call_import
     CallLightImportFunc *call_light_import = nullptr;
+    // Whether the translated code can go through call_import without being left
+    IsLightImportFunc *is_light_import = nullptr;
 
     // Thumb NOP and WFI that guest functions called by the kernel return to
     Address halt_instruction = 0;

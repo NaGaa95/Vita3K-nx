@@ -1191,14 +1191,21 @@ struct SceGxmContext {
         return true;
     }
 
+    // allocate 4 bytes in the vdm memory for each command to make it look like the vdm buffer is getting used
+    // otherwise we would never know when to free our command lists
+    static constexpr uint32_t allocated_on_vdm = 4;
+
+    // if the commands of any call, a draw at most, fit without more memory from the game
+    bool has_room_for_call() const {
+        constexpr uint32_t max_commands = 2 + 2 * SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 2 * SCE_GXM_MAX_TEXTURE_UNITS + SCE_GXM_MAX_VERTEX_STREAMS + 1;
+        return state.type == SCE_GXM_CONTEXT_TYPE_IMMEDIATE
+            || alloc_space.address() + max_commands * allocated_on_vdm <= alloc_space_end.address();
+    }
+
     bool advance_vdm_tracking(KernelState &kern, const MemState &mem, const SceUID thread_id) {
         if (state.type != SCE_GXM_CONTEXT_TYPE_DEFERRED) {
             return false;
         }
-
-        // allocate 4 bytes in the vdm memory to make it look like the vdm buffer is getting used
-        // otherwise we would never know when to free our command lists
-        constexpr uint32_t allocated_on_vdm = 4;
 
         if (alloc_space.address() + allocated_on_vdm > alloc_space_end.address()) {
             if (!make_new_alloc_space(kern, mem, thread_id, true)) {
@@ -5319,6 +5326,140 @@ bool call_light_gxm_import(CPUState &cpu, uint32_t nid) {
         cpu.set_reg(0, nid == 0xDBA8D061 ? parameter->array_size : parameter->component_count);
         return true;
     }
+    default:
+        return false;
+    }
+}
+
+bool is_light_gxm_import(CPUState &cpu, uint32_t nid) {
+    switch (nid) {
+    // A deferred context can ask the game for a new ring buffer
+    case 0x7B1FABB6: // sceGxmReserveFragmentDefaultUniformBuffer
+    case 0x97118913: // sceGxmReserveVertexDefaultUniformBuffer
+    {
+        const auto *const context = Ptr<const SceGxmContext>(cpu.get_reg(0)).get(cpu.mem);
+        return context && context->state.type == SCE_GXM_CONTEXT_TYPE_IMMEDIATE;
+    }
+    // These add commands
+    case 0xBC059AFC: // sceGxmDraw
+    case 0x14C4E7D3: // sceGxmDrawInstanced
+    case 0xED3F78B8: // sceGxmDrawPrecomputed
+    case 0xAD2F48D9: // sceGxmSetFragmentProgram
+    case 0x31FF8ABD: // sceGxmSetVertexProgram
+    case 0x17B3BF86: // sceGxmSetBackDepthBias
+    case 0xB042A4D2: // sceGxmSetBackDepthFunc
+    case 0xC18B706B: // sceGxmSetBackDepthWriteEnable
+    case 0xE26B4834: // sceGxmSetBackFragmentProgramEnable
+    case 0x8DCB0EDB: // sceGxmSetBackPointLineWidth
+    case 0xF66EC6FE: // sceGxmSetBackPolygonMode
+    case 0x1A68C8D2: // sceGxmSetBackStencilFunc
+    case 0x866A0517: // sceGxmSetBackStencilRef
+    case 0xE1CA72AE: // sceGxmSetCullMode
+    case 0xAAA97F81: // sceGxmSetFrontDepthBias
+    case 0x14BD831F: // sceGxmSetFrontDepthFunc
+    case 0xF32CBF34: // sceGxmSetFrontDepthWriteEnable
+    case 0x575958A8: // sceGxmSetFrontFragmentProgramEnable
+    case 0x06752183: // sceGxmSetFrontPointLineWidth
+    case 0xFD93209D: // sceGxmSetFrontPolygonMode
+    case 0xB8645A9A: // sceGxmSetFrontStencilFunc
+    case 0x8FA6FE44: // sceGxmSetFrontStencilRef
+    case 0x30459117: // sceGxmSetFrontVisibilityTestEnable
+    case 0x12625C34: // sceGxmSetFrontVisibilityTestIndex
+    case 0xD0E3CD9A: // sceGxmSetFrontVisibilityTestOp
+    case 0x70C86868: // sceGxmSetRegionClip
+    case 0x0DE9AEB7: // sceGxmSetTwoSidedEnable
+    case 0x3EB3380B: // sceGxmSetViewport
+    case 0x814F61EB: // sceGxmSetViewportEnable
+    {
+        const auto *const context = Ptr<const SceGxmContext>(cpu.get_reg(0)).get(cpu.mem);
+        return context && context->has_room_for_call();
+    }
+    // These only use the context or a structure of the game
+    case 0xA824EB24: // sceGxmSetFragmentDefaultUniformBuffer
+    case 0x29C34DF5: // sceGxmSetFragmentTexture
+    case 0xEA0FC310: // sceGxmSetFragmentUniformBuffer
+    case 0xF8952750: // sceGxmSetPrecomputedFragmentState
+    case 0xB7626A93: // sceGxmSetPrecomputedVertexState
+    case 0x65DD0C84: // sceGxmSetUniformDataF
+    case 0xC697CAE5: // sceGxmSetVertexDefaultUniformBuffer
+    case 0x895DF2E9: // sceGxmSetVertexStream
+    case 0x9EB4380F: // sceGxmSetVertexTexture
+    case 0xC68015E4: // sceGxmSetVertexUniformBuffer
+    case 0x41BBD792: // sceGxmGetPrecomputedDrawSize
+    case 0x85DE8506: // sceGxmGetPrecomputedFragmentStateSize
+    case 0x9D83CA3B: // sceGxmGetPrecomputedVertexStateSize
+    case 0xA197F096: // sceGxmPrecomputedDrawInit
+    case 0xB6C6F571: // sceGxmPrecomputedDrawSetAllVertexStreams
+    case 0x884D0D08: // sceGxmPrecomputedDrawSetParams
+    case 0x3A7B1633: // sceGxmPrecomputedDrawSetParamsInstanced
+    case 0x6C936214: // sceGxmPrecomputedDrawSetVertexStream
+    case 0xCECB584A: // sceGxmPrecomputedFragmentStateGetDefaultUniformBuffer
+    case 0xE297D7AF: // sceGxmPrecomputedFragmentStateInit
+    case 0xC383DE39: // sceGxmPrecomputedFragmentStateSetAllTextures
+    case 0x5A783DC3: // sceGxmPrecomputedFragmentStateSetAllUniformBuffers
+    case 0x91236858: // sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer
+    case 0x29118BF1: // sceGxmPrecomputedFragmentStateSetTexture
+    case 0xB452F1FB: // sceGxmPrecomputedFragmentStateSetUniformBuffer
+    case 0xBE5A68EF: // sceGxmPrecomputedVertexStateGetDefaultUniformBuffer
+    case 0xBE937F8D: // sceGxmPrecomputedVertexStateInit
+    case 0xC40C9127: // sceGxmPrecomputedVertexStateSetAllTextures
+    case 0x0389861D: // sceGxmPrecomputedVertexStateSetAllUniformBuffers
+    case 0x34BF64E3: // sceGxmPrecomputedVertexStateSetDefaultUniformBuffer
+    case 0x6A29EB06: // sceGxmPrecomputedVertexStateSetTexture
+    case 0xDBF97ED6: // sceGxmPrecomputedVertexStateSetUniformBuffer
+    case 0xE0E3B3F8: // sceGxmFragmentProgramGetProgram
+    case 0xBC52320E: // sceGxmVertexProgramGetProgram
+    case 0x277794C4: // sceGxmProgramFindParameterByName
+    case 0x8FA3F9C3: // sceGxmProgramGetDefaultUniformBufferSize
+    case 0x06FF9151: // sceGxmProgramGetParameter
+    case 0xD5D5FCCD: // sceGxmProgramGetParameterCount
+    case 0x1997DC17: // sceGxmProgramParameterGetCategory
+    case 0xBB58267D: // sceGxmProgramParameterGetContainerIndex
+    case 0x6E61DDF5: // sceGxmProgramParameterGetIndex
+    case 0x6AF88A5D: // sceGxmProgramParameterGetName
+    case 0x5C79D59A: // sceGxmProgramParameterGetResourceIndex
+    case 0xE6D9C4CE: // sceGxmProgramParameterGetSemantic
+    case 0xB85CC13E: // sceGxmProgramParameterGetSemanticIndex
+    case 0x7B9023C3: // sceGxmProgramParameterGetType
+    case 0x5341BD46: // sceGxmTextureGetData
+    case 0xE868D2B3: // sceGxmTextureGetFormat
+    case 0xF23FCE81: // sceGxmTextureGetGammaMode
+    case 0x5420A086: // sceGxmTextureGetHeight
+    case 0x2DE55DA5: // sceGxmTextureGetLodBias
+    case 0xBE524A2C: // sceGxmTextureGetLodMin
+    case 0xAE7FBB51: // sceGxmTextureGetMagFilter
+    case 0x920666C6: // sceGxmTextureGetMinFilter
+    case 0xCE94CA15: // sceGxmTextureGetMipFilter
+    case 0xF7B7B1E4: // sceGxmTextureGetMipmapCount
+    case 0x4CC42929: // sceGxmTextureGetMipmapCountUnsafe
+    case 0x512BB86C: // sceGxmTextureGetNormalizeMode
+    case 0x0D189C30: // sceGxmTextureGetPalette
+    case 0xB0BD52F3: // sceGxmTextureGetStride
+    case 0xF65D4917: // sceGxmTextureGetType
+    case 0x2AE22788: // sceGxmTextureGetUAddrMode
+    case 0xC037DA83: // sceGxmTextureGetUAddrModeSafe
+    case 0x46136CA9: // sceGxmTextureGetVAddrMode
+    case 0xD2F0D9C1: // sceGxmTextureGetVAddrModeSafe
+    case 0x126A3EB3: // sceGxmTextureGetWidth
+    case 0x855814C4: // sceGxmTextureSetData
+    case 0xFC943596: // sceGxmTextureSetFormat
+    case 0xA6D9F4DA: // sceGxmTextureSetGammaMode
+    case 0xAEE7FDD1: // sceGxmTextureSetHeight
+    case 0xB65EE6F7: // sceGxmTextureSetLodBias
+    case 0xB79E43DD: // sceGxmTextureSetLodMin
+    case 0xFA695FD7: // sceGxmTextureSetMagFilter
+    case 0x416764E3: // sceGxmTextureSetMinFilter
+    case 0x1CA9FE0B: // sceGxmTextureSetMipFilter
+    case 0xD2DC4643: // sceGxmTextureSetMipmapCount
+    case 0xCE8DDAD0: // sceGxmTextureSetNormalizeMode
+    case 0xDD6AABFA: // sceGxmTextureSetPalette
+    case 0x58D0EB0A: // sceGxmTextureSetStride
+    case 0x4281763E: // sceGxmTextureSetUAddrMode
+    case 0x8699ECF4: // sceGxmTextureSetUAddrModeSafe
+    case 0x126CDAA3: // sceGxmTextureSetVAddrMode
+    case 0xFA22F6CC: // sceGxmTextureSetVAddrModeSafe
+    case 0x2EA178BE: // sceGxmTextureSetWidth
+        return true;
     default:
         return false;
     }

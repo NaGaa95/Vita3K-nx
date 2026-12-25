@@ -407,6 +407,9 @@ private:
     // handler. Without thread_mutex held.
     void request_exit(Ending how, SceInt32 status);
 
+    // CPUState::light_import
+    bool run_light_import(uint32_t nid);
+
     // Fixed when the thread is created
     KernelState &kernel;
 

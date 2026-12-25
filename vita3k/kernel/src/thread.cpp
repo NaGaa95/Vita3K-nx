@@ -150,8 +150,7 @@ ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem, CPUState
     // Accurate scheduling hands the cores over at the calls that leave the code
     if (kernel.call_light_import && !kernel.accurate_thread_scheduling) {
         this->cpu->light_import = [](void *context, uint32_t nid) {
-            ThreadState &thread = *static_cast<ThreadState *>(context);
-            return !thread.kernel.debugger.watch_import_calls && thread.kernel.call_light_import(thread, nid);
+            return static_cast<ThreadState *>(context)->run_light_import(nid);
         };
         this->cpu->light_import_context = this;
     }
@@ -750,6 +749,19 @@ bool ThreadState::run_fast_import(void *thread_ptr, uint32_t nid) {
 }
 
 #endif
+
+bool ThreadState::run_light_import(uint32_t nid) {
+    if (kernel.debugger.watch_import_calls)
+        return false;
+    if (kernel.call_light_import(*this, nid))
+        return true;
+    if (!kernel.is_light_import(*cpu, nid))
+        return false;
+    current_import_nid.store(nid, std::memory_order_relaxed);
+    cpu->write_call_result(kernel.call_import(*cpu, nid, id));
+    current_import_nid.store(0, std::memory_order_relaxed);
+    return true;
+}
 
 void ThreadState::run_loop() {
     // Signal handlers find the thread's CPU for the whole host thread, also while the thread ends

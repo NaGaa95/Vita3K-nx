@@ -616,6 +616,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
     if (emuenv.kernel.preempt_on_wake)
         LOG_INFO("Preempt-on-wake enabled ({}us window)", emuenv.kernel.preempt_on_wake_us);
     emuenv.kernel.call_light_import = ::call_light_import;
+    emuenv.kernel.is_light_import = ::is_light_import;
     if (!emuenv.kernel.init(emuenv.mem, call_import, emuenv.cfg.current_config.cpu_opt)) {
         LOG_WARN("Failed to init kernel!");
         return KernelInitFailed;
