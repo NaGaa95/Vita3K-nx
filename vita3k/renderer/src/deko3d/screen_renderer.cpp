@@ -644,8 +644,8 @@ void ScreenRenderer::render(uint32_t slot, const Viewport &viewport) {
     draw(*fragment_shader, src_slot, filter == Filter::Nearest ? NEAREST_SAMPLER_SLOT : LINEAR_SAMPLER_SLOT, src_viewport, { rect.x, rect.y, rect.w, rect.h }, width, height);
 }
 
-uint32_t ScreenRenderer::upload_frame(const void *pixels, uint32_t frame_width, uint32_t frame_height, uint32_t pitch) {
-    if (!pixels || frame_width == 0 || frame_height == 0 || pitch < frame_width)
+uint32_t ScreenRenderer::upload_frame(MemState &mem, Address address, uint32_t frame_width, uint32_t frame_height, uint32_t pitch) {
+    if (frame_width == 0 || frame_height == 0 || pitch < frame_width)
         return BLANK_IMAGE_SLOT;
 
     if (!vita_surface || vita_surface.width != frame_width || vita_surface.height != frame_height) {
@@ -656,14 +656,13 @@ uint32_t ScreenRenderer::upload_frame(const void *pixels, uint32_t frame_width, 
     }
 
     const uint32_t size = pitch * 4 * (frame_height - 1) + frame_width * 4;
-    DkGpuAddr address;
-    uint8_t *const staging = state.rings[RING_STAGING].allocate(size, address);
-    if (!staging)
+    DkGpuAddr gpu_address;
+    uint8_t *const staging = state.rings[RING_STAGING].allocate(size, gpu_address);
+    if (!staging || !read_guest(mem, staging, address, size))
         return BLANK_IMAGE_SLOT;
-    memcpy(staging, pixels, size);
 
     const DkImageView view = vita_surface.view();
-    const DkCopyBuf source{ address, pitch * 4, 0 };
+    const DkCopyBuf source{ gpu_address, pitch * 4, 0 };
     const DkImageRect rect{ 0, 0, 0, frame_width, frame_height, 1 };
     state.copy_barrier(true);
     dkCmdBufCopyBufferToImage(state.cmd, &source, &view, &rect, 0);
@@ -802,8 +801,8 @@ void DKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             const uint32_t frame_width = static_cast<uint32_t>(frame.image_size.x);
             const uint32_t frame_height = static_cast<uint32_t>(frame.image_size.y);
             const uint64_t size = uint64_t(frame.pitch) * 4 * (frame_height - 1) + uint64_t(frame_width) * 4;
-            if (size <= rings[RING_STAGING].size() / 2 && is_valid_addr_range_size(mem, frame.base.address(), static_cast<uint32_t>(size)))
-                slot = screen_renderer.upload_frame(frame.base.get(mem), frame_width, frame_height, frame.pitch);
+            if (size <= rings[RING_STAGING].size() / 2)
+                slot = screen_renderer.upload_frame(mem, frame.base.address(), frame_width, frame_height, frame.pitch);
             viewport = {
                 .offset_x = 0,
                 .offset_y = 0,

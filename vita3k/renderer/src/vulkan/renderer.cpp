@@ -1703,7 +1703,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 staging = vkutil::Buffer(texture_data_size);
                 staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc_cached);
             }
-            memcpy(staging.mapped_data, frame.base.get(mem), texture_data_size);
+            // The game can have freed the frame since, then it is black
+            const uint32_t frame_bytes = (frame.pitch * (frame.image_size.y - 1) + frame.image_size.x) * 4;
+            if (!read_guest(mem, staging.mapped_data, frame.base.address(), frame_bytes))
+                memset(staging.mapped_data, 0, texture_data_size);
             if (!staging.is_host_coherent())
                 staging.flush(0, texture_data_size);
 #ifdef __SWITCH__
@@ -1778,8 +1781,10 @@ void VKState::log_presentation(const DisplayFrameInfo &frame, bool from_surface,
         height = static_cast<uint32_t>(frame.image_size.y * res_multiplier);
         pixels = surface_cache.dump_frame(frame.base, width, height, frame.pitch);
         stride = width;
-    } else if (const uint32_t *memory = frame.base.cast<const uint32_t>().get(mem)) {
-        pixels.assign(memory, memory + static_cast<size_t>(stride) * height);
+    } else {
+        pixels.resize(static_cast<size_t>(stride) * height);
+        if (!read_guest(mem, pixels.data(), frame.base.address(), static_cast<uint32_t>(pixels.size() * sizeof(uint32_t))))
+            pixels.clear();
     }
     if (pixels.size() < static_cast<size_t>(stride) * height) {
         LOG_INFO("Display: 600 frames in, the shown frame could not be read back");

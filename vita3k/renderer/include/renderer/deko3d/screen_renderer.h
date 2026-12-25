@@ -64,8 +64,8 @@ public:
     void set_filter(const std::string_view &filter);
     void set_vsync(bool enable);
     DisplayRect frame_rect() const;
-    // returns the slot of its image
-    uint32_t upload_frame(const void *pixels, uint32_t frame_width, uint32_t frame_height, uint32_t pitch);
+    // returns the slot of its image, the blank one if the game has freed the frame since
+    uint32_t upload_frame(MemState &mem, Address address, uint32_t frame_width, uint32_t frame_height, uint32_t pitch);
 
 private:
     enum struct Filter {

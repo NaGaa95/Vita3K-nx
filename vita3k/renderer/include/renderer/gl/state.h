@@ -86,6 +86,8 @@ struct GLState : public renderer::State {
     GLSurfaceCache surface_cache;
 
     ScreenRenderer screen_renderer;
+    // the shown frame of a game that draws it without GXM
+    std::vector<uint32_t> frame_pixels;
     OverlayRenderer overlay_renderer;
 
     bool context_is_current = false;
