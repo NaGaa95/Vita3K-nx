@@ -113,6 +113,10 @@ TEST(surface_layout, to_linear_matches_pixel_index) {
         { Type::Tiled, 33, 70, 64, 8 },
         { Type::Swizzled, 64, 32, 64, 4 },
         { Type::Swizzled, 16, 128, 16, 1 },
+        { Type::Swizzled, 4, 64, 4, 2 },
+        { Type::Swizzled, 32, 8, 32, 2 },
+        { Type::Swizzled, 2, 16, 2, 4 },
+        { Type::Swizzled, 8, 32, 8, 8 },
         { Type::Swizzled, 8, 8, 8, 16 },
         { Type::Swizzled, 4, 2, 4, 3 },
     };
@@ -144,7 +148,7 @@ TEST(surface_layout, from_linear_writes_only_the_rect) {
         { Type::Swizzled, 64, 32, 64, 4 },
         { Type::Swizzled, 32, 64, 32, 2 },
     };
-    const Rect rects[] = { { 0, 0, 1, 1 }, { 1, 3, 20, 9 }, { 30, 1, 4, 2 }, { 3, 2, 30, 11 }, { 31, 31, 2, 2 }, { 5, 0, 1, 17 } };
+    const Rect rects[] = { { 0, 0, 1, 1 }, { 1, 3, 20, 9 }, { 30, 1, 4, 2 }, { 3, 2, 30, 11 }, { 31, 31, 2, 2 }, { 5, 0, 1, 17 }, { 4, 8, 12, 16 } };
     for (const Image &image : images) {
         for (const Rect &rect : rects) {
             if (rect.x + rect.width > image.width || rect.y + rect.height > image.height)

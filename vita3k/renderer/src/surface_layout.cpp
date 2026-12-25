@@ -23,6 +23,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace renderer::layout {
 
 // Spreads the low 16 bits of x to the even bits
@@ -66,10 +70,72 @@ uint32_t pixel_index(const Image &image, uint32_t x, uint32_t y) {
     return 0;
 }
 
+#if defined(__ARM_NEON)
+// Copies 4x4 pixels of a swizzled image, which are one after the other in it, to four rows
+template <size_t PixelBytes>
+static void copy_block(const uint8_t *block, uint8_t *linear, uint32_t linear_stride) {
+    if constexpr (PixelBytes == 1) {
+        const uint8x8x2_t pairs = vuzp_u8(vld1_u8(block), vld1_u8(block + 8));
+        const uint16x4x2_t rows = vuzp_u16(vreinterpret_u16_u8(pairs.val[0]), vreinterpret_u16_u8(pairs.val[1]));
+        for (size_t half = 0; half < 2; half++) {
+            const uint32x2_t two_rows = vreinterpret_u32_u16(rows.val[half]);
+            const uint32_t first = vget_lane_u32(two_rows, 0);
+            const uint32_t second = vget_lane_u32(two_rows, 1);
+            std::memcpy(linear + half * 2 * linear_stride, &first, sizeof(first));
+            std::memcpy(linear + (half * 2 + 1) * linear_stride, &second, sizeof(second));
+        }
+    } else if constexpr (PixelBytes == 2) {
+        const uint16x8x2_t pairs = vuzpq_u16(vreinterpretq_u16_u8(vld1q_u8(block)), vreinterpretq_u16_u8(vld1q_u8(block + 16)));
+        const uint32x4x2_t rows = vuzpq_u32(vreinterpretq_u32_u16(pairs.val[0]), vreinterpretq_u32_u16(pairs.val[1]));
+        for (size_t half = 0; half < 2; half++) {
+            const uint8x16_t two_rows = vreinterpretq_u8_u32(rows.val[half]);
+            vst1_u8(linear + half * 2 * linear_stride, vget_low_u8(two_rows));
+            vst1_u8(linear + (half * 2 + 1) * linear_stride, vget_high_u8(two_rows));
+        }
+    } else if constexpr (PixelBytes == 4) {
+        for (size_t row = 0; row < 4; row += 2) {
+            const uint32x4x2_t rows = vuzpq_u32(vreinterpretq_u32_u8(vld1q_u8(block + row * 8)), vreinterpretq_u32_u8(vld1q_u8(block + row * 8 + 32)));
+            vst1q_u8(linear + row * linear_stride, vreinterpretq_u8_u32(rows.val[0]));
+            vst1q_u8(linear + (row + 1) * linear_stride, vreinterpretq_u8_u32(rows.val[1]));
+        }
+    } else {
+        for (size_t row = 0; row < 4; row += 2) {
+            for (size_t half = 0; half < 2; half++) {
+                const uint8_t *const pixels = block + row * 16 + half * 64;
+                uint8_t *const out = linear + row * linear_stride + half * 16;
+                const uint8x16_t left = vld1q_u8(pixels);
+                const uint8x16_t right = vld1q_u8(pixels + 16);
+                vst1q_u8(out, vcombine_u8(vget_low_u8(left), vget_low_u8(right)));
+                vst1q_u8(out + linear_stride, vcombine_u8(vget_high_u8(left), vget_high_u8(right)));
+            }
+        }
+    }
+}
+#endif
+
 // The place of a pixel in a swizzled image is the sum of a part for its column and one for its row, so each part is only
 // computed once
 template <size_t PixelBytes, bool ToLinear, typename GuestPtr, typename LinearPtr>
 static void copy_swizzled(const Image &image, GuestPtr guest, LinearPtr linear, uint32_t linear_stride, const Rect &rect) {
+#if defined(__ARM_NEON)
+    if constexpr (ToLinear && PixelBytes <= 8 && PixelBytes != 3) {
+        if (std::min(image.width, image.height) >= 4 && (rect.x | rect.y | rect.width | rect.height) % 4 == 0) {
+            std::vector<uint32_t> blocks(rect.width / 4);
+            for (uint32_t i = 0; i < blocks.size(); i++)
+                blocks[i] = swizzled_index(rect.x + i * 4, 0, image.width, image.height) * static_cast<uint32_t>(PixelBytes);
+
+            for (uint32_t y = rect.y; y < rect.y + rect.height; y += 4) {
+                const uint8_t *const guest_rows = guest + static_cast<size_t>(swizzled_index(0, y, image.width, image.height)) * PixelBytes;
+                uint8_t *linear_rows = linear + static_cast<size_t>(y) * linear_stride + static_cast<size_t>(rect.x) * PixelBytes;
+                for (const uint32_t block : blocks) {
+                    copy_block<PixelBytes>(guest_rows + block, linear_rows, linear_stride);
+                    linear_rows += 4 * PixelBytes;
+                }
+            }
+            return;
+        }
+    }
+#endif
     std::vector<uint32_t> columns(rect.width);
     for (uint32_t x = 0; x < rect.width; x++)
         columns[x] = swizzled_index(rect.x + x, 0, image.width, image.height) * static_cast<uint32_t>(PixelBytes);
