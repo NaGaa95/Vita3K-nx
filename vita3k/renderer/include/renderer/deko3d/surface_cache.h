@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <renderer/completion.h>
 #include <renderer/deko3d/types.h>
 
 #include <gxm/types.h>
@@ -256,8 +257,6 @@ struct SurfaceRetrieveResult {
     uint32_t raw_slot = BLANK_IMAGE_SLOT;
 };
 
-using CallbackRequestFunction = std::function<void()>;
-
 class DKSurfaceCache {
 private:
     DKState &state;
@@ -285,17 +284,13 @@ private:
     lru::Queue<ColorSurfaceCacheInfo> color_surface_queue;
     lru::Queue<DepthStencilSurfaceCacheInfo> ds_surface_queue;
 
-    // contains the addresses of the surfaces that are the target
-    // of a transfer operation from a surface in the GPU in the current frame
-    std::vector<Address> cpu_surfaces_changed;
-
     // surface read back for a transfer
     std::vector<uint32_t> transfer_pixels;
     const Image *transfer_source_image = nullptr;
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held while the wait thread converts a surface
+    // held while the completion thread converts a surface
     std::mutex post_sync_mutex;
 
     DKRenderTarget *target = nullptr;
@@ -351,19 +346,15 @@ public:
     void retrieve_scene_targets(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
         SurfaceRetrieveResult &color_result, SurfaceRetrieveResult &ds_result, uint32_t &width, uint32_t &height);
 
-    // Check if the address is one of a used surface
-    // If it is the case, this function returns true, moves the callback
-    // synchronize the surface back to the RAM then only call the callback
-    // if this call is used for a copy or similar operation set the changed address to the destination
-    // so that subsequent calls to check_for_surface with the target destination also get delayed
-    bool check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size = 0);
+    // A transfer reads from the address: what scene ends left on the GPU of the surface there is written back first
+    void store_transfer_source(Address source_address, uint32_t source_size);
     // Called when a transfer writes to address without going through its surface, if it has one
     void note_cpu_write(Address address);
     std::map<Address, ColorSurfaceCacheInfo *>::iterator find_color_surface_containing(Address address, uint32_t size);
 
-    // if non-null, the result must be sent with send_surface_sync once its commands are submitted
+    // if non-null, the work of surface_sync_work must be queued once its commands are submitted
     ColorSurfaceCacheInfo *perform_surface_sync(BufferSyncRequest &copy, bool scene_end = false);
-    void send_surface_sync(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy);
+    std::optional<HostWork> surface_sync_work(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy);
 
     // Called after the render has been done
     void perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request);
@@ -375,10 +366,6 @@ public:
 
     void set_render_target(DKRenderTarget *new_target) {
         target = new_target;
-    }
-
-    void clear_surfaces_changed() {
-        cpu_surfaces_changed.clear();
     }
 
 #ifdef VITA3K_IDENTITY_MEMORY

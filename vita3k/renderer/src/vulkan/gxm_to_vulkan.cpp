@@ -182,14 +182,13 @@ vk::PolygonMode translate_polygon_mode(SceGxmPolygonMode polygon_mode) {
     }
 }
 vk::CullModeFlags translate_cull_mode(SceGxmCullMode cull_mode) {
-    // In gxm, the font face is always counter clockwise
     switch (cull_mode) {
     case SCE_GXM_CULL_NONE:
         return vk::CullModeFlagBits::eNone;
     case SCE_GXM_CULL_CW:
-        return vk::CullModeFlagBits::eBack;
-    case SCE_GXM_CULL_CCW:
         return vk::CullModeFlagBits::eFront;
+    case SCE_GXM_CULL_CCW:
+        return vk::CullModeFlagBits::eBack;
     default:
         LOG_ERROR("Unknown cull mode {}", log_hex(cull_mode));
         return vk::CullModeFlagBits::eNone;
@@ -411,6 +410,7 @@ vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8:
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8S8S8:
     case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
     // TODO: the swizzle for the following format is not fully supported
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
@@ -475,6 +475,9 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
         // 24 bit packed RGB is not supported (on many GPUs), use rgba8 instead
         return vk::Format::eR8G8B8A8Unorm;
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
+        // no format has these component sizes
+        return vk::Format::eR8G8B8A8Unorm;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
         // TODO: we must use either eR5G5B5A1UnormPack16 or eA1R5G5B5UnormPack16 depending on the swizzle
@@ -491,7 +494,7 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
 
     default:
         LOG_ERROR("Unknown format {}", log_hex(format));
-        return {};
+        return vk::Format::eR8G8B8A8Unorm;
     }
 }
 

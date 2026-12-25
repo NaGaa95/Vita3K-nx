@@ -510,6 +510,8 @@ void native_make_import_veneer(uint32_t *veneer, uint32_t nid) {
     code(0xB7626A93, sceGxmSetPrecomputedVertexState)                     \
     code(0xF8952750, sceGxmSetPrecomputedFragmentState)                   \
     code(0xBE5A68EF, sceGxmPrecomputedVertexStateGetDefaultUniformBuffer) \
+    code(0xDBF97ED6, sceGxmPrecomputedStateSetUniformBuffer)              \
+    code(0xB452F1FB, sceGxmPrecomputedStateSetUniformBuffer)              \
     code(0xE1CA72AE, sceGxmSetCullMode)                                   \
     code(0x0DE9AEB7, sceGxmSetTwoSidedEnable)                             \
     code(0x14BD831F, sceGxmSetFrontDepthFunc)                             \

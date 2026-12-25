@@ -514,12 +514,12 @@ void analyze(USSEBlockNode &root, USSEOffset end_offset, const AnalyzeReadFuncti
                     // Some ifs may be trying to jump to parent's merge point. It's also means there's no more content
                     // further in this block.
                     if (branch_from_result->second.pred == 0) {
-                        // Execution changed direction, follow it
+                        // Execution changed direction, follow it. The code before the branch is a node,
+                        // and the code from its destination starts a new one.
                         current_code->size = baddr - current_code->offset;
                         request.block_node->add_children(current_code_inst);
 
-                        const std::uint32_t follow_dest = branch_from_result->second.dest;
-
+                        const USSEOffset follow_dest = branch_from_result->second.dest;
                         if (follow_dest > request.end_offset) {
                             current_code_inst = nullptr;
                             break;

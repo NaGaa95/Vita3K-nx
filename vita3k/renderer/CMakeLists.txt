@@ -16,7 +16,6 @@ add_library(
 	src/gl/texture_formats.cpp
 	src/gl/texture.cpp
 	src/gl/uniforms.cpp
-	src/gl/visibility.cpp
 
 	src/vulkan/allocator.cpp
 	src/vulkan/context.cpp
@@ -41,12 +40,16 @@ add_library(
 	src/texture/yuv.cpp
 
 	src/batch.cpp
+	src/color_store.cpp
+	src/completion.cpp
 	src/creation.cpp
 	src/overlap.cpp
 	src/renderer.cpp
 	src/scene.cpp
 	src/shaders.cpp
 	src/state_set.cpp
+	src/surface_layout.cpp
+	src/surface_tracking.cpp
 	src/sync.cpp
 	src/transfer.cpp
 )
@@ -179,10 +182,19 @@ if(TRACY_ENABLE_ON_CORE_COMPONENTS)
 endif()
 
 if(NOT ANDROID AND NOT SWITCH)
-    add_executable(renderer-format-tests tests/packed_formats.cpp)
-    target_include_directories(renderer-format-tests PRIVATE include)
-    add_test(NAME renderer-formats COMMAND renderer-format-tests)
-    add_executable(renderer-readback-tests tests/readback_rows.cpp)
-    target_include_directories(renderer-readback-tests PRIVATE include)
-    add_test(NAME renderer-readback COMMAND renderer-readback-tests)
+	add_executable(
+		renderer-tests
+		tests/color_store_tests.cpp
+		tests/surface_layout_tests.cpp
+	)
+
+	target_link_libraries(renderer-tests PRIVATE renderer googletest)
+	add_test(NAME renderer COMMAND renderer-tests)
+
+	add_executable(renderer-format-tests tests/packed_formats.cpp)
+	target_include_directories(renderer-format-tests PRIVATE include)
+	add_test(NAME renderer-formats COMMAND renderer-format-tests)
+	add_executable(renderer-readback-tests tests/readback_rows.cpp)
+	target_include_directories(renderer-readback-tests PRIVATE include)
+	add_test(NAME renderer-readback COMMAND renderer-readback-tests)
 endif()

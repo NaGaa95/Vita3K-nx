@@ -903,7 +903,7 @@ private:
     };
     std::vector<MovedHalf> moved_halves(const Operand &dest, const Operand &src, Imm4 dest_mask, int dest_offset, int src_offset);
 
-    spv::Id vtst_impl(Instruction inst, ExtPredicate pred, int zero_test, int sign_test, Imm4 load_mask, bool mask, spv::Id *alu_result = nullptr);
+    spv::Id vtst_impl(Instruction inst, ExtPredicate pred, int zero_test, int sign_test, bool test_crcomb_and, Imm4 load_mask, bool mask, spv::Id *alu_result = nullptr);
 
     // SPIR-V emitter
     spv::Builder &m_b;

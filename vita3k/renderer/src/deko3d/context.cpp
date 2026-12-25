@@ -39,6 +39,10 @@ static void clear_mask(DKContext &context, const float value) {
     DKRenderTarget &rt = *context.render_target;
     const DkCmdBuf cmd = context.state.cmd;
 
+    rt.mask_clear_pending = false;
+    if (!rt.ensure_mask())
+        return;
+
     if (context.in_renderpass)
         context.stop_render_pass();
 
@@ -51,9 +55,6 @@ static void clear_mask(DKContext &context, const float value) {
     context.scissor_dirty = true;
     context.state.draw_barrier();
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, value, value, value, value);
-
-    rt.mask_initialized = true;
-    rt.mask_clear_pending = false;
 }
 
 void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const FeatureState &features) {
@@ -130,8 +131,8 @@ void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const Fe
         rt->mask_may_reject = !context.record.depth_stencil_surface.mask;
         // few games update the mask, the ones are only written when needed
         rt->mask_clear_pending = !rt->mask_may_reject;
-        if (rt->mask_may_reject || !rt->mask_initialized)
-            clear_mask(context, rt->mask_may_reject ? 0.0f : 1.0f);
+        if (rt->mask_may_reject)
+            clear_mask(context, 0.0f);
     }
 
     bool force_load = context.record.depth_stencil_surface.force_load;
@@ -305,9 +306,9 @@ void DKContext::end_visibility_query() {
     is_in_query = false;
 }
 
-// on the wait thread
-void resolve_visibility(const MemState &mem, const VisibilityResolveRequest &request) {
-    for (const VisibilityQuery &query : *request.queries) {
+// on the completion thread
+static void resolve_visibility(const MemState &mem, const std::vector<VisibilityQuery> &queries) {
+    for (const VisibilityQuery &query : queries) {
         armDCacheFlush(const_cast<uint64_t *>(query.reports), QUERY_REPORTS_SIZE);
         const uint64_t samples = query.reports[2] - query.reports[0];
 
@@ -321,13 +322,30 @@ void resolve_visibility(const MemState &mem, const VisibilityResolveRequest &req
         else
             *entry = samples ? 1 : previous;
     }
-    delete request.queries;
 }
 
-void DKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {
+void DKState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+    DKContext &context = static_cast<DKContext &>(scene_context);
+    if (context.is_recording)
+        context.stop_recording();
+}
+
+void DKContext::stop_recording(bool submit) {
     if (!is_recording) {
         LOG_ERROR("Stopping recording while not recording");
         return;
+    }
+
+    // the depth and stencil are cleared even if nothing was drawn
+    if (is_first_scene_draw && (clear_depth || clear_stencil) && current_ds_image != &render_target->depthstencil) {
+        if (in_renderpass)
+            stop_render_pass();
+        // no macroblock is selected without draws, clear the whole target
+        const bool previous_ignore_macroblock = ignore_macroblock;
+        if (last_macroblock_x == static_cast<uint16_t>(~0))
+            ignore_macroblock = true;
+        start_render_pass(false);
+        ignore_macroblock = previous_ignore_macroblock;
     }
 
     if (in_renderpass)
@@ -349,34 +367,26 @@ void DKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
         return;
     }
 
-    const DkFence fence = state.submit();
-
-    state.request_queue.push(FenceWaitRequest{ fence });
+    state.push_fence_wait(state.submit());
 
     if (!visibility_queries.empty()) {
-        auto queries = std::make_unique<std::vector<VisibilityQuery>>(std::move(visibility_queries));
+        const auto [first, last] = std::ranges::minmax_element(visibility_queries, {}, &VisibilityQuery::address);
+        const Address begin = first->address;
+        const Address end = last->address + sizeof(uint32_t);
+        state.completions.push(HostWork{ [&mem = mem, queries = std::move(visibility_queries)]() { resolve_visibility(mem, queries); }, begin, end });
         visibility_queries.clear();
-        if (state.request_queue.push(VisibilityResolveRequest{ queries.get() }))
-            queries.release();
     }
 
-    // The game does not wait for the conversion of small passes, it reads that memory now and then
-    const bool sync_after = surface_info && surface_info->need_post_surface_sync && surface_info->sync_rect_only;
-    if (surface_info && !sync_after)
-        state.surface_cache.send_surface_sync(*surface_info, surface_copy);
-    if (!sync_after)
-        state.release_readback();
-
-    if (notif1.address || notif2.address) {
-        // notifications last
-        NotificationRequest request = {
-            .notifications = { notif1, notif2 },
-        };
-        state.request_queue.push(request);
-    }
-
-    if (sync_after) {
-        state.surface_cache.send_surface_sync(*surface_info, surface_copy);
+    std::optional<HostWork> surface_work;
+    if (surface_info)
+        surface_work = state.surface_cache.surface_sync_work(*surface_info, surface_copy);
+    if (surface_work && surface_info->need_post_surface_sync && surface_info->sync_rect_only) {
+        // The game does not wait for the conversion of small passes, it reads that memory now and then
+        state.late_work.push_back(std::move(*surface_work));
+        state.late_work.push_back(state.readback_done_work());
+    } else {
+        if (surface_work)
+            state.completions.push(std::move(*surface_work));
         state.release_readback();
     }
 }
@@ -405,8 +415,7 @@ void DKContext::check_for_macroblock_change(bool is_draw) {
                 // no need to copy the texture after this pass
                 stop_render_pass();
             } else {
-                const SceGxmNotification empty_notification{};
-                stop_recording(empty_notification, empty_notification, false);
+                stop_recording(false);
                 start_recording();
                 scene_timestamp++;
             }
@@ -423,9 +432,8 @@ void mid_scene_flush(DKContext &context, const SceGxmNotification notification) 
 
     dkCmdBufBarrier(context.state.cmd, DkBarrier_Primitives, 0);
 
-    const SceGxmNotification empty_notification = { Ptr<uint32_t>(0), 0 };
-    const bool submit = notification.address.address() != 0;
-    context.stop_recording(notification, empty_notification, submit);
+    // a notification waits for this part of the scene
+    context.stop_recording(notification.address.address() != 0);
     context.start_recording();
     context.scene_timestamp++;
 }

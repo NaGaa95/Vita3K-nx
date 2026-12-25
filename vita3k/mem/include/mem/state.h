@@ -25,7 +25,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <vector>
 
 struct AllocMemPage {
@@ -35,6 +34,14 @@ struct AllocMemPage {
 
 static_assert(sizeof(AllocMemPage) == 4);
 
+// The bits of a page's state
+// What the guest may do with the page, a MemPerm. None for a page that no allocation holds or that
+// isn't mapped to the guest.
+constexpr uint8_t PAGE_PERM_MASK = 0x3;
+// A protection holds the page back from the host, so an access to it faults
+constexpr uint8_t PAGE_PROTECTED = 0x4;
+
+using PageStates = std::unique_ptr<std::atomic<uint8_t>[]>;
 using PagePtr = uint8_t *;
 using Memory = std::unique_ptr<uint8_t[], std::function<void(uint8_t *)>>;
 using AllocPageTable = std::unique_ptr<AllocMemPage[]>;
@@ -44,6 +51,7 @@ using PageNameMap = std::map<int, std::string>;
 struct ProtectBlockInfo {
     uint32_t size = 0;
     ProtectCallback callback;
+    ProtectResolveCallback resolve;
     uint64_t id = 0;
 };
 
@@ -64,31 +72,27 @@ using ProtectSegmentTrees = std::map<Address, ProtectSegmentInfo, std::greater<>
 struct MemExternalMapping {
     Address address;
     uint32_t size;
-    // The page-table entry that backed this range before it was redirected to the
-    // external (GPU) buffer. Saved so remove_external_mapping can restore the real
-    // backing without assuming a linear address space (&mem.memory[addr] is wrong on
-    // the Switch's non-linear pool). On desktop this is just mem.memory.get().
-    uint8_t *original_entry = nullptr;
 #ifdef __SWITCH__
-    // A normal Switch guest allocation has one constant entry because its pool
-    // pages are contiguous. Preserve every entry as well so an unusual GXM map
-    // spanning allocation boundaries can still be restored correctly.
+    // The page table entries the range had, which point into the pool. They are all the same for
+    // one guest allocation, whose pool pages are contiguous.
     std::vector<uint8_t *> original_entries;
 #endif
 };
 
 struct MemState {
-    std::mutex generation_mutex;
-    std::mutex protect_mutex;
+    // Guards everything below but the memory itself. Only the functions of mem take it, and the fault
+    // handler takes it too, so nothing that holds it touches guest memory that may fault.
+    std::mutex mutex;
 
     uint32_t host_page_size = 0;
     Memory memory;
     AllocPageTable alloc_table;
     BitmapAllocator allocator;
+    // The state of each page, its PAGE_ bits. Written with the mutex held, and read without it by
+    // the checks of a guest address.
+    PageStates pages;
     ProtectSegmentTrees protect_tree;
     uint64_t next_protect_id = 1;
-    std::mutex protected_pages_mutex;
-    std::set<Address> protected_pages;
 
     PageNameMap page_name_map;
 

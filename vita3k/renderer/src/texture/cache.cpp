@@ -18,6 +18,8 @@
 #include <renderer/functions.h>
 
 #include <renderer/profile.h>
+#include <renderer/surface_layout.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/texture_cache.h>
 
 #include <gxm/functions.h>
@@ -57,7 +59,7 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, 
     uint64_t data_hash = 0;
 
     // Queued binds may reference memory the guest has already unmapped.
-    if (data.address() && !is_valid_addr_range(mem, data.address(), data.address() + texture_size)) {
+    if (data.address() && !is_valid_addr_len(mem, data.address(), texture_size)) {
         LOG_WARN_ONCE("Texture data not in valid memory (addr=0x{:08X} size={}), not hashing", data.address(), texture_size);
         return 0;
     }
@@ -402,6 +404,19 @@ uint32_t cube_face_stride(const SceGxmTexture &texture) {
     }
     return align(size, face_align_bytes);
 }
+
+void finish_writes_to_texture(State &state, MemState &mem, const SceGxmTexture &texture) {
+    if (!may_have_unfinished_writes(state))
+        return;
+
+    const Address data = texture.data_addr << 2;
+    finish_writes_to(state, mem, data, data + texture_source_size(texture));
+    const SceGxmTextureBaseFormat format = gxm::get_base_format(gxm::get_format(texture));
+    if (gxm::is_paletted_format(format)) {
+        const Address palette = texture.palette_addr << 6;
+        finish_writes_to(state, mem, palette, palette + (format == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 : 256) * sizeof(uint32_t));
+    }
+}
 } // namespace texture
 
 using namespace texture;
@@ -584,7 +599,7 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             // bpp may retain the expanded palette size from the previous mip.
             const uint32_t src_read_size = (pixels_per_stride * memory_height * gxm::bits_per_pixel(base_format)) / 8;
             const Address src_address = (gxm_texture.data_addr << 2) + total_source_so_far;
-            if (!is_valid_addr_range(mem, src_address, src_address + src_read_size)) {
+            if (!is_valid_addr_len(mem, src_address, src_read_size)) {
                 LOG_WARN_ONCE("Texture upload source is not in valid memory (addr=0x{:08X} size={}), skipping upload", src_address, src_read_size);
                 break;
             }
@@ -717,12 +732,12 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             if (is_swizzled && (gxm::is_bcn_format(base_format) || gxm::is_etc_format(base_format)))
                 // just unswizzle the blocks
                 resolve_z_order_compressed_texture(base_format, texture_pixels_lineared.data(), pixels, pixels_per_stride, memory_height);
-            else if (is_swizzled)
-                swizzled_texture_to_linear_texture(texture_pixels_lineared.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height,
-                    static_cast<std::uint8_t>(bpp));
-            else
-                tiled_texture_to_linear_texture(texture_pixels_lineared.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height,
-                    static_cast<std::uint8_t>(bpp));
+            else if (bpp % 8 == 0) {
+                const layout::Image image{ is_swizzled ? layout::Type::Swizzled : layout::Type::Tiled, pixels_per_stride, memory_height,
+                    pixels_per_stride, bpp / 8 };
+                layout::to_linear(image, static_cast<const uint8_t *>(pixels), texture_pixels_lineared.data(), pixels_per_stride * (bpp / 8),
+                    { 0, 0, pixels_per_stride, memory_height });
+            }
 
             pixels = texture_pixels_lineared.data();
         }
@@ -950,7 +965,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // Texture not found in cache.
         // Hash all mip levels, falling back to the first when the full range is unmapped.
         uint32_t texture_size = gxm::texture_size(gxm_texture);
-        if (texture_size > 0 && !is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + texture_size))
+        if (texture_size > 0 && !is_valid_addr_len(mem, gxm_texture.data_addr << 2, texture_size))
             texture_size = gxm::texture_size_first_mip(gxm_texture);
 
         // the xor 1 is to make sure it won't be the same as hash_texture_nostride
@@ -985,7 +1000,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // A rotating palette can replace the entry without a write to the
         // shared index pages. Do not accumulate callbacks for its old keys.
         if (info->protect_id) {
-            remove_protect(mem, align(static_cast<Address>(info->texture.data_addr << 2), mem.host_page_size), info->protect_id);
+            remove_protect_by_id(mem, align(static_cast<Address>(info->texture.data_addr << 2), mem.host_page_size), info->protect_id);
             info->protect_id = 0;
         }
 #endif
@@ -1077,7 +1092,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         uint64_t *watch = nullptr;
 #ifdef VITA3K_IDENTITY_MEMORY
         if (info->protect_id)
-            remove_protect(mem, range_protect_begin, info->protect_id);
+            remove_protect_by_id(mem, range_protect_begin, info->protect_id);
         watch = &info->protect_id;
 #endif
         add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
@@ -1086,7 +1101,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             }
 
             return true;
-        }, watch);
+        }, {}, watch);
     };
 
     importing_texture = false;

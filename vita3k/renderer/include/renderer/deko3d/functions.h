@@ -37,8 +37,6 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
 
 void mid_scene_flush(DKContext &context, const SceGxmNotification notification);
 void new_frame(DKContext &context);
-void signal_sync_object(DKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp);
-void resolve_visibility(const MemState &mem, const VisibilityResolveRequest &request);
 
 void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const FeatureState &features);
 void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data);

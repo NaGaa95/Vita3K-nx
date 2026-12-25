@@ -118,6 +118,7 @@ struct GxmStencilStateValues {
 
 // we hash the first part of this state as a key for the pipeline cache in vulkan
 struct GxmRecordState {
+    // The shaders translated for the programs and textures, see update_shader_hashes
     Sha256Hash vertex_program_hash;
     Sha256Hash fragment_program_hash;
 
@@ -148,6 +149,7 @@ struct GxmRecordState {
     // with the viewport disabled (pre-transformed screen-space vertices), face culling is bypassed
     bool viewport_flat = false;
 
+    bool unclamped_depth = false;
     uint8_t _padding[4] = {};
 
     // Do not put any state not used for the Vulkan pipeline creation before vertex_streams
@@ -157,7 +159,7 @@ struct GxmRecordState {
     Ptr<SceGxmFragmentProgram> fragment_program;
     Ptr<SceGxmVertexProgram> vertex_program;
 
-    SceGxmColorSurface color_surface;
+    SceGxmColorSurface color_surface{};
     SceGxmDepthStencilSurface depth_stencil_surface;
 
     std::array<float, 4> viewport_flip = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -302,9 +304,16 @@ struct VertexProgram : ShaderProgram {
     uint32_t varying_location_mask = 0x00ffffff;
 };
 
+// A program of the shader cache manifest, shared by both backends. The hashes are those of update_shader_hashes.
 struct ShadersHash {
+    // OpenGL only: the variant of the program which writes the window depth (see shader::Hints::gl_depth_replacement)
+    static constexpr uint32_t GL_DEPTH_REPLACEMENT = 1 << 0;
+
     Sha256Hash frag;
     Sha256Hash vert;
+    uint32_t flags = 0;
+
+    bool operator==(const ShadersHash &) const = default;
 };
 
 struct RenderTarget {
@@ -313,6 +322,9 @@ struct RenderTarget {
     bool has_macroblock_sync;
     // a scene of this render target without color surface read the fragment color back in a way that can affect depth or stencil
     bool color_observed_without_surface = false;
+    // In guest pixels, whatever the resolution multiplier is
+    uint16_t guest_width;
+    uint16_t guest_height;
     uint16_t macroblock_width;
     uint16_t macroblock_height;
     virtual ~RenderTarget() = default;

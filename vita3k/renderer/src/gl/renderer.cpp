@@ -17,12 +17,12 @@
 
 #include <renderer/functions.h>
 #include <renderer/profile.h>
+#include <renderer/shaders.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
 
 #include <renderer/gl/functions.h>
 #include <renderer/gl/types.h>
-#include <renderer/texture/packed.h>
 
 #include <shader/spirv_recompiler.h>
 #include <shader/usse_program_analyzer.h>
@@ -35,6 +35,8 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <mem/functions.h>
+#include <util/align.h>
 #include <util/log.h>
 
 #include <SDL3/SDL_cpuinfo.h>
@@ -43,15 +45,17 @@
 #include <Windows.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string_view>
-#include <vector>
 
 #ifdef __SWITCH__
 #include <fstream>
@@ -117,6 +121,16 @@ GLContext::GLContext()
     , fragment_info_uniform_buffer(GL_UNIFORM_BUFFER, INFO_RING_SIZE) {
     std::memset(&previous_vert_info, 0, sizeof(shader::RenderVertUniformBlock));
     std::memset(&previous_frag_info, 0, sizeof(shader::RenderFragUniformBlock));
+    bound_samplers.fill(0xFFFFFFFFu);
+}
+
+GLContext::~GLContext() {
+    for (const auto &query : visibility_queries) {
+        if (query.query)
+            glDeleteQueries(1, &query.query);
+    }
+    for (const auto &[mode, sampler] : point_surface_samplers)
+        glDeleteSamplers(1, &sampler);
 }
 
 static GLenum translate_blend_func(SceGxmBlendFunc src) {
@@ -231,6 +245,27 @@ static void debug_output_callback(GLenum source, GLenum type, GLuint id, GLenum 
 }
 #endif
 
+// The functions of GL_AMD_gpu_shader_half_float, such as packFloat2x16, need GLSL 4.50: with 4.30 the RX 9070 XT's
+// driver takes the half types but not them. Compile them, with the header of the translated shaders, before using them
+// in case a driver lists the extension without them.
+static bool compiles_amd_half_float() {
+    const char *source = "#version 450\n"
+                         "#extension GL_AMD_gpu_shader_half_float : require\n"
+                         "layout(location = 0) out vec4 color;\n"
+                         "uniform uint value;\n"
+                         "void main() {\n"
+                         "    vec2 halves = vec2(unpackFloat2x16(value));\n"
+                         "    color = vec4(uintBitsToFloat(packFloat2x16(f16vec2(halves))), halves, 0.0);\n"
+                         "}\n";
+    const GLuint shader = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    glDeleteShader(shader);
+    return compiled == GL_TRUE;
+}
+
 bool create(std::unique_ptr<State> &state, const Config &config) {
     auto &gl_state = dynamic_cast<GLState &>(*state);
 
@@ -276,6 +311,7 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
     bool support_buffer_storage = GLAD_GL_VERSION_4_4;
     bool support_get_texture_sub_image = GLAD_GL_VERSION_4_5;
     bool support_clear_texture = GLAD_GL_VERSION_4_4;
+    bool support_amd_half_float = false;
     std::unordered_map<std::string, bool *> check_extensions = {
         { "GL_ARB_buffer_storage", &support_buffer_storage },
         { "GL_ARB_clear_texture", &support_clear_texture },
@@ -286,10 +322,20 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         { "GL_ARB_get_texture_sub_image", &support_get_texture_sub_image },
         { "GL_EXT_shader_image_load_formatted", &gl_state.features.support_unknown_format },
         { "GL_EXT_texture_sRGB_decode", &gl_state.surface_cache.support_srgb_decode },
+#ifndef __ANDROID__
+        { "GL_NV_depth_buffer_float", &gl_state.surface_cache.support_unclamped_depth },
+#endif
         // Deliberately not part of FeatureState: this does not change the shaders we generate,
         // so it must not end up in get_features_mask() and invalidate the shader cache.
         { "GL_ARB_parallel_shader_compile", &gl_state.support_parallel_shader_compile },
-        { "GL_KHR_parallel_shader_compile", &gl_state.support_parallel_shader_compile }
+        { "GL_KHR_parallel_shader_compile", &gl_state.support_parallel_shader_compile },
+#ifndef __ANDROID__
+        { "GL_ARB_clip_control", &gl_state.features.support_zero_to_one_depth },
+#endif
+#ifndef __SWITCH__
+        // Mesa lists it too, but its packHalf2x16 rounds to nearest already
+        { "GL_AMD_gpu_shader_half_float", &support_amd_half_float },
+#endif
     };
 
     for (int i = 0; i < total_extensions; i++) {
@@ -310,12 +356,31 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         glad_glBufferStorage = reinterpret_cast<PFNGLBUFFERSTORAGEPROC>(s_frame->get_proc_address("glBufferStorage"));
     if (support_get_texture_sub_image && !glad_glGetTextureSubImage)
         glad_glGetTextureSubImage = reinterpret_cast<PFNGLGETTEXTURESUBIMAGEPROC>(s_frame->get_proc_address("glGetTextureSubImage"));
-    // Without this, native OpenGL silently clears the mask texture through a
-    // framebuffer instead of ClearTexImage, which is the one hot path where it
-    // diverges from Zink. ARB_clear_texture is always advertised by Mesa.
-    if (support_clear_texture && !glad_glClearTexImage)
+    // Without these, native OpenGL clears the mask texture and new surfaces with an upload.
+    // ARB_clear_texture is always advertised by Mesa.
+    if (support_clear_texture && !glad_glClearTexImage) {
         glad_glClearTexImage = reinterpret_cast<PFNGLCLEARTEXIMAGEPROC>(s_frame->get_proc_address("glClearTexImage"));
+        glad_glClearTexSubImage = reinterpret_cast<PFNGLCLEARTEXSUBIMAGEPROC>(s_frame->get_proc_address("glClearTexSubImage"));
+    }
     gl_state.features.support_get_texture_sub_image = support_get_texture_sub_image && glad_glGetTextureSubImage;
+
+    if (gl_state.surface_cache.support_unclamped_depth) {
+        gl_state.clear_depth_unclamped = reinterpret_cast<decltype(gl_state.clear_depth_unclamped)>(s_frame->get_proc_address("glClearDepthdNV"));
+        gl_state.surface_cache.support_unclamped_depth = gl_state.clear_depth_unclamped != nullptr;
+    }
+
+    LOG_INFO("OpenGL unnormalized depth: {}", gl_state.surface_cache.support_unclamped_depth ? "NV floating depth enabled" : "normalized fallback");
+#ifndef __ANDROID__
+    gl_state.support_vertex_attrib_binding = glBindVertexBuffer && glVertexAttribFormat && glVertexAttribIFormat && glVertexAttribBinding && glVertexBindingDivisor;
+#endif
+
+#ifndef __ANDROID__
+    // Depth clamped to 0 must stay exactly 0, which the [-1,1] remap in the shader does not guarantee
+    if (gl_state.features.support_zero_to_one_depth && glClipControl)
+        glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    else
+        gl_state.features.support_zero_to_one_depth = false;
+#endif
 
     if (gl_state.features.direct_fragcolor) {
         LOG_INFO("Your GPU supports direct access to last fragment color. Your performance with programmable blending games will be optimized.");
@@ -366,7 +431,15 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         LOG_WARN("Mask bit emulation is disabled by the settings");
 #endif
 
-    gl_state.features.preserve_f16_nan_as_u16 = true;
+    // packHalf2x16 truncates on AMD, where a Vita rounds each half to the nearest. AMD's half floats convert
+    // rounding to nearest, in one instruction. The SPIR-V path keeps packHalf2x16: OpenGL SPIR-V has no Float16
+    // capability.
+    gl_state.features.use_f16_conversion = support_amd_half_float && !config.spirv_shader && compiles_amd_half_float();
+    if (gl_state.features.use_f16_conversion)
+        LOG_INFO("Converting halves with GL_AMD_gpu_shader_half_float");
+    else if (support_amd_half_float && !config.spirv_shader)
+        LOG_WARN("GL_AMD_gpu_shader_half_float is listed but its packFloat2x16 does not compile, packing halves with packHalf2x16");
+    gl_state.features.emulate_vita_precision = config.current_config.high_accuracy;
 
     // The mask sampler of SPIR-V shaders needs its own unit, and a place among the samplers of the
     // fragment stage next to the ones of the guest
@@ -379,18 +452,15 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         LOG_WARN("SPIR-V shaders are not used: the context has no texture unit left for the mask");
         gl_state.features.spirv_shader = false;
     }
+    gl_state.spirv_amd_glsl_fallback = gl_state.features.spirv_shader && is_amd_driver();
+
+    // blending into the raw storage goes through a float view of it
+    gl_state.features.preserve_f16_nan_as_u16 = !gl_state.features.direct_fragcolor && glTextureView;
 
     return gl_state.init();
 }
 
 bool GLState::init() {
-    if (!raw_dummy_texture.init(glGenTextures, glDeleteTextures))
-        return false;
-    glBindTexture(GL_TEXTURE_2D, raw_dummy_texture[0]);
-    const uint16_t zero[4]{};
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16UI, 1, 1, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, zero);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
     if (!screen_renderer.init(static_assets, surface_cache.support_srgb_decode)) {
         LOG_ERROR("Failed to initialize screen renderer");
         return false;
@@ -402,29 +472,29 @@ bool GLState::init() {
         LOG_WARN("Failed to initialize overlay renderer, overlays will be disabled");
     }
 
-    shader_version = fmt::format("v{}-hdr1", shader::CURRENT_VERSION);
-    shader_version += "raw1";
-
-#ifdef __SWITCH__
-    // The generated GLSL differs with the mask bit, and native OpenGL shares
-    // this cache directory with Zink. Keep the two in separate namespaces so
-    // neither reads the other's text.
-    if (!features.use_mask_bit)
-        shader_version += "nomask";
-#endif
-
     return true;
+}
+
+void GLState::update_shader_version() {
+    shader_version = fmt::format("v{}{}{}{}", shader::CURRENT_VERSION, shader_variant, (features.use_mask_bit && !mask_used) ? "nm" : "", side_disable_used ? "" : "ns");
 }
 
 void GLState::late_init(const Config &cfg, const std::string_view game_id, MemState &mem) {
     use_spirv = features.spirv_shader && cfg.current_config.spirv_shader;
     features.filter_upscaled_surfaces = cfg.current_config.resolution_multiplier > 1.0f;
-    if (features.filter_upscaled_surfaces)
-        shader_version += "up";
-    features.saturate_f16 = cfg.current_config.force_full_precision;
-    if (features.saturate_f16)
-        shader_version += "sat";
+#ifdef __SWITCH__
+    // it makes shaders with many halves twice as large
+    features.emulate_vita_precision = cfg.current_config.force_full_precision;
+#endif
+    // The translation depends on these too, and Zink shares the cache folder with the native driver
+    shader_variant = fmt::format("{}{}{}{}", features.use_mask_bit ? "" : "nomask", features.support_zero_to_one_depth ? "zo" : "",
+        features.filter_upscaled_surfaces ? "up" : "", features.emulate_vita_precision ? "acc" : "");
+    update_shader_version();
     shader_debug_dump = cfg.current_config.shader_debug_dump;
+#ifdef __SWITCH__
+    // the Switch can't resume a page fault
+    can_protect_memory = false;
+#endif
 #if defined(VITA3K_IDENTITY_MEMORY)
     // Guest memory can be write-protected here (mem.cpp, write tracking), and
     // with OpenGL the GPU never writes guest memory, so protection sees every
@@ -483,7 +553,10 @@ bool create(GLState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRende
         glBindTexture(GL_TEXTURE_2D, render_target->masktexture[0]);
         // we need to make the masktexture format immutable, otherwise image load operations
         // won't work on mesa drivers
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_target->width, render_target->height);
+        const uint16_t mask_scale = (params.multisampleMode == SCE_GXM_MULTISAMPLE_4X) ? 2 : 1;
+        render_target->mask_width = render_target->width * mask_scale;
+        render_target->mask_height = render_target->height * mask_scale;
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_target->mask_width, render_target->mask_height);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glBindFramebuffer(GL_FRAMEBUFFER, render_target->maskbuffer[0]);
@@ -530,14 +603,27 @@ bool create(std::unique_ptr<FragmentProgram> &fp, GLState &state, const SceGxmPr
 
 bool create(std::unique_ptr<VertexProgram> &vp, GLState &state, const SceGxmProgram &program) {
     R_PROFILE(__func__);
-    vp = std::make_unique<GLVertexProgram>();
-    vp->buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
+    static std::atomic<uint64_t> next_vertex_program_id{ 1 };
+    auto gl_vp = std::make_unique<GLVertexProgram>();
+    gl_vp->id = next_vertex_program_id.fetch_add(1, std::memory_order_relaxed);
+    gl_vp->buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
+    vp = std::move(gl_vp);
 
     return true;
 }
 
-void set_context(GLState &state, GLContext &context, const MemState &mem, const GLRenderTarget *rt, const FeatureState &features) {
+void set_context(GLState &state, GLContext &context, MemState &mem, const GLRenderTarget *rt, const FeatureState &features) {
     R_PROFILE(__func__);
+
+    if (state.last_scene_context != &context) {
+        context.invalidate_host_bindings();
+        state.last_scene_context = &context;
+    }
+    // a deleted render target or surface may hand its texture name to a new one between scenes
+    context.bound_color_image_tex = ~0u;
+    context.bound_raw_image_tex = ~0u;
+    context.bound_mask_image_tex = ~0u;
+    context.bound_mask_sampler_tex = ~0u;
 
     bind_fundamental(context);
 
@@ -552,13 +638,10 @@ void set_context(GLState &state, GLContext &context, const MemState &mem, const 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     if (color_surface_fin->data.address() == 0) {
         color_surface_fin = nullptr;
+        // As with Vulkan, draw a multisampled scene without color surface at the render target size:
+        // its depth is stretched to one texel per sample when sampled
+        context.record.color_surface.downscale = context.render_target && context.render_target->multisample_mode;
     }
-    context.record.is_gamma_corrected = color_surface_fin && color_surface_fin->gamma
-        && color::translate_internal_format(gxm::get_base_format(color_surface_fin->colorFormat)) == GL_RGBA8;
-    if (context.record.is_gamma_corrected)
-        glEnable(GL_FRAMEBUFFER_SRGB);
-    else
-        glDisable(GL_FRAMEBUFFER_SRGB);
 
     SceGxmDepthStencilSurface *ds_surface_fin = &context.record.depth_stencil_surface;
     if ((ds_surface_fin->depth_data.address() == 0) && (ds_surface_fin->stencil_data.address() == 0)) {
@@ -566,11 +649,13 @@ void set_context(GLState &state, GLContext &context, const MemState &mem, const 
     }
 
     GLuint current_color_attachment_handle = 0;
+    GLuint current_ds_attachment_handle = 0;
     std::uint16_t current_framebuffer_height = 0;
 
     context.current_framebuffer = state.surface_cache.retrieve_framebuffer_handle(
-        state, mem, color_surface_fin, ds_surface_fin, &current_color_attachment_handle, nullptr, &current_framebuffer_height);
+        state, mem, color_surface_fin, ds_surface_fin, &current_color_attachment_handle, &current_ds_attachment_handle, &current_framebuffer_height);
     context.current_color_attachment = current_color_attachment_handle;
+    context.current_ds_attachment = current_ds_attachment_handle;
     context.current_framebuffer_height = current_framebuffer_height;
     // with macroblock sync, each macroblock is written to memory before the next one is rendered
     const bool macroblock_sync = context.render_target && context.render_target->has_macroblock_sync;
@@ -580,364 +665,364 @@ void set_context(GLState &state, GLContext &context, const MemState &mem, const 
 
     glBindFramebuffer(GL_FRAMEBUFFER, context.current_framebuffer);
 
-    if (context.record.region_clip_mode != SCE_GXM_REGION_CLIP_NONE) {
-        glDisable(GL_SCISSOR_TEST);
+    if (state.surface_cache.support_srgb_decode) {
+        state.srgb_writes = color_surface_fin && color_surface_fin->gamma;
+        if (state.srgb_writes) {
+            glEnable(GL_FRAMEBUFFER_SRGB);
+        } else {
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        }
     }
+
+    // the clears are for the whole target
+    glDisable(GL_SCISSOR_TEST);
 
     if (state.features.use_mask_bit)
         sync_mask(state, context, mem);
 
+    context.state_cache.invalidate();
     // TODO: Take request to force load from given memory
     // Sync depth/stencil based on depth stencil surface.
-    sync_depth_stencil_data(context.record);
-    sync_depth_func(context.record.front_depth_func, true);
-    sync_depth_func(context.record.back_depth_func, false);
-    sync_depth_write_enable(context.record.front_depth_write_mode, true);
-    sync_depth_write_enable(context.record.back_depth_write_mode, false);
+    if (ds_surface_fin && !state.surface_cache.begin_depth_stencil_scene(*ds_surface_fin))
+        context.record.depth_stencil_surface.force_load = 0;
+    sync_depth_stencil_data(state, context.record);
+    sync_depth_func(context, context.record.front_depth_func, true);
+    sync_depth_func(context, context.record.back_depth_func, false);
+    sync_depth_write_enable(context, context.record.front_depth_write_mode, true);
+    sync_depth_write_enable(context, context.record.back_depth_write_mode, false);
 
-    sync_stencil_func(context.record, true);
-    sync_stencil_func(context.record, false);
+    sync_stencil_func(context, context.record, true);
+    sync_stencil_func(context, context.record, false);
 
-    if (context.record.region_clip_mode != SCE_GXM_REGION_CLIP_NONE) {
-        glEnable(GL_SCISSOR_TEST);
-    }
+    // from the record again, GL would wait for its thread to tell what it was
+    sync_clipping(state, context);
 }
 
-static std::map<SceGxmColorFormat, std::pair<GLenum, GLenum>> GXM_COLOR_FORMAT_TO_GL_FORMAT = {
-    { SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, { GL_RGBA, GL_UNSIGNED_INT_8_8_8_8_REV } },
-    { SCE_GXM_COLOR_FORMAT_U8U8U8U8_ARGB, { GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV } },
-    { SCE_GXM_COLOR_FORMAT_U8U8U8U8_RGBA, { GL_RGBA, GL_UNSIGNED_BYTE } },
-    { SCE_GXM_COLOR_FORMAT_U4U4U4U4_ABGR, { GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4_REV } },
-    { SCE_GXM_COLOR_FORMAT_U4U4U4U4_ARGB, { GL_BGRA, GL_UNSIGNED_SHORT_4_4_4_4_REV } },
-    { SCE_GXM_COLOR_FORMAT_U4U4U4U4_RGBA, { GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4 } },
-    { SCE_GXM_COLOR_FORMAT_U4U4U4U4_BGRA, { GL_BGRA, GL_UNSIGNED_SHORT_4_4_4_4 } },
-    { SCE_GXM_COLOR_FORMAT_U8U8U8_BGR, { GL_RGB, GL_UNSIGNED_BYTE } },
-    { SCE_GXM_COLOR_FORMAT_U5U6U5_RGB, { GL_RGB, GL_UNSIGNED_SHORT_5_6_5 } },
-    { SCE_GXM_COLOR_FORMAT_U8U8_AR, { GL_RG, GL_UNSIGNED_BYTE } },
-    { SCE_GXM_COLOR_FORMAT_U8_A, { GL_RED, GL_UNSIGNED_BYTE } },
-    { SCE_GXM_COLOR_FORMAT_U8_R, { GL_RED, GL_UNSIGNED_BYTE } },
-    { SCE_GXM_COLOR_FORMAT_U2F10F10F10_ABGR, { GL_RGBA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_U2F10F10F10_ARGB, { GL_RGBA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F10F10F10U2_RGBA, { GL_RGBA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F10F10F10U2_BGRA, { GL_RGBA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_U2U10U10U10_ABGR, { GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV } },
-    { SCE_GXM_COLOR_FORMAT_U10U10U10U2_RGBA, { GL_BGRA, GL_UNSIGNED_INT_10_10_10_2 } },
-    { SCE_GXM_COLOR_FORMAT_U10U10U10U2_BGRA, { GL_RGBA, GL_UNSIGNED_INT_10_10_10_2 } },
-    { SCE_GXM_COLOR_FORMAT_F16_R, { GL_RED, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F16F16_GR, { GL_RG, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F16F16F16F16_ABGR, { GL_RGBA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F16F16F16F16_ARGB, { GL_BGRA, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F32_R, { GL_RED, GL_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F32F32_GR, { GL_RG, GL_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_F11F11F10_RGB, { GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV } },
-    { SCE_GXM_COLOR_FORMAT_F10F11F11_BGR, { GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV } },
-    { SCE_GXM_COLOR_FORMAT_SE5M9M9M9_BGR, { GL_RGB, GL_HALF_FLOAT } },
-    { SCE_GXM_COLOR_FORMAT_SE5M9M9M9_RGB, { GL_BGR, GL_HALF_FLOAT } }
+// How the pixels of a color surface are read back
+struct ReadbackFormat {
+    GLenum format;
+    GLenum type;
+    HostPixels pixels;
 };
 
-static bool format_need_temp_storage(const int multiplier, SceGxmColorSurface &surface, std::vector<std::uint8_t> &storage, const std::uint32_t width, const std::uint32_t height) {
-    size_t needed_pixels;
-    if (multiplier == 1) {
-        needed_pixels = surface.strideInPixels * height;
-    } else {
-        // width and height is already upscaled
-        needed_pixels = width * height;
-    }
-
-    if ((surface.colorFormat == SCE_GXM_COLOR_FORMAT_SE5M9M9M9_BGR) || (surface.colorFormat == SCE_GXM_COLOR_FORMAT_SE5M9M9M9_RGB)) {
-        storage.resize(needed_pixels * 3 * 2); // RGB and half float
-        return true;
-    }
-
-    if (gxm::get_base_format(surface.colorFormat) == SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10) {
-        storage.resize(needed_pixels * 4 * sizeof(uint16_t));
-        return true;
-    }
-
-    if (multiplier > 1) {
-        storage.resize(needed_pixels * gxm::bits_per_pixel(gxm::get_base_format(surface.colorFormat)) >> 3);
-        return true;
-    }
-
-    return false;
-}
-
-static void post_process_pixels_data(const int multiplier, std::uint32_t *pixels, std::uint8_t *source, std::uint32_t width, std::uint32_t height, const std::uint32_t stride,
-    SceGxmColorSurface &surface) {
-    if (gxm::get_base_format(surface.colorFormat) == SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10) {
-        using renderer::texture::PackedColorOrder;
-        PackedColorOrder order = PackedColorOrder::ABGR;
-        switch (surface.colorFormat) {
-        case SCE_GXM_COLOR_FORMAT_U2F10F10F10_ARGB: order = PackedColorOrder::ARGB; break;
-        case SCE_GXM_COLOR_FORMAT_F10F10F10U2_RGBA: order = PackedColorOrder::RGBA; break;
-        case SCE_GXM_COLOR_FORMAT_F10F10F10U2_BGRA: order = PackedColorOrder::BGRA; break;
-        default: break;
-        }
-        const uint32_t input_stride = multiplier == 1 ? stride : width;
-        for (uint32_t y = 0; y < surface.height; ++y) {
-            const uint32_t source_y = height == surface.height ? y : uint64_t(y) * height / surface.height;
-            for (uint32_t x = 0; x < surface.width; ++x) {
-                const uint32_t source_x = width == surface.width ? x : uint64_t(x) * width / surface.width;
-                std::array<uint16_t, 4> rgba;
-                memcpy(rgba.data(), source + (size_t(source_y) * input_stride + source_x) * sizeof(rgba), sizeof(rgba));
-                size_t offset = size_t(y) * stride + x;
-                if (surface.surfaceType == SCE_GXM_COLOR_SURFACE_TILED)
-                    offset = (size_t(y / 32) * ((stride + 31) / 32) + x / 32) * 1024 + (y % 32) * 32 + x % 32;
-                pixels[offset] = renderer::texture::pack_u2f10f10f10(rgba, order);
-            }
-        }
-        return;
-    }
-
-    uint8_t *curr_input = source;
-    uint8_t *curr_output = reinterpret_cast<uint8_t *>(pixels);
-
-    const bool is_U8U8U8_RGBA = surface.colorFormat == SCE_GXM_COLOR_FORMAT_U8U8U8U8_RGBA;
-    const bool is_SE5M9M9M9 = (surface.colorFormat == SCE_GXM_COLOR_FORMAT_SE5M9M9M9_RGB) || (surface.colorFormat == SCE_GXM_COLOR_FORMAT_SE5M9M9M9_BGR);
-
-    if (multiplier > 1 || is_U8U8U8_RGBA || is_SE5M9M9M9) {
-        const int bytes_per_output_pixel = (gxm::bits_per_pixel(gxm::get_base_format(surface.colorFormat)) + 7) >> 3;
-        const int bytes_per_input_pixel = is_SE5M9M9M9 ? 6 : bytes_per_output_pixel;
-
-        // A readback at the guest size packs its rows like the guest surface (GL_PACK_ROW_LENGTH is its stride),
-        // an upscaled one packs them tightly and only one pixel of each multiplier x multiplier block is kept
-        const size_t input_row_bytes = static_cast<size_t>(multiplier == 1 ? surface.strideInPixels : width) * bytes_per_input_pixel;
-        const size_t output_row_bytes = static_cast<size_t>(surface.strideInPixels) * bytes_per_output_pixel;
-        for (uint32_t row = 0; row < surface.height; row++) {
-            curr_input = source + row * multiplier * input_row_bytes;
-            curr_output = reinterpret_cast<uint8_t *>(pixels) + row * output_row_bytes;
-            for (uint32_t col = 0; col < surface.width; col++) {
-                if (!is_SE5M9M9M9) {
-                    // without temporary storage the conversion is done in place
-                    if (curr_output != curr_input)
-                        memcpy(curr_output, curr_input, bytes_per_input_pixel);
-
-                    if (is_U8U8U8_RGBA) {
-                        std::swap(curr_output[0], curr_output[3]);
-                        std::swap(curr_output[1], curr_output[2]);
-                    }
-                } else {
-                    const uint16_t *temp_bytes = reinterpret_cast<uint16_t *>(curr_input);
-                    uint32_t pixel = 0;
-                    pixel |= static_cast<uint32_t>(temp_bytes[0] << 17) & (0x3FFF << 18); // Exp + 9 bits
-                    pixel |= static_cast<uint32_t>(temp_bytes[1] << 8) & (0x1FF << 9);
-                    pixel |= static_cast<uint32_t>(temp_bytes[2] >> 1) & (0x1FF << 0);
-                    *reinterpret_cast<uint32_t *>(curr_output) = pixel;
-                }
-
-                curr_output += bytes_per_output_pixel;
-                curr_input += bytes_per_input_pixel * multiplier;
-            }
-        }
-
-        width /= multiplier;
-        height /= multiplier;
-    }
-
-    if (surface.surfaceType == SCE_GXM_COLOR_SURFACE_TILED) {
-        const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.colorFormat);
-        const size_t bpp = gxm::bits_per_pixel(base_format);
-        const size_t bytes_per_pixel = (bpp + 7) >> 3;
-        std::vector<uint8_t> buffer;
-
-        buffer.resize(((width + 31) / 32) * ((height + 31) / 32) * 1024 * bytes_per_pixel);
-        for (uint32_t j = 0; j < height; j++) {
-            for (uint32_t hori_tile = 0; hori_tile < (width >> 5); hori_tile++) {
-                const size_t tile_position = hori_tile + (j >> 5) * ((width + 31) >> 5);
-                const size_t first_pixel_offset_in_tile = (tile_position << 10) + (j & 31) * 32;
-                const size_t first_pixel_offset_in_linear = (j * stride) + hori_tile * 32;
-
-                memcpy(buffer.data() + first_pixel_offset_in_tile * bytes_per_pixel,
-                    reinterpret_cast<const char *>(pixels) + first_pixel_offset_in_linear * bytes_per_pixel, 32 * bytes_per_pixel);
-            }
-        }
-        memcpy(pixels, buffer.data(), buffer.size());
+static std::optional<ReadbackFormat> get_readback_format(SceGxmColorBaseFormat format) {
+    switch (format) {
+    case SCE_GXM_COLOR_BASE_FORMAT_U8:
+        return ReadbackFormat{ GL_RED, GL_UNSIGNED_BYTE, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U8:
+        return ReadbackFormat{ GL_RG, GL_UNSIGNED_BYTE, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8:
+        return ReadbackFormat{ GL_RGBA, GL_UNSIGNED_BYTE, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_S8S8S8S8:
+        return ReadbackFormat{ GL_RGBA, GL_BYTE, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
+    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
+    case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
+    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
+        return ReadbackFormat{ GL_RGBA, GL_UNSIGNED_BYTE, HostPixels::Rgba8 };
+    case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
+        return ReadbackFormat{ GL_BGRA, GL_UNSIGNED_INT_2_10_10_10_REV, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
+        return ReadbackFormat{ GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F16:
+        return ReadbackFormat{ GL_RED, GL_HALF_FLOAT, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F16F16:
+        return ReadbackFormat{ GL_RG, GL_HALF_FLOAT, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
+        return ReadbackFormat{ GL_RGBA, GL_HALF_FLOAT, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F32:
+        return ReadbackFormat{ GL_RED, GL_FLOAT, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_F32F32:
+        return ReadbackFormat{ GL_RG, GL_FLOAT, HostPixels::Guest };
+    case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
+    case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
+        return ReadbackFormat{ GL_RGBA, GL_HALF_FLOAT, HostPixels::Rgba16f };
+    default:
+        return std::nullopt;
     }
 }
 
-void lookup_and_get_surface_data(GLState &renderer, MemState &mem, SceGxmColorSurface &surface) {
-    const auto format_gl = GXM_COLOR_FORMAT_TO_GL_FORMAT.find(surface.colorFormat);
-    if (format_gl == GXM_COLOR_FORMAT_TO_GL_FORMAT.end()) {
-        LOG_ERROR("Color format not implemented: {}, report this to developer", fmt::underlying(surface.colorFormat));
-        return;
+const uint8_t *GLReadbackBuffer::map(size_t size) {
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    const auto *pixels = static_cast<const uint8_t *>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT));
+    mapped = pixels != nullptr;
+    if (mapped)
+        return pixels;
+
+    // the mapping can fail (out of memory), read the buffer back with a copy instead of leaving the guest surface stale
+    LOG_ERROR_ONCE("Mapping a surface readback buffer failed, copying it instead");
+    // OpenGL ES does not have it
+    if (!glGetBufferSubData)
+        return nullptr;
+    // drop the error of the mapping so that only the copy is checked
+    while (glGetError() != GL_NO_ERROR) {
     }
-
-    std::uint32_t *pixels = surface.data.cast<std::uint32_t>().get(mem);
-    if (!pixels)
-        return;
-
-    std::uint32_t swizzle = 0;
-
-    GLint tex_handle = static_cast<GLint>(renderer.surface_cache.retrieve_color_surface_texture_handle(renderer, static_cast<std::uint16_t>(surface.width),
-        static_cast<std::uint16_t>(surface.height), surface.strideInPixels,
-        gxm::get_base_format(surface.colorFormat), surface.data, SurfaceTextureRetrievePurpose::READING, swizzle));
-
-    if (tex_handle == 0) {
-        return;
-    }
-
-    SceGxmColorFormat format = surface.colorFormat;
-    uint32_t width = surface.width;
-    uint32_t height = surface.height;
-    size_t buffer_size;
-
-    if (renderer.res_multiplier == 1) {
-        glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(surface.strideInPixels));
-        buffer_size = gxm::get_stride_in_bytes(surface.colorFormat, surface.strideInPixels) * height;
-    } else {
-        width *= renderer.res_multiplier;
-        height *= renderer.res_multiplier;
-        glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(width));
-        buffer_size = gxm::get_stride_in_bytes(surface.colorFormat, width) * height;
-    }
-
-    std::uint8_t *temp_store = reinterpret_cast<std::uint8_t *>(pixels);
-
-    std::vector<std::uint8_t> storage_v;
-    if (format_need_temp_storage(static_cast<int>(renderer.res_multiplier), surface, storage_v, width, height)) {
-        temp_store = storage_v.data();
-        buffer_size = storage_v.size();
-    }
-
-    GLenum gl_format = format_gl->second.first;
-    GLenum gl_type = format_gl->second.second;
-    if (const GLuint raw = renderer.surface_cache.raw_texture_for_surface(surface.data.address())) {
-        tex_handle = raw;
-        gl_format = gl_format == GL_BGRA ? GL_BGRA_INTEGER : GL_RGBA_INTEGER;
-        gl_type = GL_UNSIGNED_SHORT;
-        if (renderer.features.should_use_shader_interlock())
-            glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-    }
-
-    if (renderer.features.support_get_texture_sub_image) {
-        glGetTextureSubImage(tex_handle, 0, 0, 0, 0, width, height, 1, gl_format, gl_type, buffer_size, temp_store);
-    } else {
-        GLint last_texture = 0;
-
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &last_texture);
-        glBindTexture(GL_TEXTURE_2D, tex_handle);
-        glGetTexImage(GL_TEXTURE_2D, 0, gl_format, gl_type, temp_store);
-        glBindTexture(GL_TEXTURE_2D, last_texture);
-    }
-
-    post_process_pixels_data(static_cast<int>(renderer.res_multiplier), pixels, temp_store, width, height, surface.strideInPixels, surface);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    copy.resize(size);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(size), copy.data());
+    return glGetError() == GL_NO_ERROR ? copy.data() : nullptr;
 }
 
-void queue_surface_data(GLState &renderer, GLContext &context, MemState &mem, SceGxmColorSurface &surface, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification) {
+void GLReadbackBuffer::unmap() {
+    if (mapped)
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    mapped = false;
+    copy = {};
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+GLReadbackBuffer::~GLReadbackBuffer() {
+    glDeleteBuffers(1, &pbo);
+}
+
+std::optional<ColorStore> GLState::start_color_store(GLuint texture, const ColorSurfaceDesc &surface) {
     R_PROFILE(__func__);
 
-    SceGxmColorFormat format = surface.colorFormat;
-    uint32_t width = surface.width;
-    uint32_t height = surface.height;
+    if (!can_store_surfaces)
+        return std::nullopt;
 
-    auto format_gl = GXM_COLOR_FORMAT_TO_GL_FORMAT.find(format);
-    if (!surface.data || format_gl == GXM_COLOR_FORMAT_TO_GL_FORMAT.end()) {
-        if (surface.data)
-            LOG_ERROR("Color format not implemented: {}, report this to developer", fmt::underlying(format));
-        renderer.complete_readbacks(mem, true);
-        signal_notifications(renderer, mem, vertex_notification, fragment_notification);
-        return;
+    const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
+    const std::optional<ReadbackFormat> readback_format = get_readback_format(base_format);
+    if (!readback_format) {
+        LOG_ERROR_ONCE("Color format not implemented: {}, report this to developer", fmt::underlying(surface.format));
+        return std::nullopt;
     }
 
-    const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
-    // the exact F16 bits are in the raw attachment, as long as no blended draw went to it
-    const bool read_raw = renderer.surface_cache.raw_texture_for_surface(surface.data.address()) != 0;
+    const GLsizei width = static_cast<GLsizei>(surface.width);
+    const GLsizei height = static_cast<GLsizei>(surface.height);
+    // glReadPixels can't read integer storage as floats
+    const bool read_raw = features.preserve_f16_nan_as_u16 && color::is_write_surface_stored_rawly(base_format);
+    const GLenum format = read_raw ? color::get_raw_store_upload_format_type(base_format) : readback_format->format;
+    const GLenum type = read_raw ? color::get_raw_store_upload_data_type(base_format) : readback_format->type;
+
+    // the draws may have stored the color through an image
+    if (features.should_use_shader_interlock())
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
 
     // read what is stored, without converting from sRGB in the downscale blit
-    // (set_context enables GL_FRAMEBUFFER_SRGB exactly for the gamma corrected surfaces)
-    const bool srgb_enabled = context.record.is_gamma_corrected;
-    if (srgb_enabled)
+    if (srgb_writes)
         glDisable(GL_FRAMEBUFFER_SRGB);
 
-    int multiplier = static_cast<int>(renderer.res_multiplier);
     GLint previous_read_framebuffer = 0;
-    if (multiplier > 1 && !read_raw) {
-        // shrink on the GPU so that only the guest-sized image is read back
-        const GLuint downscaled = renderer.get_downscale_framebuffer(width, height, color::translate_internal_format(base_format));
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_framebuffer);
+    // the framebuffer of the scene may draw to another view of the texture, read the texture itself
+    if (!readback_framebuffer)
+        glGenFramebuffers(1, &readback_framebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readback_framebuffer);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+
+    if (res_multiplier != 1.0f) {
+        // scale on the GPU so that only the guest-sized image is read back
+        const GLenum internal_format = read_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(base_format);
+        const GLuint scaled = get_downscale_target(surface.width, surface.height, internal_format).framebuffer;
         GLint previous_draw_framebuffer = 0;
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_framebuffer);
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_framebuffer);
         const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
         glDisable(GL_SCISSOR_TEST);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, downscaled);
-        glBlitFramebuffer(0, 0, width * multiplier, height * multiplier, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scaled);
+        glBlitFramebuffer(0, 0, static_cast<GLint>(surface.width * res_multiplier), static_cast<GLint>(surface.height * res_multiplier),
+            0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         if (scissor)
             glEnable(GL_SCISSOR_TEST);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw_framebuffer);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, downscaled);
-        multiplier = 1;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, scaled);
     }
 
-    if (multiplier == 1) {
-        glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(surface.strideInPixels));
+    surface_writes.mark_stored(surface);
+    ColorStore store{ .surface = surface, .pixels = readback_format->pixels, .tracking = surface_writes.get_tracking(surface.address) };
+    // the rows are packed with the default alignment of 4 bytes
+    store.row_bytes = align(surface.width * host_bytes_per_pixel(base_format, store.pixels), 4);
+    const size_t size = static_cast<size_t>(store.row_bytes) * surface.height;
+
+    store.buffer = readback_buffers.take(size);
+    if (store.buffer) {
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<const GLReadbackBuffer &>(*store.buffer).pbo);
     } else {
-        width *= multiplier;
-        height *= multiplier;
-        glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(width));
-    }
-
-    std::vector<std::uint8_t> &storage_v = renderer.readback_scratch;
-    const bool use_temp = format_need_temp_storage(multiplier, surface, storage_v, width, height);
-    const size_t guest_size = gxm::get_stride_in_bytes(format, surface.strideInPixels) * surface.height;
-    const size_t size = use_temp ? storage_v.size() : guest_size;
-
-    ReadbackBuffer buffer{};
-    // take the smallest buffer that fits
-    auto reusable = renderer.free_readback_buffers.end();
-    for (auto it = renderer.free_readback_buffers.begin(); it != renderer.free_readback_buffers.end(); ++it) {
-        if (it->capacity >= size && (reusable == renderer.free_readback_buffers.end() || it->capacity < reusable->capacity))
-            reusable = it;
-    }
-    if (reusable != renderer.free_readback_buffers.end()) {
-        buffer = *reusable;
-        renderer.free_readback_buffers.erase(reusable);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer.pbo);
-    } else {
-        glGenBuffers(1, &buffer.pbo);
-        buffer.capacity = size;
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer.pbo);
+        auto buffer = std::make_unique<GLReadbackBuffer>();
+        glGenBuffers(1, &buffer->pbo);
+        buffer->capacity = size;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer->pbo);
         glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(size), nullptr, GL_STREAM_READ);
+        store.buffer = std::move(buffer);
     }
 
-    if (read_raw) {
-        if (renderer.features.should_use_shader_interlock())
-            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-        GLint last_read_buffer = 0;
-        glGetIntegerv(GL_READ_BUFFER, &last_read_buffer);
-        glReadBuffer(GL_COLOR_ATTACHMENT1);
-        const GLenum raw_format = format_gl->second.first == GL_BGRA ? GL_BGRA_INTEGER : GL_RGBA_INTEGER;
-        glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), raw_format, GL_UNSIGNED_SHORT, nullptr);
-        glReadBuffer(last_read_buffer);
-    } else {
-        glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), format_gl->second.first, format_gl->second.second, nullptr);
-    }
-    if (srgb_enabled)
+    glReadPixels(0, 0, width, height, format, type, nullptr);
+    if (srgb_writes)
         glEnable(GL_FRAMEBUFFER_SRGB);
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    if (previous_read_framebuffer)
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read_framebuffer);
-
-    renderer.pending_readbacks.push_back({ buffer.pbo, buffer.capacity, size, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), surface, width, height, multiplier, use_temp,
-        surface.data.address(), static_cast<Address>(surface.data.address() + guest_size), vertex_notification, fragment_notification });
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read_framebuffer);
+    return store;
 }
 
-// enough for a few full-screen surfaces at a high resolution multiplier
-static constexpr size_t MAX_FREE_READBACK_BYTES = 128 * 1024 * 1024;
+bool GLState::load_color_surface(MemState &mem, GLuint texture, const ColorSurfaceDesc &surface) {
+    R_PROFILE(__func__);
 
-GLuint GLState::get_downscale_framebuffer(uint32_t width, uint32_t height, GLenum internal_format) {
+    const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
+    const std::optional<ReadbackFormat> readback_format = get_readback_format(base_format);
+    if (!can_store_surfaces || !readback_format)
+        return false;
+
+    const GLsizei width = static_cast<GLsizei>(surface.width);
+    const GLsizei height = static_cast<GLsizei>(surface.height);
+    // the rows are packed with the default alignment of 4 bytes
+    const uint32_t row_bytes = align(surface.width * host_bytes_per_pixel(base_format, readback_format->pixels), 4);
+    const GLsizeiptr size = static_cast<GLsizeiptr>(row_bytes) * height;
+    if (!upload_buffer)
+        glGenBuffers(1, &upload_buffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, upload_buffer);
+    // the last upload may still use the old storage
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, size, nullptr, GL_STREAM_DRAW);
+    auto *pixels = static_cast<uint8_t *>(glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+    if (!pixels) {
+        LOG_ERROR_ONCE("Could not map a buffer to load a surface");
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+    renderer::load_color_surface(surface, Ptr<const uint8_t>(surface.address).get(mem), readback_format->pixels, pixels, row_bytes, { 0, 0, surface.width, surface.height });
+    if (!glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
+        LOG_ERROR_ONCE("The buffer to load a surface lost its pixels");
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+
+    // integer storage can't be loaded from floats
+    const bool load_raw = features.preserve_f16_nan_as_u16 && color::is_write_surface_stored_rawly(base_format);
+    const GLenum format = load_raw ? color::get_raw_store_upload_format_type(base_format) : readback_format->format;
+    const GLenum type = load_raw ? color::get_raw_store_upload_data_type(base_format) : readback_format->type;
+
+    // the draws may have stored the color through an image
+    if (features.should_use_shader_interlock())
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
+
+    GLint previous_texture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+    if (res_multiplier == 1.0f) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, nullptr);
+    } else {
+        const GLenum internal_format = load_raw ? color::get_raw_store_internal_type(base_format) : color::translate_internal_format(base_format);
+        const DownscaleTarget &guest_sized = get_downscale_target(surface.width, surface.height, internal_format);
+        glBindTexture(GL_TEXTURE_2D, guest_sized.texture);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type, nullptr);
+
+        // keep the stored bytes, without converting to sRGB in the blit
+        if (srgb_writes)
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        GLint previous_read_framebuffer = 0;
+        GLint previous_draw_framebuffer = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_framebuffer);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_framebuffer);
+
+        if (!readback_framebuffer)
+            glGenFramebuffers(1, &readback_framebuffer);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, guest_sized.framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, readback_framebuffer);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        glBlitFramebuffer(0, 0, width, height, 0, 0, static_cast<GLint>(width * res_multiplier), static_cast<GLint>(height * res_multiplier),
+            GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read_framebuffer);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw_framebuffer);
+        if (scissor)
+            glEnable(GL_SCISSOR_TEST);
+        if (srgb_writes)
+            glEnable(GL_FRAMEBUFFER_SRGB);
+    }
+    glBindTexture(GL_TEXTURE_2D, previous_texture);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    return true;
+}
+
+void GLState::write_visibility_results(MemState &mem, const std::vector<GLContext::VisibilityQuery> &queries) {
+    // same results as the Vulkan reduction: samples are summed with INCREMENT, SET only writes 1 when visible
+    std::map<Address, uint32_t> results;
+    for (const auto &query : queries) {
+        // a draw dropped while its program was compiling is counted as visible
+        GLuint samples = 1;
+        if (query.query) {
+            glGetQueryObjectuiv(query.query, GL_QUERY_RESULT, &samples);
+            free_visibility_queries.push_back(query.query);
+        }
+        uint32_t &result = results[query.slot.address()];
+        if (query.increment)
+            result += samples;
+        else if (samples != 0)
+            result = 1;
+    }
+    for (const auto &[address, result] : results)
+        *Ptr<uint32_t>(address).get(mem) = result;
+}
+
+void GLState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+    GLContext &context = static_cast<GLContext &>(scene_context);
+
+    // the render target is no longer read as it was at the scene start
+    surface_cache.end_scene();
+
+    std::optional<ColorStore> color_store;
+    if (store)
+        color_store = start_color_store(context.current_color_attachment, surface);
+    if (!color_store && context.visibility_queries.empty())
+        return;
+
+    completions.push(GpuWait{ reinterpret_cast<uintptr_t>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) });
+
+    // the visibility results must be in memory when the game sees the scene end
+    if (!context.visibility_queries.empty()) {
+        // a texture over the slots waits for the results
+        const auto [first, last] = std::ranges::minmax(context.visibility_queries, {}, [](const auto &query) { return query.slot.address(); });
+        const Address begin = first.slot.address();
+        const Address end = last.slot.address() + sizeof(uint32_t);
+        completions.push(HostWork{ [this, &mem, queries = std::move(context.visibility_queries)]() {
+                                      write_visibility_results(mem, queries);
+                                  },
+            begin, end });
+        context.visibility_queries.clear();
+    }
+
+    if (color_store) {
+        color_store->watch_reads = watch_reads;
+        completions.push(std::move(*color_store));
+    }
+}
+
+void GLState::store_surface(const ColorSurfaceDesc &surface) {
+    const GLuint texture = surface_cache.find_color_surface(surface);
+    if (!texture)
+        return;
+
+    std::optional<ColorStore> store = start_color_store(texture, surface);
+    if (!store)
+        return;
+    completions.push(GpuWait{ reinterpret_cast<uintptr_t>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) });
+    completions.push(std::move(*store));
+}
+
+bool GLState::wait_fence(uint64_t fence, bool wait) {
+    const GLsync sync = reinterpret_cast<GLsync>(static_cast<uintptr_t>(fence));
+    if (glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, wait ? 1'000'000'000 : 0) == GL_TIMEOUT_EXPIRED)
+        return false;
+    glDeleteSync(sync);
+    return true;
+}
+
+const DownscaleTarget &GLState::get_downscale_target(uint32_t width, uint32_t height, GLenum internal_format) {
     for (const DownscaleTarget &target : downscale_targets) {
         if (target.width == width && target.height == height && target.internal_format == internal_format)
-            return target.framebuffer;
+            return target;
     }
 
     DownscaleTarget target{ width, height, internal_format };
+    // the draws of the scene may still use the bound texture
+    GLint previous_texture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
     glGenTextures(1, &target.texture);
     glBindTexture(GL_TEXTURE_2D, target.texture);
     glTexStorage2D(GL_TEXTURE_2D, 1, internal_format, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, previous_texture);
 
     GLint previous_draw_framebuffer = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_framebuffer);
@@ -946,92 +1031,7 @@ GLuint GLState::get_downscale_framebuffer(uint32_t width, uint32_t height, GLenu
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.texture, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous_draw_framebuffer);
 
-    downscale_targets.push_back(target);
-    return target.framebuffer;
-}
-
-void GLState::complete_readbacks(MemState &mem, bool wait) {
-    while (!pending_readbacks.empty()) {
-        PendingReadback &readback = pending_readbacks.front();
-
-        GLenum result = glClientWaitSync(readback.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
-        if (result == GL_TIMEOUT_EXPIRED) {
-            if (!wait)
-                return;
-            do {
-                result = glClientWaitSync(readback.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000);
-            } while (result == GL_TIMEOUT_EXPIRED);
-        }
-        glDeleteSync(readback.fence);
-
-        SceGxmColorSurface &surface = readback.surface;
-        uint32_t *pixels = surface.data.cast<uint32_t>().get(mem);
-
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, readback.pbo);
-        const auto *mapped = static_cast<const uint8_t *>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(readback.size), GL_MAP_READ_BIT));
-        // the mapping can fail (out of memory), read the buffer back with a copy instead of leaving the guest surface stale
-        std::vector<uint8_t> fallback;
-        const uint8_t *source = mapped;
-        if (!mapped) {
-            LOG_ERROR_ONCE("Mapping a surface readback buffer failed, copying it instead");
-            // drop the error of the mapping so that only the copy is checked
-            while (glGetError() != GL_NO_ERROR) {
-            }
-            // OpenGL ES does not have it
-            if (glGetBufferSubData) {
-                fallback.resize(readback.size);
-                glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(readback.size), fallback.data());
-                if (glGetError() == GL_NO_ERROR)
-                    source = fallback.data();
-            }
-            if (!source)
-                LOG_ERROR("Could not read back a surface, the guest surface at {} is left unchanged", fmt::ptr(pixels));
-        }
-        if (source && pixels) {
-            texture_cache.invalidate_hashes();
-            if (readback.use_temp) {
-                readback_scratch.resize(readback.size);
-                std::memcpy(readback_scratch.data(), source, readback.size);
-                post_process_pixels_data(readback.multiplier, pixels, readback_scratch.data(), readback.width, readback.height, surface.strideInPixels, surface);
-            } else {
-                // only the visible part of each line is written, like glReadPixels would
-                const size_t stride = gxm::get_stride_in_bytes(surface.colorFormat, surface.strideInPixels);
-                const size_t line = gxm::get_stride_in_bytes(surface.colorFormat, surface.width);
-                auto *dst = reinterpret_cast<uint8_t *>(pixels);
-                if (line == stride) {
-                    std::memcpy(dst, source, stride * surface.height);
-                } else {
-                    for (uint32_t y = 0; y < surface.height; y++)
-                        std::memcpy(dst + y * stride, source + y * stride, line);
-                }
-                post_process_pixels_data(readback.multiplier, pixels, reinterpret_cast<uint8_t *>(pixels), readback.width, readback.height, surface.strideInPixels, surface);
-            }
-        }
-        if (mapped)
-            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        size_t free_bytes = 0;
-        for (const ReadbackBuffer &buffer : free_readback_buffers)
-            free_bytes += buffer.capacity;
-        if (free_bytes + readback.capacity <= MAX_FREE_READBACK_BYTES)
-            free_readback_buffers.push_back({ readback.pbo, readback.capacity });
-        else
-            glDeleteBuffers(1, &readback.pbo);
-        const SceGxmNotification vertex_notification = readback.vertex_notification;
-        const SceGxmNotification fragment_notification = readback.fragment_notification;
-        pending_readbacks.pop_front();
-
-        signal_notifications(*this, mem, vertex_notification, fragment_notification);
-    }
-}
-
-void GLState::complete_readbacks_overlapping(MemState &mem, Address begin, Address end) {
-    for (const PendingReadback &readback : pending_readbacks) {
-        if (readback.begin < end && begin < readback.end) {
-            complete_readbacks(mem, true);
-            return;
-        }
-    }
+    return downscale_targets.emplace_back(target);
 }
 
 void GLState::render_frame(DisplayState &display, const GxmState &gxm, MemState &mem) {
@@ -1144,6 +1144,16 @@ void GLState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             vp_pos.x, vp_pos.y, vp_size.x, vp_size.y,
             fb_w, fb_h, default_fbo);
     }
+
+    if (shaders_cache_hashs_dirty) {
+        save_shaders_cache_hashs(*this, shaders_cache_hashs);
+        shaders_cache_hashs_dirty = false;
+    }
+
+    if (last_scene_context)
+        last_scene_context->invalidate_host_bindings();
+    if (context)
+        reinterpret_cast<GLContext *>(context)->invalidate_host_bindings();
 }
 
 #ifdef __SWITCH__
@@ -1295,7 +1305,7 @@ void GLState::apply_async_compilation() {
     LOG_INFO("Asynchronous shader compilation is now {}", enable ? "enabled" : "disabled");
 }
 
-static bool is_amd_driver() {
+bool is_amd_driver() {
     const auto contains = [](const GLubyte *text, std::string_view part) {
         return text && std::string_view(reinterpret_cast<const char *>(text)).find(part) != std::string_view::npos;
     };
@@ -1412,8 +1422,12 @@ std::string_view GLState::get_gpu_name() {
     return gl_renderer;
 }
 
-void GLState::precompile_shader(const ShadersHash &hash) {
-    pre_compile_program(*this, hash);
+void GLState::precompile_shader(const ShadersHash &hash, const Config &cfg) {
+    pre_compile_programs(*this, { hash }, use_spirv, nullptr);
+}
+
+void GLState::precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) {
+    pre_compile_programs(*this, hashes, use_spirv, on_progress);
 }
 
 void GLState::preclose_action() {
@@ -1424,9 +1438,15 @@ void GLState::preclose_action() {
 void GLState::cleanup() {
     stop_shader_translate_threads();
 
+    if (shaders_cache_hashs_dirty) {
+        save_shaders_cache_hashs(*this, shaders_cache_hashs);
+        shaders_cache_hashs_dirty = false;
+    }
+
     set_current();
 
     context = nullptr;
+    last_scene_context = nullptr;
 
     {
         std::lock_guard<std::mutex> guard(shader_translations_mutex);
@@ -1446,21 +1466,27 @@ void GLState::cleanup() {
     texture_cache.cleanup();
 
     surface_cache.cleanup();
-    raw_dummy_texture.cleanup();
 
-    for (const PendingReadback &readback : pending_readbacks) {
-        glDeleteSync(readback.fence);
-        glDeleteBuffers(1, &readback.pbo);
-    }
-    pending_readbacks.clear();
-    for (const ReadbackBuffer &buffer : free_readback_buffers)
-        glDeleteBuffers(1, &buffer.pbo);
-    free_readback_buffers.clear();
+    completions.stop(*this);
+    readback_buffers.clear();
+    cpu_read_watch.clear();
+    surface_writes.clear();
+    if (!free_visibility_queries.empty())
+        glDeleteQueries(static_cast<GLsizei>(free_visibility_queries.size()), free_visibility_queries.data());
+    free_visibility_queries.clear();
     for (const DownscaleTarget &target : downscale_targets) {
         glDeleteFramebuffers(1, &target.framebuffer);
         glDeleteTextures(1, &target.texture);
     }
     downscale_targets.clear();
+    if (readback_framebuffer) {
+        glDeleteFramebuffers(1, &readback_framebuffer);
+        readback_framebuffer = 0;
+    }
+    if (upload_buffer) {
+        glDeleteBuffers(1, &upload_buffer);
+        upload_buffer = 0;
+    }
 
     screen_renderer.destroy();
 

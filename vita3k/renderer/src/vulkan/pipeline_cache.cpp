@@ -94,7 +94,8 @@ struct PipelineVertexProgram {
 // is read from, and F16 results kept at F32), and a vertex program's attributes when its
 // GXP declares none (stripped symbols) or the GPU lacks scaled or RGB attribute formats.
 // Those draws get their own key, so a module translated for one target or attribute
-// layout is not reused for another. Every other draw keeps the GXP's own hash.
+// layout is not reused for another. Every other draw keeps the hash of its program and
+// textures (update_shader_hashes).
 static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hints &hints) {
     const int one_channel = gxm::one_channel_source_component(hints.color_format);
     const bool f32f32 = gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
@@ -108,14 +109,14 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hint
     return sha256(keyed.data(), keyed.size());
 }
 
-static Sha256Hash vertex_shader_key(const PipelineVertexProgram &vertex_program, const FeatureState &features) {
+static Sha256Hash vertex_shader_key(const Sha256Hash &hash, const PipelineVertexProgram &vertex_program, const FeatureState &features) {
     const VertexProgram &data = vertex_program.renderer_data;
     const bool stripped = data.attribute_infos.empty() && vertex_program.program && vertex_program.program->primary_reg_count != 0;
     // the translation of points changed since the first caches
     const bool draws_points = vertex_program.program && (gxp::get_vertex_outputs(*vertex_program.program) & SCE_GXM_VERTEX_PROGRAM_OUTPUT_PSIZE);
     if (!draws_points && !stripped && features.support_scaled_attribute_formats && features.support_rgb_attributes)
-        return data.hash;
-    std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
+        return hash;
+    std::vector<uint8_t> keyed(hash.begin(), hash.end());
     if (draws_points)
         keyed.push_back('P');
     keyed.push_back('A');
@@ -755,10 +756,10 @@ static const vk::SpecializationInfo vert_register_block_info{ .mapEntryCount = 1
 
 // prepare_shader translates a program before any draw, taking every texture as 8-bit
 // colour, the target as 8-bit colour and no mask update. Where a draw differs in what
-// the translation depends on (the component type and count of each texture it
-// samples, the mask update, the target's format where storage images need one), the
-// prepared translation is not that draw's: it gets its own.
-static bool prepared_translation_fits(const SceGxmProgram &program, const shader::Hints &hints, bool maskupdate,
+// the translation depends on besides its textures, which have their own hash (the mask
+// update, the target's format where storage images need one), the prepared translation
+// is not that draw's: it gets its own.
+static bool prepared_translation_fits(const shader::Hints &hints, bool maskupdate,
     const FeatureState &features, std::string &why) {
     if (maskupdate) {
         why = "a mask update";
@@ -768,17 +769,6 @@ static bool prepared_translation_fits(const SceGxmProgram &program, const shader
         && gxm::get_base_format(hints.color_format) != gxm::get_base_format(SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR)) {
         why = fmt::format("colour format 0x{:X}", static_cast<uint32_t>(hints.color_format));
         return false;
-    }
-    const auto assumed_type = shader::get_texture_component_type(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
-    const auto assumed_count = shader::get_texture_component_count(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
-    for (const auto &sampler : shader::get_program_input(program).samplers) {
-        if (sampler.index >= SCE_GXM_MAX_TEXTURE_UNITS)
-            continue;
-        const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[sampler.index] : hints.vertex_textures[sampler.index];
-        if (shader::get_texture_component_type(format) != assumed_type || shader::get_texture_component_count(format) != assumed_count) {
-            why = fmt::format("texture {} in format 0x{:X}", sampler.index, static_cast<uint32_t>(format));
-            return false;
-        }
     }
     return true;
 }
@@ -829,7 +819,7 @@ vk::ShaderModule PipelineCache::load_shader_module(const Sha256Hash &hash, const
             listed = prepared || is_listed(hash);
         }
         std::string why;
-        if (prepared && !masked_fetch && program && hints && !prepared_translation_fits(*program, *hints, maskupdate, state.features, why)) {
+        if (prepared && !masked_fetch && program && hints && !prepared_translation_fits(*hints, maskupdate, state.features, why)) {
             // Translated again below from this draw's own hints, over the prepared file,
             // and no longer counted as prepared, so the next run reads this translation.
             listed = false;
@@ -1353,7 +1343,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool maskupdate = fragment_program_gxm.is_maskupdate;
     const bool is_fragment_disabled = !maskupdate && (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || gxm_fragment_shader->has_no_effect());
-    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_shader_key(vertex_program_gxm, state.features), true, false, mem, hints, specialization);
+    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program, vertex_shader_key(record.vertex_program_hash, vertex_program_gxm, state.features), true, false, mem, hints, specialization);
     vk::PipelineShaderStageCreateInfo fragment_shader;
     const bool only_mask_test = is_fragment_disabled && (specialization & FRAG_SPEC_MASK_TEST);
     if (only_mask_test) {
@@ -1372,7 +1362,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
             .pName = "main_fs"
         };
     } else if (!is_fragment_disabled) {
-        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_shader_key(fragment_program.hash, hints), false, maskupdate, mem, hints, specialization);
+        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_shader_key(record.fragment_program_hash, hints), false, maskupdate, mem, hints, specialization);
     }
     const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
     // Depth-only draws still need the mask test before depth/stencil updates.
@@ -1386,12 +1376,16 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool use_shader_interlock = !maskupdate && !is_fragment_disabled && !hints.masked_framebuffer_fetch && state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
 
+    // depth above one is kept without clipping nor clamping
+    const vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip{
+        .depthClipEnable = VK_FALSE
+    };
     const vk::PipelineRasterizationStateCreateInfo rasterizer{
-        .depthClampEnable = state.features.support_clip_distance ? VK_TRUE : VK_FALSE,
+        .pNext = record.unclamped_depth ? &depth_clip : nullptr,
+        .depthClampEnable = state.features.support_clip_distance && !record.unclamped_depth,
         .polygonMode = translate_polygon_mode(record.front_polygon_mode),
         .cullMode = translate_cull_mode(record.viewport_flat ? SCE_GXM_CULL_NONE : record.cull_mode),
-        // front face is always counter clockwise
-        .frontFace = vk::FrontFace::eCounterClockwise,
+        .frontFace = vk::FrontFace::eClockwise,
         .depthBiasEnable = !maskupdate,
         .lineWidth = 1.0f
     };
@@ -1406,11 +1400,8 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
         .depthCompareOp = translate_depth_func(record.front_depth_func),
         .depthBoundsTestEnable = VK_FALSE,
         .stencilTestEnable = !maskupdate,
-        // GXM gives its front two-sided state to clockwise triangles, which are
-        // Vulkan's back faces here (frontFace is counter-clockwise).
-        // From Vita3K-Plus (nckstwrt), for God of War's shadows.
-        .front = convert_op_state(two_sided ? record.back_stencil_state_op : record.front_stencil_state_op),
-        .back = convert_op_state(record.front_stencil_state_op)
+        .front = convert_op_state(record.front_stencil_state_op),
+        .back = convert_op_state(two_sided ? record.back_stencil_state_op : record.front_stencil_state_op)
     };
 
     vk::PipelineColorBlendStateCreateInfo color_blending{};
@@ -1514,6 +1505,8 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 }
 
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem) {
+    update_shader_hashes(context, mem);
+
     const GxmRecordState &record = context.record;
     // get the hash of the current context
     uint64_t key = hash_pipeline_record(record);
@@ -1611,8 +1604,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
         bool modules_ready;
         {
             std::lock_guard lock(shaders_mutex);
-            const auto vertex = shaders.find(vertex_shader_key(vertex_program, state.features));
-            const auto fragment = shaders.find(fragment_shader_key(fragment_program.hash, context.shader_hints));
+            const auto vertex = shaders.find(vertex_shader_key(record.vertex_program_hash, vertex_program, state.features));
+            const auto fragment = shaders.find(fragment_shader_key(record.fragment_program_hash, context.shader_hints));
             modules_ready = vertex != shaders.end() && vertex->second.module
                 && fragment != shaders.end() && fragment->second.module;
         }

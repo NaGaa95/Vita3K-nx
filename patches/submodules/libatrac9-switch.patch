@@ -39,19 +39,13 @@ index 8cbee35..01ec636 100644
  extern const char BexEncodedValueCounts[5][6];
  extern const char BexDataLengths[5][6][4];
 diff --git a/C/src/bit_reader.c b/C/src/bit_reader.c
-index 090352b..0602d29 100644
+index 78366fb..b8d06db 100644
 --- a/C/src/bit_reader.c
 +++ b/C/src/bit_reader.c
-@@ -3,23 +3,26 @@
- 
- static int PeekIntFallback(BitReaderCxt* br, int bitCount);
- 
--void InitBitReaderCxt(BitReaderCxt* br, const void * buffer)
-+void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, int byteLength)
- {
+@@ -13,19 +13,20 @@ void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, const int bufferLen
  	br->Buffer = buffer;
+ 	br->LengthBits = bufferLength * 8;
  	br->Position = 0;
-+	br->BitLength = byteLength * 8;
 +	br->HasError = 0;
  }
  
@@ -68,11 +62,10 @@ index 090352b..0602d29 100644
  	const int value = PeekInt(br, bits);
 -	br->Position += bits;
 +	SkipBits(br, bits);
-+	if (bits == 0) return 0;
  	return SignExtend32(value, bits);
  }
  
-@@ -27,17 +30,25 @@ int ReadOffsetBinary(BitReaderCxt* br, const int bits)
+@@ -33,12 +34,19 @@ int ReadOffsetBinary(BitReaderCxt* br, const int bits)
  {
  	const int offset = 1 << (bits - 1);
  	const int value = PeekInt(br, bits) - offset;
@@ -83,63 +76,26 @@ index 090352b..0602d29 100644
  
  int PeekInt(BitReaderCxt* br, const int bits)
  {
-+	if (bits < 0 || bits > 32 || br->Position < 0 || br->Position > br->BitLength)
++	if (bits < 0 || bits > 32 || br->Position < 0 || br->Position > br->LengthBits)
 +	{
 +		br->HasError = 1;
 +		return 0;
 +	}
 +	if (bits == 0) return 0;
 +
- 	const int byteIndex = br->Position / 8;
- 	const int bitIndex = br->Position % 8;
-+	const int byteLength = br->BitLength / 8;
- 	const unsigned char* buffer = br->Buffer;
- 
--	if (bits <= 9)
-+	if (br->Position + bits <= br->BitLength && bits <= 9 && byteIndex + 1 < byteLength)
+ 	if (bits > Remaining(br))
  	{
- 		int value = buffer[byteIndex] << 8 | buffer[byteIndex + 1];
- 		value &= 0xFFFF >> bitIndex;
-@@ -45,7 +56,7 @@ int PeekInt(BitReaderCxt* br, const int bits)
- 		return value;
- 	}
- 
--	if (bits <= 17)
-+	if (br->Position + bits <= br->BitLength && bits <= 17 && byteIndex + 2 < byteLength)
- 	{
- 		int value = buffer[byteIndex] << 16 | buffer[byteIndex + 1] << 8 | buffer[byteIndex + 2];
- 		value &= 0xFFFFFF >> bitIndex;
-@@ -53,20 +64,32 @@ int PeekInt(BitReaderCxt* br, const int bits)
- 		return value;
- 	}
- 
--	if (bits <= 25)
-+	if (br->Position + bits <= br->BitLength && bits <= 25 && byteIndex + 3 < byteLength)
- 	{
--		int value = buffer[byteIndex] << 24
--			| buffer[byteIndex + 1] << 16
--			| buffer[byteIndex + 2] << 8
-+		unsigned int value = (unsigned int)buffer[byteIndex] << 24
-+			| (unsigned int)buffer[byteIndex + 1] << 16
-+			| (unsigned int)buffer[byteIndex + 2] << 8
- 			| buffer[byteIndex + 3];
- 
--		value &= (int)(0xFFFFFFFF >> bitIndex);
-+		value &= 0xFFFFFFFFu >> bitIndex;
- 		value >>= 32 - bits - bitIndex;
--		return value;
-+		return (int)value;
- 	}
- 	return PeekIntFallback(br, bits);
+ 		if (br->Position >= br->LengthBits)
+@@ -85,6 +93,17 @@ int PeekInt(BitReaderCxt* br, const int bits)
+     return value;
  }
  
 +void SkipBits(BitReaderCxt* br, const int bits)
 +{
-+	if (bits < 0 || br->Position < 0 || br->Position > br->BitLength
-+		|| bits > br->BitLength - br->Position)
++	if (bits < 0 || br->Position < 0 || bits > Remaining(br))
 +	{
 +		br->HasError = 1;
-+		br->Position = br->BitLength;
++		br->Position = br->LengthBits;
 +		return;
 +	}
 +	br->Position += bits;
@@ -148,7 +104,7 @@ index 090352b..0602d29 100644
  void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
  {
  	const int position = br->Position;
-@@ -75,12 +98,15 @@ void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
+@@ -93,7 +112,7 @@ void AlignPosition(BitReaderCxt* br, const unsigned int multiple)
  		return;
  	}
  
@@ -157,89 +113,24 @@ index 090352b..0602d29 100644
  }
  
  static int PeekIntFallback(BitReaderCxt* br, int bitCount)
- {
- 	int value = 0;
-+	const int bitsAvailable = br->BitLength - br->Position;
-+	const int missingBits = bitCount > bitsAvailable ? bitCount - bitsAvailable : 0;
-+	if (bitCount > bitsAvailable) bitCount = bitsAvailable;
- 	int byteIndex = br->Position / 8;
- 	int bitIndex = br->Position % 8;
- 	const unsigned char* buffer = br->Buffer;
-@@ -106,5 +132,5 @@ static int PeekIntFallback(BitReaderCxt* br, int bitCount)
- 		bitIndex += bitsToRead;
- 		bitCount -= bitsToRead;
- 	}
--	return value;
--}
-\ No newline at end of file
-+	return missingBits == 32 ? 0 : (int)((unsigned int)value << missingBits);
-+}
 diff --git a/C/src/bit_reader.h b/C/src/bit_reader.h
-index 1271187..5f33b7e 100644
+index ba3329d..263df0e 100644
 --- a/C/src/bit_reader.h
 +++ b/C/src/bit_reader.h
-@@ -3,13 +3,16 @@
- typedef struct {
+@@ -4,6 +4,7 @@ typedef struct {
  	const unsigned char * Buffer;
+ 	int LengthBits;
  	int Position;
-+	int BitLength;
 +	int HasError;
  } BitReaderCxt;
  
  // Make MSVC compiler happy. Leave const in for value parameters
- 
--void InitBitReaderCxt(BitReaderCxt* br, const void * buffer);
-+void InitBitReaderCxt(BitReaderCxt* br, const void * buffer, int byteLength);
- int PeekInt(BitReaderCxt* br, const int bits);
+@@ -13,4 +14,5 @@ int PeekInt(BitReaderCxt* br, const int bits);
  int ReadInt(BitReaderCxt* br, const int bits);
  int ReadSignedInt(BitReaderCxt* br, const int bits);
  int ReadOffsetBinary(BitReaderCxt* br, const int bits);
 +void SkipBits(BitReaderCxt* br, const int bits);
  void AlignPosition(BitReaderCxt* br, const unsigned int multiple);
-diff --git a/C/src/decinit.c b/C/src/decinit.c
-index 2424985..9897f15 100644
---- a/C/src/decinit.c
-+++ b/C/src/decinit.c
-@@ -58,7 +58,7 @@ static At9Status InitConfigData(ConfigData* config, unsigned char* configData)
- static At9Status ReadConfigData(ConfigData* config)
- {
- 	BitReaderCxt br;
--	InitBitReaderCxt(&br, &config->ConfigData);
-+	InitBitReaderCxt(&br, &config->ConfigData, CONFIG_DATA_SIZE);
- 
- 	const int header = ReadInt(&br, 8);
- 	config->SampleRateIndex = ReadInt(&br, 4);
-diff --git a/C/src/decoder.c b/C/src/decoder.c
-index 9b9f0ba..c880584 100644
---- a/C/src/decoder.c
-+++ b/C/src/decoder.c
-@@ -14,9 +14,15 @@ static void ApplyIntensityStereo(Block* block);
- static void PcmFloatToShort(Frame* frame, short* pcmOut);
- 
- At9Status Decode(Atrac9Handle* handle, const unsigned char* audio, unsigned char* pcm, int* bytesUsed)
-+{
-+	// Frames are variable-length; only the superframe has a fixed size.
-+	return DecodeBounded(handle, audio, handle->Config.SuperframeBytes, pcm, bytesUsed);
-+}
-+
-+At9Status DecodeBounded(Atrac9Handle* handle, const unsigned char* audio, int audioBytes, unsigned char* pcm, int* bytesUsed)
- {
- 	BitReaderCxt br;
--	InitBitReaderCxt(&br, audio);
-+	InitBitReaderCxt(&br, audio, audioBytes);
- 	ERROR_CHECK(DecodeFrame(&handle->Frame, &br));
- 
- 	PcmFloatToShort(&handle->Frame, (short*)pcm);
-diff --git a/C/src/decoder.h b/C/src/decoder.h
-index 69f8ac5..c6410f1 100644
---- a/C/src/decoder.h
-+++ b/C/src/decoder.h
-@@ -4,4 +4,5 @@
- #include "structures.h"
- 
- At9Status Decode(Atrac9Handle* handle, const unsigned char* audio, unsigned char* pcm, int* bytesUsed);
-+At9Status DecodeBounded(Atrac9Handle* handle, const unsigned char* audio, int audioBytes, unsigned char* pcm, int* bytesUsed);
- int GetCodecInfo(Atrac9Handle* handle, CodecInfo* pCodecInfo);
 diff --git a/C/src/error_codes.h b/C/src/error_codes.h
 index bbdece6..1c56ce4 100644
 --- a/C/src/error_codes.h
@@ -280,34 +171,6 @@ index 64dfea8..517d5a5 100644
 +	SkipBits(br, bits);
  	return isSigned ? SignExtend32(value, huff->ValueBits) : value;
  }
- 
-diff --git a/C/src/libatrac9.c b/C/src/libatrac9.c
-index 6434cb5..c8275e6 100644
---- a/C/src/libatrac9.c
-+++ b/C/src/libatrac9.c
-@@ -25,6 +25,11 @@ int Atrac9Decode(void* handle, const unsigned char *pAtrac9Buffer, short *pPcmBu
- 	return Decode(handle, pAtrac9Buffer, (unsigned char*)pPcmBuffer, pNBytesUsed);
- }
- 
-+int Atrac9DecodeBounded(void* handle, const unsigned char *pAtrac9Buffer, int nAtrac9Bytes, short *pPcmBuffer, int *pNBytesUsed)
-+{
-+	return DecodeBounded(handle, pAtrac9Buffer, nAtrac9Bytes, (unsigned char*)pPcmBuffer, pNBytesUsed);
-+}
-+
- int Atrac9GetCodecInfo(void* handle, Atrac9CodecInfo * pCodecInfo)
- {
- 	return GetCodecInfo(handle, (CodecInfo*)pCodecInfo);
-diff --git a/C/src/libatrac9.h b/C/src/libatrac9.h
-index 9ec323a..d487cad 100644
---- a/C/src/libatrac9.h
-+++ b/C/src/libatrac9.h
-@@ -21,6 +21,7 @@ void Atrac9ReleaseHandle(void* handle);
- 
- int Atrac9InitDecoder(void* handle, unsigned char *pConfigData);
- int Atrac9Decode(void* handle, const unsigned char *pAtrac9Buffer, short *pPcmBuffer, int *pNBytesUsed);
-+int Atrac9DecodeBounded(void* handle, const unsigned char *pAtrac9Buffer, int nAtrac9Bytes, short *pPcmBuffer, int *pNBytesUsed);
- 
- int Atrac9GetCodecInfo(void* handle, Atrac9CodecInfo *pCodecInfo);
  
 diff --git a/C/src/structures.h b/C/src/structures.h
 index 67363cf..879e0bc 100644

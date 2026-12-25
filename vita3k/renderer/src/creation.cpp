@@ -107,6 +107,11 @@ COMMAND(handle_destroy_context) {
 
     if (renderer.context == ctx->get())
         renderer.context = nullptr;
+    if (renderer.current_backend == Backend::OpenGL) {
+        auto &gl_state = dynamic_cast<gl::GLState &>(renderer);
+        if (gl_state.last_scene_context == ctx->get())
+            gl_state.last_scene_context = nullptr;
+    }
     ctx->reset();
 
     complete_command(renderer, helper, 0);
@@ -139,6 +144,8 @@ COMMAND(handle_create_render_target) {
         break;
     }
     (*render_target)->multisample_mode = params->multisampleMode;
+    (*render_target)->guest_width = params->width;
+    (*render_target)->guest_height = params->height;
     (*render_target)->has_macroblock_sync = (params->flags & SCE_GXM_RENDER_TARGET_MACROTILE_SYNC);
     if ((*render_target)->has_macroblock_sync) {
         // there are between 1 and 4 macroblocks in the x and y direction
@@ -197,6 +204,8 @@ COMMAND(handle_memory_unmap) {
 
     const Ptr<void> addr = helper.pop<Ptr<void>>();
 
+    // the queued work may use the mapping
+    renderer.completions.finish();
     if (renderer.current_backend != Backend::OpenGL)
         renderer.unmap_memory(mem, addr);
 
@@ -297,23 +306,11 @@ void create(SceGxmSyncObject *sync, State &state) {
 }
 
 void destroy(SceGxmSyncObject *sync, State &state, const std::function<void()> &dealloc) {
-    if (state.current_backend == Backend::Vulkan && state.features.enable_memory_mapping) {
-        // Queued wait requests may still reference the sync object.
-        auto &vk_state = dynamic_cast<vulkan::VKState &>(state);
-        vk_state.request_queue.push(vulkan::CallbackRequest{ new vulkan::CallbackRequestFunction(dealloc) });
-#ifdef __SWITCH__
-    } else if (state.current_backend == Backend::Deko3D) {
-        auto &dk_state = dynamic_cast<deko3d::DKState &>(state);
-        auto callback = std::make_unique<deko3d::CallbackRequestFunction>(dealloc);
-        // the queue only refuses requests once aborted: nothing can reference the sync object then
-        if (dk_state.request_queue.push(deko3d::CallbackRequest{ callback.get() }))
-            callback.release();
-        else
-            dealloc();
-#endif
-    } else {
+    // Queued signals may still reference the sync object.
+    if (state.completions.has_signal(sync))
+        state.completions.push(HostWork{ dealloc });
+    else
         dealloc();
-    }
 }
 
 bool init(FrameHost &frame, std::unique_ptr<State> &state, Backend backend, const Config &config, const Root &root_paths) {

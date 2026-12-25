@@ -118,7 +118,10 @@ static bool is_nonpdrm(EmuEnvState &emuenv, const fs::path &output_path, const s
         LOG_INFO("Decrypt layer: {}", output_path);
         if (!decrypt_install_nonpdrm(emuenv, licpath, output_path, progress)) {
             LOG_ERROR("NoNpDrm installation failed, deleting data!");
-            fs_utils::remove_path(output_path);
+            std::error_code error;
+            remove_install_tree(output_path, error);
+            if (error)
+                LOG_WARN("Failed to remove {}: {}", output_path, error.message());
             return false;
         }
         return true;
@@ -193,7 +196,24 @@ static void set_theme_name(EmuEnvState &emuenv, const vfs::FileBuffer &buffer, c
     }
 }
 
-static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
+// Writes the entry through a file opened here: mz_zip_reader_extract_to_file also stamps the entry's time on
+// the file, which opens it once more and makes extracting many small files more than twice as slow on Windows
+static bool extract_entry_to_file(const ZipPtr &zip, const mz_uint index, const fs::path &path) {
+    // Errors are set on the archive as mz_zip_reader_extract_to_file sets them, so the caller logs this failure
+    FILE *file = FOPEN(path.c_str(), "wb");
+    if (!file) {
+        mz_zip_set_last_error(zip.get(), MZ_ZIP_FILE_OPEN_FAILED);
+        return false;
+    }
+    bool extracted = mz_zip_reader_extract_to_cfile(zip.get(), index, file, 0);
+    if (fclose(file) != 0 && extracted) {
+        mz_zip_set_last_error(zip.get(), MZ_ZIP_FILE_CLOSE_FAILED);
+        extracted = false;
+    }
+    return extracted;
+}
+
+static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, const std::vector<std::string> &entry_names, const std::string &content_path, const std::function<void(ArchiveContents)> &progress_callback, const ReinstallCallback &reinstall_callback) {
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
     vfs::FileBuffer buffer, theme;
@@ -219,7 +239,12 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
         return false;
     }
 
-    const auto created = fs::create_directories(output_path);
+    std::error_code error;
+    const auto created = fs::create_directories(output_path, error);
+    if (error) {
+        LOG_ERROR("Failed to create {}: {}", output_path, error.message());
+        return false;
+    }
     if (!created) {
         if (reinstall_callback) {
             if (!reinstall_callback(emuenv.app_info.app_title, emuenv.app_info.app_title_id)) {
@@ -227,7 +252,6 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
                 return true;
             }
         }
-        std::error_code error;
         remove_install_tree(output_path, error);
         if (error) {
             LOG_ERROR("Failed to remove {}: {}", output_path, error.message());
@@ -243,21 +267,31 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
             progress_callback({ {}, {}, { file_progress * 0.7f + decrypt_progress * 0.3f } });
     };
 
-    std::set<fs::path> prepared_directories;
-    const auto prepare_directory = [&](const fs::path &path) {
-        if (!prepared_directories.contains(path)) {
-            fs::create_directories(path);
-            prepared_directories.insert(path);
+    // fs::create_directories asks the OS about every folder on the path even when it exists, which costs more
+    // than writing a small file, so each folder is created once per content. It starts empty: a reinstall has
+    // just removed output_path, so the first file at its root must create it again
+    std::set<fs::path> created_directories;
+    const auto create_directory = [&](const fs::path &directory) {
+        if (!created_directories.insert(directory).second)
+            return true;
+        std::error_code error;
+        fs::create_directories(directory, error);
+        if (error) {
+            LOG_ERROR("Failed to create {}: {}", directory, error.message());
+            return false;
         }
+        return true;
+    };
+    const auto remove_partial_install = [&]() {
+        std::error_code error;
+        remove_install_tree(output_path, error);
+        if (error)
+            LOG_WARN("Failed to remove {}: {}", output_path, error.message());
     };
 
-    mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
+    const auto num_files = static_cast<mz_uint>(entry_names.size());
     for (mz_uint i = 0; i < num_files; i++) {
-        mz_zip_archive_file_stat file_stat;
-        if (!mz_zip_reader_file_stat(zip.get(), i, &file_stat)) {
-            continue;
-        }
-        const std::string m_filename = file_stat.m_filename;
+        const std::string &m_filename = entry_names[i];
         if (m_filename.starts_with(content_path)) {
             file_progress = static_cast<float>(i) / num_files * 100.0f;
             update_progress();
@@ -271,18 +305,19 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
             }
             const fs::path file_output = (output_path / relative_path);
             if (mz_zip_reader_is_file_a_directory(zip.get(), i)) {
-                prepare_directory(file_output);
+                if (!create_directory(file_output)) {
+                    remove_partial_install();
+                    return false;
+                }
             } else {
-                prepare_directory(file_output.parent_path());
+                if (!create_directory(file_output.parent_path())) {
+                    remove_partial_install();
+                    return false;
+                }
                 LOG_INFO("Extracting {}", file_output);
-                if (!mz_zip_reader_extract_to_file(zip.get(), i, fs_utils::path_to_utf8(file_output).c_str(), 0)) {
-                    // Half an app is not an app. Failing here is what lets the
-                    // frontend report the install as failed instead of "OK".
-                    LOG_CRITICAL("miniz error: {} extracting {}", miniz_get_error(zip), file_output);
-                    std::error_code ec;
-                    remove_install_tree(output_path, ec);
-                    if (ec)
-                        LOG_WARN("Failed to remove {}: {}", output_path, ec.message());
+                if (!extract_entry_to_file(zip, i, file_output)) {
+                    LOG_ERROR("Failed to extract {}: {}", file_output, miniz_get_error(zip));
+                    remove_partial_install();
                     return false;
                 }
             }
@@ -295,10 +330,12 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
             decrypt_progress = done * 100.f;
             update_progress();
         };
-        if (is_nonpdrm(emuenv, output_path, on_decrypt))
-            decrypt_progress = 100.f;
-        else
+        if (!is_nonpdrm(emuenv, output_path, on_decrypt)) {
+            LOG_ERROR("{} [{}] could not be decrypted, not installing it", emuenv.app_info.app_title, emuenv.app_info.app_title_id);
+            remove_partial_install();
             return false;
+        }
+        decrypt_progress = 100.f;
     }
     if (!copy_path(output_path, emuenv.vita_fs_path, emuenv.app_info.app_title_id, emuenv.app_info.app_category))
         return false;
@@ -325,18 +362,27 @@ static bool install_archive_content(EmuEnvState &emuenv, const ZipPtr &zip, cons
     return true;
 }
 
-static std::vector<std::string> get_archive_contents_path(const ZipPtr &zip) {
-    mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
+static std::vector<std::string> get_archive_entry_names(const ZipPtr &zip) {
+    const mz_uint num_files = mz_zip_reader_get_num_files(zip.get());
+    std::vector<std::string> names(num_files);
+    std::vector<char> name;
+    for (mz_uint i = 0; i < num_files; i++) {
+        const mz_uint size = mz_zip_reader_get_filename(zip.get(), i, nullptr, 0);
+        if (size == 0)
+            continue;
+        name.resize(size);
+        mz_zip_reader_get_filename(zip.get(), i, name.data(), size);
+        names[i].assign(name.data());
+    }
+    return names;
+}
+
+static std::vector<std::string> get_archive_contents_path(const std::vector<std::string> &entry_names) {
     std::vector<std::string> content_path;
     std::string sfo_path = "sce_sys/param.sfo";
     std::string theme_path = "theme.xml";
 
-    for (mz_uint i = 0; i < num_files; i++) {
-        mz_zip_archive_file_stat file_stat;
-        if (!mz_zip_reader_file_stat(zip.get(), i, &file_stat))
-            continue;
-
-        std::string m_filename = std::string(file_stat.m_filename);
+    for (std::string m_filename : entry_names) {
         if (m_filename.contains("sce_module/steroid.suprx")) {
             LOG_CRITICAL("A Vitamin dump was detected, aborting installation...");
 #ifdef __ANDROID__
@@ -392,7 +438,9 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
         return {};
     }
 
-    auto content_path = get_archive_contents_path(zip);
+    // Read once: each content looks through every entry for its own files
+    const auto entry_names = get_archive_entry_names(zip);
+    auto content_path = get_archive_contents_path(entry_names);
     if (content_path.empty()) {
         fclose(vpk_fp);
         return {};
@@ -413,7 +461,7 @@ std::vector<ContentInfo> install_archive(EmuEnvState &emuenv, const fs::path &ar
     for (auto &path : content_path) {
         current++;
         update_progress();
-        bool state = install_archive_content(emuenv, zip, path, progress_callback, reinstall_callback);
+        bool state = install_archive_content(emuenv, zip, entry_names, path, progress_callback, reinstall_callback);
         // Can't use emplace_back due to Clang 15 for macos
         content_installed.push_back({ emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id, path, state });
     }
@@ -619,7 +667,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
         sfo::load(emuenv.sfo_handle, param_sfo);
 
     init_exported_vars(emuenv);
-    create_system_font_blocks(emuenv);
+    init_app_memory(emuenv);
 
     // Load main executable
     if (!launch_request.self_path.empty()) {
@@ -628,6 +676,7 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
         emuenv.self_path = !emuenv.cfg.self_path.empty() ? emuenv.cfg.self_path : EBOOT_PATH;
     }
 
+    emuenv.kernel.no_code_extras = emuenv.io.title_id == "PCSG00307";
     main_module_id = load_module(emuenv, "app0:" + emuenv.self_path, SCE_KERNEL_MODULE_FLAG_MAIN);
 
     if (main_module_id >= 0) {
@@ -641,6 +690,9 @@ static ExitCode load_app_impl(SceUID &main_module_id, EmuEnvState &emuenv, const
                 emuenv.io.system_io = true;
             else if (level != 0x10 && level != 0x20)
                 LOG_WARN("Unsupported SELF access level {}, using game IO permissions", log_hex(level));
+        } else if (const auto level = get_homebrew_access_level(module->auth_id)) {
+            // HENkaku gives an unsigned homebrew these levels
+            emuenv.io.system_io = is_system_access_level(*level);
         } else {
             LOG_WARN("SELF capabilities unavailable, using game IO permissions");
         }
@@ -838,8 +890,9 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
             priority = *priority_ptr.get(emuenv.mem);
         }
 
+        // A size of 0 keeps the default
         auto stack_size_ptr = Ptr<int32_t>(process_param->main_thread_stacksize);
-        if (stack_size_ptr) {
+        if (stack_size_ptr && *stack_size_ptr.get(emuenv.mem)) {
             stack_size = *stack_size_ptr.get(emuenv.mem);
         }
 
@@ -851,12 +904,12 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
     // A main thread without its own affinity runs on every user core and reports them all
     if (affinity == SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT)
         affinity = SCE_KERNEL_CPU_MASK_USER_ALL;
-    const ThreadStateRef main_thread = emuenv.kernel.create_thread(emuenv.mem, emuenv.io.title_id.c_str(), entry_point, priority, affinity, stack_size, 0);
+    const auto main_thread = emuenv.kernel.create_thread(emuenv.mem, emuenv.io.title_id, entry_point, priority, affinity, stack_size, 0);
     if (!main_thread) {
         LOG_ERROR("Failed to init main thread.");
         return InitThreadFailed;
     }
-    emuenv.main_thread_id = main_thread->id;
+    emuenv.main_thread_id = (*main_thread)->id;
 
     // Before any guest code runs
     emuenv.io.stdio_fds = {
@@ -872,7 +925,7 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
     start_sync_thread(emuenv);
 
     // Before any guest code runs
-    gxm::init_compat_mask(emuenv, main_thread->id);
+    gxm::init_compat_mask(emuenv, (*main_thread)->id);
 
     // Run `module_start` export (entry point) of loaded libraries. A start can unload its module, so
     // the modules are listed first. A preload module whose start fails ends the launch.
@@ -905,7 +958,7 @@ ExitCode run_app(EmuEnvState &emuenv, int32_t main_module_id, const AppLaunchReq
         param.size = static_cast<SceSize>(buf.size());
         param.attr = arr.address();
     }
-    if (main_thread->start(param.size, Ptr<void>(param.attr)) < 0) {
+    if ((*main_thread)->start(param.size, Ptr<void>(param.attr)) < 0) {
         LOG_ERROR("Failed to run main thread.");
         return RunThreadFailed;
     }

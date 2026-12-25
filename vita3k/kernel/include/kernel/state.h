@@ -20,6 +20,7 @@
 #include <cpu/common.h>
 #include <kernel/callback.h>
 #include <kernel/debugger.h>
+#include <kernel/memory.h>
 #include <kernel/object_store.h>
 #include <kernel/sync_primitives.h>
 #include <kernel/types.h>
@@ -27,7 +28,6 @@
 #include <kernel/thread/host_threads.h>
 #endif
 #include <mem/allocator.h>
-#include <mem/block.h>
 #include <mem/ptr.h>
 #include <mem/util.h>
 #include <rtc/rtc.h>
@@ -40,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <expected>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -87,9 +88,12 @@ struct ExportLibrary {
 
 struct KernelModule {
     SceKernelModuleInfo info;
+    // The memory block of each segment, null for a segment the module doesn't have
+    std::array<MemBlockRef, MODULE_INFO_NUM_SEGMENTS> segment_blocks;
     ModuleState state;
 #ifdef __SWITCH__
-    Block job_drain_code;
+    // The memory of the code fix_uncharted_job_drain adds, 0 for none
+    Address job_drain_code = 0;
 #endif
     Ptr<const uint8_t> info_segment_address;
     uint32_t info_offset;
@@ -101,8 +105,6 @@ struct KernelModule {
     Address start_thread_param;
     Address stop_thread_param;
     std::vector<ExportLibrary> libraries;
-    // Sysmem block UIDs for the loaded segments, unregistered on unload
-    std::array<SceUID, MODULE_INFO_NUM_SEGMENTS> segment_blocks{};
 
     // Sets the state and the state the module info calls report
     void set_state(ModuleState new_state);
@@ -245,18 +247,20 @@ struct KernelState {
     CallLightImportFunc *call_light_import = nullptr;
 
     // Thumb NOP and WFI that guest functions called by the kernel return to
-    Block halt_instruction;
+    Address halt_instruction = 0;
 
     ObjectStore obj_store;
 
-    // Moves forward by the time the process is paused
-    std::atomic<uint64_t> start_tick{ 0 };
+    // The system time when the process started. Moves forward by the time the process is paused.
+    std::atomic<uint64_t> process_start{ 0 };
     SceRtcTick base_tick;
     // Returns the time since the process started, without its pauses
     uint64_t process_time();
-    // Returns the process time at a time of the host clock that timers count with
-    uint64_t process_time_at(uint64_t clock_time) const;
+    // Returns the process time at a system time
+    uint64_t process_time_at(uint64_t time) const;
     Ptr<SceProcessParam> process_param;
+    // Keeps the pages with no memory away from the app's code block. Only PCSG00307 has it.
+    bool no_code_extras = false;
     // The addresses libkernel registers, each one keeps the first address it gets
     std::array<Address, LIBKERNEL_ADDRESS_COUNT> libkernel_addresses{};
     Ptr<void> client_vtable = Ptr<void>(0);
@@ -288,9 +292,9 @@ struct KernelState {
     bool init(MemState &mem, const CallImportFunc &call_import, bool cpu_opt);
     void deinit(MemState &mem);
     void load_process_param(MemState &mem, Ptr<uint32_t> ptr);
-    // Creates a dormant thread with these creation arguments, attr without
-    // SCE_KERNEL_THREAD_ATTR_USER, or returns null
-    ThreadStateRef create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
+    // Creates a dormant thread and its memory with these creation arguments, attr without
+    // SCE_KERNEL_THREAD_ATTR_USER, or gives the error that stopped it
+    std::expected<ThreadStateRef, SceInt32> create_thread(MemState &mem, std::string_view name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr);
 
     ThreadStateRef get_thread(SceUID thread_id);
 

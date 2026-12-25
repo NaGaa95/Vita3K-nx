@@ -26,12 +26,17 @@
 namespace overlay {
 
 struct shader_precompile_progress : public overlay {
+    enum class stage {
+        loading,
+        compiling,
+    };
+
     shader_precompile_progress();
 
-    void set_progress(int done, int total);
-    // done of total shaders so far, with the bar at fraction of the whole job (shader
+    void set_progress(stage current_stage, int done, int total);
+    // done of total shaders so far, with the bar at fraction of the whole stage (shader
     // preparation still finding programs while it translates them).
-    void set_progress(int done, int total, float fraction);
+    void set_progress(stage current_stage, int done, int total, float fraction);
     void set_background_only();
     // The two choices at the bottom right, in the quick menu's look: A held plays the
     // game now, B held goes back to the home screen.
@@ -44,19 +49,24 @@ struct shader_precompile_progress : public overlay {
     compiled_resource get_compiled() override;
 
 private:
+    // a line with its count and bar, one for each stage, stacked
+    struct stage_row {
+        label title;
+        label count;
+        rounded_rect track;
+        rounded_rect fill;
+        int done = 0;
+        int total = 0;
+        float fraction = 0.f;
+        bool started = false;
+    };
+
     image_view m_bg_image;
     rounded_rect m_bg_dimmer;
 
     rounded_rect m_card;
 
-    label m_title_label;
-
-    label m_count_label;
-
-    rounded_rect m_bar_track;
-    rounded_rect m_bar_fill;
-
-    label m_pct_label;
+    stage_row m_rows[2];
 
     struct hint {
         ellipse circle;
@@ -74,20 +84,15 @@ private:
     std::unique_ptr<image_info> m_bg_data;
     bool m_background_only = false;
 
-    int m_done = 0;
-    int m_total = 0;
-    float m_fraction = 0.f;
-    bool m_shown = false;
-
     void layout();
     void layout_hint();
 
-    static constexpr uint16_t k_card_h = 80;
+    static constexpr uint16_t k_card_h = 104;
     static constexpr uint16_t k_card_radius = 8;
     static constexpr uint16_t k_text_margin = 16;
+    static constexpr uint16_t k_row_h = 40;
     static constexpr uint16_t k_title_font = 13;
     static constexpr uint16_t k_count_font = 12;
-    static constexpr uint16_t k_pct_font = 11;
     static constexpr uint16_t k_bar_h = 4;
 };
 

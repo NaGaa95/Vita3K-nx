@@ -15,7 +15,10 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <renderer/functions.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
@@ -27,6 +30,7 @@
 #include <overlay/pause_overlay.h>
 #include <overlay/perf_overlay.h>
 #include <overlay/shader_compile_notice.h>
+#include <overlay/touch_cursor.h>
 #include <renderer/gl/state.h>
 #include <renderer/gl/types.h>
 #include <renderer/vulkan/functions.h>
@@ -36,6 +40,13 @@
 
 #include <algorithm>
 #include <cmath>
+
+#ifdef __ANDROID__
+#include <util/android_driver.h>
+#ifdef USE_ADRENO_TOOLS
+#include <adrenotools/driver.h>
+#endif
+#endif
 
 namespace renderer {
 
@@ -177,6 +188,18 @@ void State::update_overlays() {
         }
     }
 
+    // Right stick touch pointer
+    {
+        auto cursor = overlay_manager->get<overlay::touch_cursor>();
+        if (stick_cursor_visible) {
+            if (!cursor)
+                cursor = overlay_manager->create<overlay::touch_cursor>();
+            cursor->update(stick_cursor_x, stick_cursor_y, stick_cursor_pressed, stick_cursor_rear);
+        } else if (cursor) {
+            overlay_manager->remove<overlay::touch_cursor>();
+        }
+    }
+
     // Performance overlay
     {
         if (perf_overlay.enabled && perf_overlay.has_data) {
@@ -306,6 +329,16 @@ static bool scalar_state_repeated(Context *ctx, const bool is_front, const int s
     return
 #else
 #define SCALAR_STATE_DEDUP(ctx, is_front, slot, packed)
+#endif
+
+#ifdef __ANDROID__
+void State::set_turbo_mode(bool set) {
+#ifdef USE_ADRENO_TOOLS
+    if (android_driver::can_adrenotools_use_kgsl()) {
+        adrenotools_set_turbo(set);
+    }
+#endif
+}
 #endif
 
 void set_depth_bias(State &state, Context *ctx, bool is_front, int factor, int units) {
@@ -441,6 +474,43 @@ void transfer_fill(State &state, uint32_t fillColor, const SceGxmTransferImage *
 
 void sync_surface_data(State &state, Context *ctx, const SceGxmNotification vertex_notification, const SceGxmNotification fragment_notification) {
     renderer::add_command(ctx, renderer::CommandOpcode::SyncSurfaceData, nullptr, vertex_notification, fragment_notification);
+}
+
+static thread_local bool renderer_thread = false;
+
+void mark_renderer_thread() {
+    renderer_thread = true;
+}
+
+bool is_renderer_thread() {
+    return renderer_thread;
+}
+
+static thread_local int cpu_read_sync_suppressed = 0;
+
+NoCpuReadSync::NoCpuReadSync() {
+    ++cpu_read_sync_suppressed;
+}
+
+NoCpuReadSync::~NoCpuReadSync() {
+    --cpu_read_sync_suppressed;
+}
+
+bool can_wait_for_renderer(const State &state) {
+    return !is_renderer_thread() && cpu_read_sync_suppressed == 0 && !state.render_abort.load(std::memory_order_relaxed);
+}
+
+void sync_surface_for_cpu_read(State &state, Address address) {
+    if (!can_wait_for_renderer(state))
+        return;
+
+    // Not a command, since the next one in the queue may wait for this thread
+    const std::future<void> done = state.cpu_read_watch.request_store(address);
+    state.command_buffer_queue.wake();
+    while (done.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+        if (state.render_abort.load(std::memory_order_relaxed))
+            return;
+    }
 }
 
 bool create_context(State &state, std::unique_ptr<Context> &context) {

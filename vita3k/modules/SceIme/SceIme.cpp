@@ -17,9 +17,12 @@
 
 #include <module/module.h>
 
+#include <cpu/state.h>
 #include <ime/functions.h>
 #include <ime/types.h>
+#include <kernel/memory.h>
 #include <kernel/state.h>
+#include <util/align.h>
 
 #include <algorithm>
 #include <mutex>
@@ -33,26 +36,29 @@
 #include <util/tracy.h>
 TRACY_MODULE_NAME(SceIme);
 
-EXPORT(void, SceImeEventHandler, Ptr<void> arg, const SceImeEvent *e) {
-    TRACY_FUNC(SceImeEventHandler, arg, e);
-    Ptr<SceImeEvent> e1 = Ptr<SceImeEvent>(alloc(emuenv.mem, sizeof(SceImeEvent), "ime2"));
-    memcpy(e1.get(emuenv.mem), e, sizeof(SceImeEvent));
-    auto thread = emuenv.kernel.get_thread(thread_id);
-    thread->call_guest(emuenv.ime.param.handler.address(), { arg.address(), e1.address() });
-    free(emuenv.mem, e1.address());
+// The main memory an open IME takes, which is no block the app sees
+static constexpr SceSize OPEN_CHARGE = KiB(16);
+// Where the keyboard shows, which the open event reports
+static constexpr SceImeRect KEYBOARD_RECT = { 0, 237, 960, 307 };
+
+// Calls the app's SceImeEventHandler with arg and the event on the calling thread's stack, where a
+// local of the call would be
+static void call_event_handler(EmuEnvState &emuenv, SceUID thread_id, Ptr<void> arg, const SceImeEvent &e) {
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    const GuestStackAlloc local(*thread->cpu, align(sizeof(e), 8));
+    *Ptr<SceImeEvent>(local.address()).get(emuenv.mem) = e;
+    thread->call_guest(emuenv.ime.param.handler.address(), { arg.address(), local.address() });
 }
 
 EXPORT(SceInt32, sceImeClose) {
     TRACY_FUNC(sceImeClose);
+    std::unique_lock lock(emuenv.ime.mutex);
+    if (!emuenv.ime.state)
+        return RET_ERROR(SCE_IME_ERROR_NOT_OPENED);
     emuenv.ime.state = false;
-    {
-        std::lock_guard lock(emuenv.ime.mutex);
-        emuenv.ime.events.clear();
-    }
-
-    if (emuenv.ime.param.inputTextBuffer.address())
-        free(emuenv.mem, emuenv.ime.param.inputTextBuffer.address());
-    emuenv.ime.param.inputTextBuffer = Ptr<SceWChar16>();
+    emuenv.ime.events.clear();
+    uncharge_part(*emuenv.kernel.obj_store.get<SysmemState>(), PhyMemPart::Game, OPEN_CHARGE);
+    lock.unlock();
 
 #if defined(__ANDROID__) || defined(__SWITCH__)
     ime::set_keyboard_active(false);
@@ -63,6 +69,11 @@ EXPORT(SceInt32, sceImeClose) {
 
 EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     TRACY_FUNC(sceImeOpen, param);
+    std::unique_lock lock(emuenv.ime.mutex);
+    if (emuenv.ime.state)
+        return RET_ERROR(SCE_IME_ERROR_ALREADY_OPENED);
+    if (charge_part(*emuenv.kernel.obj_store.get<SysmemState>(), PhyMemPart::Game, OPEN_CHARGE))
+        return RET_ERROR(SCE_IME_ERROR_CONNECTION_FAILED);
     emuenv.ime.caps_level = 0;
     emuenv.ime.caretIndex = 0;
     emuenv.ime.edit_text = {};
@@ -86,10 +97,8 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     default: break;
     }
 
+    // The edited text goes to the app's buffer
     emuenv.ime.edit_text.str = emuenv.ime.param.inputTextBuffer;
-    // In UTF-16 characters, not bytes: half the size overflowed the guest heap.
-    // From Vita3K-Plus (nckstwrt).
-    emuenv.ime.param.inputTextBuffer = Ptr<SceWChar16>(alloc(emuenv.mem, (SCE_IME_MAX_PREEDIT_LENGTH + emuenv.ime.param.maxTextLength + 1) * sizeof(SceWChar16), "ime_str"));
     emuenv.ime.str = emuenv.ime.param.initialText ? reinterpret_cast<char16_t *>(emuenv.ime.param.initialText.get(emuenv.mem)) : u"";
     if (!emuenv.ime.str.empty())
         emuenv.ime.caretIndex = emuenv.ime.edit_text.caretIndex = emuenv.ime.edit_text.preeditIndex = static_cast<SceUInt32>(emuenv.ime.str.length());
@@ -99,32 +108,32 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     emuenv.ime.events.clear();
     emuenv.ime.events.push_back(SCE_IME_EVENT_OPEN);
     emuenv.ime.state = true;
+    lock.unlock();
 
 #if defined(__ANDROID__) || defined(__SWITCH__)
     ime::set_keyboard_active(true);
 #endif
 
-    SceImeEvent e{};
-    memset(&e, 0, sizeof(e));
-
     return 0;
 }
 
-// The setters store what they are given and queue the event; sceImeUpdate
-// delivers it, with only that event's member of the union filled. Calling the
-// game's handler from inside a setter (with an event id never set) and writing
-// the caret over the text are gone. From Vita3K-Plus (nckstwrt).
 EXPORT(SceInt32, sceImeSetCaret, const SceImeCaret *caret) {
     TRACY_FUNC(sceImeSetCaret, caret);
     if (!caret)
         return RET_ERROR(SCE_IME_ERROR_INVALID_POINTER);
+    std::unique_lock lock(emuenv.ime.mutex);
     if (!emuenv.ime.state)
         return RET_ERROR(SCE_IME_ERROR_NOT_OPENED);
+    if (caret->index > emuenv.ime.str.length())
+        return RET_ERROR(SCE_IME_ERROR_INVALID_PARAM);
+    // The caret moves with no event
+    emuenv.ime.caretIndex = emuenv.ime.edit_text.caretIndex = caret->index;
+    lock.unlock();
 
-    std::lock_guard lock(emuenv.ime.mutex);
-    emuenv.ime.caretIndex = caret->index;
-    emuenv.ime.edit_text.caretIndex = caret->index;
-    emuenv.ime.events.push_back(SCE_IME_EVENT_UPDATE_CARET);
+#ifdef __ANDROID__
+    // The keyboard overlay shows the caret where it is now
+    ime::notify_ime_state_changed();
+#endif
 
     return 0;
 }
@@ -133,15 +142,9 @@ EXPORT(SceInt32, sceImeSetPreeditGeometry, const SceImePreeditGeometry *preedit)
     TRACY_FUNC(sceImeSetPreeditGeometry, preedit);
     if (!preedit)
         return RET_ERROR(SCE_IME_ERROR_INVALID_POINTER);
+    // Vita3K draws no preedit, and the call gives no event
     if (!emuenv.ime.state)
         return RET_ERROR(SCE_IME_ERROR_NOT_OPENED);
-
-    std::lock_guard lock(emuenv.ime.mutex);
-    emuenv.ime.preedit_rect.x = preedit->x;
-    emuenv.ime.preedit_rect.y = preedit->y;
-    emuenv.ime.preedit_rect.height = preedit->height;
-    emuenv.ime.events.push_back(SCE_IME_EVENT_CHANGE_SIZE);
-
     return 0;
 }
 
@@ -183,53 +186,30 @@ EXPORT(SceInt32, sceImeUpdate) {
     if (!emuenv.ime.state)
         return RET_ERROR(SCE_IME_ERROR_NOT_OPENED);
 
-    // Copied under the lock, which is released before the game's handler runs:
-    // the handler may call the setters above, which take it.
-    std::deque<ImeEvent> events;
-    SceImeEditText text{};
-    SceImeRect rect{};
-    std::u16string str;
-    uint32_t caret = 0;
-    uint32_t max_length = 0;
-    {
-        std::lock_guard lock(emuenv.ime.mutex);
-        if (emuenv.ime.events.empty())
-            return 0;
-        events.swap(emuenv.ime.events);
-        text = emuenv.ime.edit_text;
-        rect = emuenv.ime.preedit_rect;
-        str = emuenv.ime.str;
-        caret = emuenv.ime.caretIndex;
-        max_length = emuenv.ime.param.maxTextLength;
-    }
-
-    // The game's own buffer holds its text (at most maxTextLength characters).
-    if (SceWChar16 *const game_text = text.str.get(emuenv.mem)) {
-        const size_t count = std::min<size_t>(str.length(), max_length);
-        memcpy(game_text, str.c_str(), count * sizeof(SceWChar16));
-        game_text[count] = 0;
-    }
-
-    for (const ImeEvent id : events) {
-        SceImeEvent e{};
-        e.id = id;
-        switch (id) {
-        case SCE_IME_EVENT_OPEN:
-            break;
-        case SCE_IME_EVENT_UPDATE_CARET:
-            e.param.caretIndex = caret;
-            break;
-        case SCE_IME_EVENT_CHANGE_SIZE:
-            e.param.rect = rect;
-            break;
-        default:
-            e.param.text = text;
-            break;
+    // The handler runs with the lock released, so it can call sceImeClose
+    for (;;) {
+        SceImeEvent event{};
+        {
+            std::lock_guard lock(emuenv.ime.mutex);
+            if (emuenv.ime.events.empty())
+                break;
+            event.id = emuenv.ime.events.front();
+            emuenv.ime.events.pop_front();
+            // The game's own buffer holds its text (at most maxTextLength characters).
+            if (SceWChar16 *const game_text = emuenv.ime.edit_text.str.get(emuenv.mem)) {
+                const size_t count = std::min<size_t>(emuenv.ime.str.length(), emuenv.ime.param.maxTextLength);
+                memcpy(game_text, emuenv.ime.str.c_str(), count * sizeof(SceWChar16));
+                game_text[count] = 0;
+            }
+            // The param is a union, so each event fills only its own field
+            if (event.id == SCE_IME_EVENT_OPEN)
+                event.param.rect = KEYBOARD_RECT;
+            else if (event.id == SCE_IME_EVENT_UPDATE_CARET)
+                event.param.caretIndex = emuenv.ime.caretIndex;
+            else
+                event.param.text = emuenv.ime.edit_text;
         }
-        CALL_EXPORT(SceImeEventHandler, emuenv.ime.param.arg, &e);
-        // the handler can close the IME
-        if (!emuenv.ime.state)
-            break;
+        call_event_handler(emuenv, thread_id, emuenv.ime.param.arg, event);
     }
 
     return 0;

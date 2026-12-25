@@ -108,7 +108,7 @@ struct DKState : public renderer::State {
     std::array<uint64_t, MAX_FRAMES_RENDERING> frame_submissions{};
 
     std::map<Address, MappedMemory, std::greater<Address>> mapped_memories;
-    // the wait thread looks mappings up too
+    // the completion thread looks mappings up too
     std::mutex mapped_memories_mutex;
 #ifdef VITA3K_IDENTITY_MEMORY
     // the mapping that the last vertices or indices were in
@@ -133,10 +133,11 @@ struct DKState : public renderer::State {
     uint32_t cleaned_range_next = 0;
     uint64_t cleaned_generation = 0;
 
-    // handled by one thread for all the contexts
-    Queue<WaitThreadRequest> request_queue;
-    std::thread gpu_request_wait_thread;
-    // how far that thread has read the readback ring
+    // the fences that the completion queue waits for, by their number
+    std::deque<std::pair<uint64_t, DkFence>> queued_fences;
+    std::mutex queued_fences_mutex;
+    uint64_t last_fence_number = 0;
+    // how far the completion thread has read the readback ring
     std::atomic<uint64_t> readback_processed_head{ 0 };
     // and how far it was asked to
     uint64_t readback_requested_head = 0;
@@ -154,7 +155,14 @@ struct DKState : public renderer::State {
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
     void set_app(const char *title_id, const char *self_name) override;
     void cleanup() override;
-    void wait_thread_function(const MemState &mem);
+    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
+    bool wait_fence(uint64_t fence, bool wait) override;
+    void store_transfer_source(MemState &mem, Address address, uint32_t size) override {
+        surface_cache.store_transfer_source(address, size);
+    }
+    void note_transfer_write(Address address) override {
+        surface_cache.note_cpu_write(address);
+    }
 
     TextureCache *get_texture_cache() override {
         return &texture_cache;
@@ -183,7 +191,7 @@ struct DKState : public renderer::State {
 
     std::string_view get_gpu_name() override;
 
-    void precompile_shader(const ShadersHash &hash) override;
+    void precompile_shader(const ShadersHash &hash, const Config &cfg) override;
     bool prepare_shader(const SceGxmProgram &program) override;
     bool is_prepared(const std::string &signature) override;
     void set_prepared(const std::string &signature) override;
@@ -209,8 +217,10 @@ struct DKState : public renderer::State {
     bool collect_submissions(bool wait, bool even_if_aborted = false);
     // also while the session stops, before resources are freed
     void wait_idle();
-    void drain_request_queue(bool wait_for_gpu);
-    // what was read back so far is free once the wait thread gets there
+    // the work queued after it waits for the fence
+    void push_fence_wait(const DkFence &fence);
+    // what was read back so far is free once the completion thread gets there
+    HostWork readback_done_work();
     void release_readback();
     void new_frame();
 

@@ -111,7 +111,8 @@ struct Buffer {
     Buffer(const Buffer &) = delete;
     Buffer &operator=(Buffer const &) = delete;
 
-    void init_buffer(vk::BufferUsageFlags usage_flags, const vma::AllocationCreateInfo &alloc_create_info = vma_auto_alloc);
+    // min_alignment (when not 0) is the minimum alignment of the buffer inside its memory block
+    void init_buffer(vk::BufferUsageFlags usage_flags, const vma::AllocationCreateInfo &alloc_create_info = vma_auto_alloc, vk::DeviceSize min_alignment = 0);
     bool is_host_coherent() const;
     void flush(vk::DeviceSize offset, vk::DeviceSize size) const;
     void invalidate(vk::DeviceSize offset, vk::DeviceSize size) const;

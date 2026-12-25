@@ -32,11 +32,12 @@ add_library(
 
 if(SWITCH)
 	target_sources(kernel PRIVATE include/kernel/thread/host_threads.h src/host_threads.cpp)
+	target_link_libraries(kernel PRIVATE SDL3::SDL3)
 endif()
 
 target_include_directories(kernel PUBLIC include ${CMAKE_CURRENT_SOURCE_DIR}/../emuenv/include)
 target_link_libraries(kernel PUBLIC rtc cpu mem util nids)
-target_link_libraries(kernel PRIVATE SDL3::SDL3 miniz vita-toolchain)
+target_link_libraries(kernel PRIVATE miniz vita-toolchain)
 if(TRACY_ENABLE_ON_CORE_COMPONENTS)
 	target_link_libraries(kernel PRIVATE tracy)
 endif()

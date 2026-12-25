@@ -135,7 +135,8 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
 // A shader's translation depends on its GXP and, for some draws, on more: a fragment
 // program's colour target when it has one channel or two F32 channels (where the colour
 // is read from, and F16 results kept at F32), and a vertex program's attributes when its
-// GXP declares none (stripped symbols). Those draws get their own key.
+// GXP declares none (stripped symbols). Those draws get their own key. The hash is
+// the one of the program and its textures (update_shader_hashes).
 static bool is_translated_for_target(const shader::Hints &hints) {
     return gxm::one_channel_source_component(hints.color_format) > 0 || gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
 }
@@ -159,7 +160,7 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgra
     return sha256(keyed.data(), keyed.size());
 }
 
-static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, const SceGxmProgram *program) {
+static Sha256Hash vertex_shader_key(const Sha256Hash &hash, const SceGxmVertexProgram &vertex_program, const SceGxmProgram *program) {
     const VertexProgram &data = *vertex_program.renderer_data;
     const bool stripped = data.attribute_infos.empty() && program && program->primary_reg_count != 0;
     // how they are translated has changed since the first caches
@@ -167,8 +168,8 @@ static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, c
     const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
     const bool storage_buffers = data.deko3d_buffers.storage;
     if (!draws_points && !stripped && !indexes_uniforms && !storage_buffers)
-        return data.hash;
-    std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
+        return hash;
+    std::vector<uint8_t> keyed(hash.begin(), hash.end());
     if (draws_points)
         keyed.push_back('P');
     if (indexes_uniforms)
@@ -1240,8 +1241,7 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     rasterizer.depthClampEnable = state.features.support_clip_distance;
     rasterizer.polygonModeFront = rasterizer.polygonModeBack = translate_polygon_mode(record.front_polygon_mode);
     rasterizer.cullMode = translate_cull_mode(record.viewport_flat ? SCE_GXM_CULL_NONE : record.cull_mode);
-    // front face is always counter clockwise
-    rasterizer.frontFace = DkFrontFace_CCW;
+    rasterizer.frontFace = DkFrontFace_CW;
     rasterizer.provokingVertex = DkProvokingVertex_First;
     rasterizer.depthBiasEnableMask = maskupdate ? 0 : DkPolygonFlag_All;
 
@@ -1253,9 +1253,8 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     depth_stencil.depthWriteEnable = !maskupdate && record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED;
     depth_stencil.depthCompareOp = translate_depth_func(record.front_depth_func);
     depth_stencil.stencilTestEnable = !maskupdate;
-    // GXM's front state is for clockwise triangles, which are the back faces here
-    const GxmStencilStateOp &front = two_sided ? record.back_stencil_state_op : record.front_stencil_state_op;
-    const GxmStencilStateOp &back = record.front_stencil_state_op;
+    const GxmStencilStateOp &front = record.front_stencil_state_op;
+    const GxmStencilStateOp &back = two_sided ? record.back_stencil_state_op : record.front_stencil_state_op;
     depth_stencil.stencilFrontFailOp = translate_stencil_op(front.stencil_fail);
     depth_stencil.stencilFrontPassOp = translate_stencil_op(front.depth_pass);
     depth_stencil.stencilFrontDepthFailOp = translate_stencil_op(front.depth_fail);
@@ -1296,6 +1295,8 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
 }
 
 const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimitiveType type, bool consider_for_async, MemState &mem) {
+    update_shader_hashes(context, mem);
+
     const GxmRecordState &record = context.record;
     uint64_t key = hash_pipeline_record(record);
 
@@ -1357,13 +1358,13 @@ const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimiti
     // other draws can read what the program stores
     const bool urgent = may_store_to_memory(record, mem);
 
-    pipeline.vertex = retrieve_shader({ vertex_shader_key(vertex_gxm, vertex_gxp), 0 }, true, vertex_gxp, context.shader_hints, allow_async, urgent);
+    pipeline.vertex = retrieve_shader({ vertex_shader_key(record.vertex_program_hash, vertex_gxm, vertex_gxp), 0 }, true, vertex_gxp, context.shader_hints, allow_async, urgent);
     bool ready = pipeline.vertex != nullptr;
     if (is_fragment_disabled) {
         // depth-only draws still need the mask test before depth/stencil updates
         pipeline.fragment = (variant & FRAG_SPEC_MASK_TEST) ? &mask_test_shader : nullptr;
     } else {
-        pipeline.fragment = retrieve_shader({ fragment_shader_key(fragment_program.hash, fragment_gxp, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
+        pipeline.fragment = retrieve_shader({ fragment_shader_key(record.fragment_program_hash, fragment_gxp, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
         ready = ready && pipeline.fragment != nullptr;
     }
 

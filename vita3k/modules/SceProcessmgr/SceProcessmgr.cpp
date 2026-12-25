@@ -55,11 +55,6 @@ struct SceKernelLibkernelAddresses {
 };
 static_assert(sizeof(SceKernelLibkernelAddresses) == 0x1C);
 
-// The process start time in the clock of sceKernelGetSystemTimeWide
-static uint64_t process_start_time(const KernelState &kernel) {
-    return kernel.start_tick - kernel.base_tick.tick;
-}
-
 EXPORT(void, _sceKernelExitProcessForUser, SceInt32 status) {
     TRACY_FUNC(_sceKernelExitProcessForUser, status);
     emuenv.kernel.request_process_exit(status);
@@ -90,7 +85,7 @@ EXPORT(SceInt32, _sceKernelRegisterLibkernelAddresses, Ptr<const SceKernelLibker
         kernel.libkernel_addresses[which] = given.addresses[which];
         if (which != LIBKERNEL_PROCESS_TIME_BASE)
             continue;
-        const uint64_t start = process_start_time(kernel);
+        const uint64_t start = kernel.process_start;
         if (!is_valid_addr_len(emuenv.mem, given.addresses[which], sizeof(start)) || !copy_to_guest(emuenv.mem, given.addresses[which], &start, sizeof(start))) {
             LOG_ERROR("The process time base {} is not mapped", log_hex(given.addresses[which]));
             break;
@@ -200,9 +195,15 @@ EXPORT(int, sceKernelGetProcessTitleId, char *title_id, uint32_t len) {
     return 0;
 }
 
-EXPORT(int, sceKernelGetRemoteProcessTime) {
-    TRACY_FUNC(sceKernelGetRemoteProcessTime);
-    return UNIMPLEMENTED();
+// The process is looked up before the time is copied out, and pid 0 is the caller's process
+EXPORT(SceInt32, sceKernelGetRemoteProcessTime, SceUID pid, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelGetRemoteProcessTime, pid, time);
+    if (pid != 0 && pid != PROCESS_ID)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_PID);
+    const SceKernelSysClock now = emuenv.kernel.process_time();
+    if (!copy_to_guest(emuenv.mem, time.address(), &now, sizeof(now)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceKernelGetStderr) {

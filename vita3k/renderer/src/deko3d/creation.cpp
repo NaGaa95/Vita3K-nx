@@ -39,9 +39,6 @@ DKContext::DKContext(DKState &state, MemState &mem)
     viewport = DkViewport{ 0.0f, 0.0f, 960.0f * state.res_multiplier, 544.0f * state.res_multiplier, 0.0f, 1.0f };
     viewport_flip_y = true;
     scissor = DkScissor{ 0, 0, static_cast<uint32_t>(960 * state.res_multiplier), static_cast<uint32_t>(544 * state.res_multiplier) };
-
-    if (!state.gpu_request_wait_thread.joinable())
-        state.gpu_request_wait_thread = std::thread(&DKState::wait_thread_function, &state, std::cref(mem));
 }
 
 DKContext::~DKContext() {
@@ -63,15 +60,20 @@ DKRenderTarget::DKRenderTarget(DKState &state, const SceGxmRenderTargetParams &p
         ds_height *= 2;
     }
 
-    // fragment programs can read the color as a texture
-    if (state.create_image(color, DkImageFormat_RGBA8_Unorm, width, height, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine))
-        color.slot = state.allocate_image_slot(color.view());
     state.create_image(depthstencil, DkImageFormat_Z24S8, ds_width, ds_height, DkImageFlags_UsageRender);
+}
 
-    if (state.features.use_mask_bit) {
-        if (state.create_image(mask, DkImageFormat_RGBA8_Unorm, ds_width, ds_height, DkImageFlags_UsageRender))
-            mask.slot = state.allocate_image_slot(mask.view());
-    }
+bool DKRenderTarget::ensure_color() {
+    // fragment programs can read the color as a texture
+    if (!color && state.create_image(color, DkImageFormat_RGBA8_Unorm, base_width, base_height, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine))
+        color.slot = state.allocate_image_slot(color.view());
+    return static_cast<bool>(color);
+}
+
+bool DKRenderTarget::ensure_mask() {
+    if (!mask && state.create_image(mask, DkImageFormat_RGBA8_Unorm, depthstencil.width, depthstencil.height, DkImageFlags_UsageRender))
+        mask.slot = state.allocate_image_slot(mask.view());
+    return static_cast<bool>(mask);
 }
 
 DKRenderTarget::~DKRenderTarget() {
@@ -89,7 +91,7 @@ bool create(DKState &state, std::unique_ptr<Context> &context, MemState &mem) {
 
 bool create(DKState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRenderTargetParams &params, const FeatureState &features) {
     auto target = std::make_unique<DKRenderTarget>(state, params);
-    const bool created = target->color && target->depthstencil;
+    const bool created = static_cast<bool>(target->depthstencil);
     rt = std::move(target);
     return created;
 }

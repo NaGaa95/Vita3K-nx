@@ -1108,6 +1108,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     // Decode and recompile
     // TODO: Reuse this
     usse::USSERecompiler recomp(b, program, features, parameters, utils, nullptr, queries, render_info_id);
+    // Native depth writes reuse this output and override its initialized value.
+    recomp.visitor.frag_depth_id = parameters.default_frag_depth_id;
     recomp.visitor.seed_entry_populated_pa(parameters.frag_input_pa_regs);
     utils.secattr_written = false;
     utils.secattr_written_indexed = false;

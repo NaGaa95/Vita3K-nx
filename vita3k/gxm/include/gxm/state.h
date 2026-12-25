@@ -18,14 +18,15 @@
 #pragma once
 
 #include <gxm/types.h>
+#include <kernel/memory.h>
 #include <mem/ptr.h>
 
 #include <array>
 #include <atomic>
-#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 struct EmuEnvState;
 struct SceGxmContext;
@@ -74,12 +75,34 @@ struct DisplayQueue {
     Address callback_data = 0;
 };
 
+// The heaps an app maps its memory into for the GPU: the one of sceGxmMapMemory and the two of the
+// USSE maps
+enum class GpuHeap : std::uint8_t {
+    Memory,
+    VertexUsse,
+    FragmentUsse,
+};
+
+// A range the app mapped for the GPU
 struct MemoryMapInfo {
-    Address offset;
+    Address base;
     std::uint32_t size;
     std::uint32_t perm;
-    // Pointer sceGxmMapMemory was called with. It tells apart two allocations that share a page.
-    Address owner;
+    GpuHeap heap;
+    // Where a USSE mapping is in its heap, from the heap's base
+    std::uint32_t heap_offset;
+    // The lock ref on the block that holds the range
+    MemBlockLock referenced;
+};
+
+// A block registered with the GPU driver
+struct GpuMemBlock {
+    // The UID the app registered it with
+    SceUID inputUid;
+    // The driver's lock ref on it
+    MemBlockLock referenced;
+    // Whether the driver took it away from the app, and maps it for the app again when it goes
+    SceUInt32 restoreMapping;
 };
 
 struct GxmState {
@@ -88,6 +111,16 @@ struct GxmState {
 
     DisplayQueue display_queue;
 
+    // The 1 MiB "SceGxmDriver" block libgxm takes at initialize, and the notification region in it
+    SceUID driver_block_uid = 0;
+    // The "SceGxmParamBuffer" block libgxm takes at initialize
+    SceUID parameter_buffer_uid = 0;
+    // The blocks registered for the GPU and the ranges mapped for it, under this mutex
+    std::mutex gpu_mem_blocks_mutex;
+    std::vector<GpuMemBlock> gpu_mem_blocks;
+    // The ones of a heap in order of base. Mappings of a heap that have a size never overlap, and
+    // those of size 0 stack at one base before the one with a size.
+    std::vector<MemoryMapInfo> memory_mapped_regions;
     Ptr<uint32_t> notification_region;
     // Set by sceGxmInitialize and cleared by sceGxmTerminate
     bool initialized = false;
@@ -95,8 +128,6 @@ struct GxmState {
     std::mutex sync_objects_mutex;
     std::unordered_set<SceGxmSyncObject *> sync_objects;
 
-    std::mutex memory_map_mutex;
-    std::map<Address, MemoryMapInfo> memory_mapped_regions;
     std::mutex callback_lock;
     std::mutex objects_mutex;
     std::unordered_map<SceGxmContext *, Address> immediate_contexts;
@@ -110,11 +141,14 @@ struct GxmState {
             sync_objects.clear();
         }
         {
-            const std::lock_guard<std::mutex> lock(memory_map_mutex);
+            const std::lock_guard<std::mutex> lock(gpu_mem_blocks_mutex);
             memory_mapped_regions.clear();
+            gpu_mem_blocks.clear();
         }
         display_queue.thread = 0;
         params = {};
+        driver_block_uid = 0;
+        parameter_buffer_uid = 0;
         notification_region = Ptr<uint32_t>(0);
         initialized = false;
         {

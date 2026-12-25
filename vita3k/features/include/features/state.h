@@ -35,9 +35,12 @@ struct FeatureState {
     bool support_clip_distance = false;
     bool support_gxm_clip_planes = false; ///< Write a vertex program's own CLIP0..7 outputs to gl_ClipDistance
     bool force_full_precision = false;
-    bool saturate_f16 = false; ///< Clamp halves to the largest one as the Vita does instead of letting them become infinite. Makes shaders with many halves twice as large
     bool filter_upscaled_surfaces = false; ///< OpenGL only: can surfaces have a higher resolution than on the Vita? Their filter makes shaders much larger
-    bool use_f16_conversion = false; ///< Vulkan: convert halves with OpFConvert, the AMD compiler crashes on some packHalf2x16/unpackHalf2x16 chains
+    bool use_f16_conversion = false; ///< Convert halves with OpFConvert. Vulkan: the AMD compiler crashes on some packHalf2x16/unpackHalf2x16 chains. OpenGL: packHalf2x16 truncates on AMD
+    bool emulate_vita_precision = false; ///< High accuracy: the shaders compute like a Vita where it costs, such as the exact packing of halves
+    bool f16_float_controls = false; ///< Vulkan: the shaders state that halves round to nearest even and keep their subnormals (float controls), as a Vita does, so OpFConvert packs them exactly on any GPU
+    bool discard_disabled_side = true; ///< OpenGL only: discard the fragments of a side whose fragment program is disabled
+    bool support_zero_to_one_depth = false; ///< Is the OpenGL clip space depth [0,1] like GXM (glClipControl)?
 
     bool is_programmable_blending_supported() const {
         return support_shader_interlock || support_texture_barrier || direct_fragcolor;

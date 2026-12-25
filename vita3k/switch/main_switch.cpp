@@ -2173,9 +2173,9 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
         switch_start_preemption_watchdog(*emuenv);
 
         // Guest process time must not advance while the session is stopped:
-        // sceKernelGetProcessTime is a raw wall-clock delta from start_tick, so
+        // sceKernelGetProcessTime is a raw wall-clock delta from process_start, so
         // a 30 second HOME visit would hand the guest a 30 second frame delta.
-        uint64_t last_loop_tick = switch_guest_tick(*emuenv);
+        uint64_t last_loop_tick = switch_guest_clock();
         bool session_was_paused = false;
 
         while (running) {
@@ -2214,12 +2214,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 
             // Donate the paused time back before the session goes on. The guest
             // still ran in a part of the iterations that paused and resumed it.
-            const uint64_t loop_tick = switch_guest_tick(*emuenv);
+            const uint64_t loop_tick = switch_guest_clock();
             const uint64_t loop_gap = loop_tick > last_loop_tick ? loop_tick - last_loop_tick : 0;
             last_loop_tick = loop_tick;
             const bool pause_donated = session_was_paused && session_controller->is_paused();
             if (pause_donated)
-                switch_advance_guest_start_tick(*emuenv, loop_gap);
+                switch_advance_guest_process_start(*emuenv, loop_gap);
 
             const int focus = lifecycle.focus_state.exchange(-1, std::memory_order_acq_rel);
             if (focus >= 0) {
@@ -2236,7 +2236,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             constexpr uint64_t freeze_ticks = 100'000;
             const bool session_paused = session_controller->is_paused();
             if (!pause_donated && (session_was_paused || session_paused) && loop_gap > freeze_ticks)
-                switch_advance_guest_start_tick(*emuenv, loop_gap);
+                switch_advance_guest_process_start(*emuenv, loop_gap);
             session_was_paused = session_paused;
             if (lifecycle.operation_mode_changed.exchange(false, std::memory_order_acq_rel)) {
 #ifdef __SWITCH2__

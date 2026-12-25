@@ -75,9 +75,8 @@ public:
         if (addr == 0) {
             return nullptr;
         } else if (mem.use_page_table) {
-            // A null entry means the page has no host backing; entry + addr would be
-            // a wild pointer.
-            uint8_t *const entry = mem.page_table[addr / KiB(4)];
+            // A null entry means the page isn't mapped; entry + addr would be a wild pointer.
+            uint8_t *const entry = mem.page_table[addr / GUEST_PAGE_SIZE];
             return entry ? reinterpret_cast<T *>(entry + addr) : nullptr;
         } else {
             return reinterpret_cast<T *>(&mem.memory[addr]);
@@ -92,7 +91,7 @@ public:
         (void)mem;
         return ::atomic_compare_and_swap(reinterpret_cast<volatile U *>(static_cast<uintptr_t>(addr)), value, expected);
 #endif
-        uint8_t *mem_ptr = mem.use_page_table ? mem.page_table[addr / KiB(4)] : mem.memory.get();
+        uint8_t *mem_ptr = mem.use_page_table ? mem.page_table[addr / GUEST_PAGE_SIZE] : mem.memory.get();
         if (!mem_ptr)
             return false;
         const auto ptr = reinterpret_cast<volatile U *>(&mem_ptr[addr]);
@@ -143,7 +142,7 @@ bool operator==(const Ptr<T> &a, const Ptr<T> &b) {
 }
 
 template <class T>
-Ptr<T> alloc(MemState &mem, const char *name) {
+Ptr<T> alloc(MemState &mem, std::string_view name) {
     const Address address = alloc(mem, sizeof(T), name);
     const Ptr<T> ptr(address);
     if (!ptr) {
@@ -157,7 +156,7 @@ Ptr<T> alloc(MemState &mem, const char *name) {
 }
 
 template <class T>
-void free(MemState &mem, const Ptr<T> &ptr) {
+void deallocate(MemState &mem, const Ptr<T> &ptr) {
     ptr.get(mem)->~T();
-    free(mem, ptr.address());
+    deallocate(mem, ptr.address());
 }

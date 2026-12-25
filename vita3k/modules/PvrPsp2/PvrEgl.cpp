@@ -412,11 +412,11 @@ static uint32_t make_surface(EmuEnvState &emuenv, uint32_t config, int width, in
         const uint32_t frame_bytes = static_cast<uint32_t>(static_cast<size_t>(pitch) * h * 4);
         const uint32_t staging_bytes = static_cast<uint32_t>(static_cast<size_t>(w) * h * 4);
         for (Address &frame : surface->frames) {
-            frame = alloc_aligned(emuenv.mem, frame_bytes, "PowerVR port frame", 0x1000);
+            frame = alloc(emuenv.mem, frame_bytes, "PowerVR port frame");
             if (!frame) {
                 for (const Address allocated : surface->frames) {
                     if (allocated)
-                        free(emuenv.mem, allocated);
+                        deallocate(emuenv.mem, allocated);
                 }
                 eglDestroySurface(s.display, surface->host);
                 LOG_ERROR("PowerVR port: no memory for its {}x{} frames", w, h);

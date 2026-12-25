@@ -15,12 +15,16 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <memory>
+
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <renderer/color_store.h>
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
 #include <renderer/functions.h>
 #include <renderer/state.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/types.h>
 
 #include <renderer/gl/functions.h>
@@ -30,6 +34,8 @@
 #ifdef __SWITCH__
 #include <renderer/deko3d/functions.h>
 #endif
+#include <renderer/vulkan/state.h>
+#include <renderer/vulkan/types.h>
 
 #include <config/state.h>
 #include <util/log.h>
@@ -145,6 +151,29 @@ void destroy_command_payload(Command &cmd) {
     }
 }
 
+// The samples a scene can draw to
+static std::pair<uint32_t, uint32_t> get_samples(const RenderTarget &target) {
+    return { target.guest_width * (target.multisample_mode == SCE_GXM_MULTISAMPLE_4X ? 2 : 1),
+        target.guest_height * (target.multisample_mode == SCE_GXM_MULTISAMPLE_NONE ? 1 : 2) };
+}
+
+// The part of the surface a scene can draw to
+static ColorSurfaceDesc describe_drawn_surface(const SceGxmColorSurface &color_surface, const RenderTarget &target) {
+    ColorSurfaceDesc surface = describe_color_surface(color_surface);
+    // It has a pixel for each sample unless it is downscaled
+    const auto [samples_x, samples_y] = get_samples(target);
+    const uint32_t width = std::min<uint32_t>(surface.width, color_surface.downscale ? target.guest_width : samples_x);
+    const uint32_t height = std::min<uint32_t>(surface.height, color_surface.downscale ? target.guest_height : samples_y);
+    if (surface.layout != layout::Type::Swizzled) {
+        surface.width = width;
+        surface.height = height;
+    } else if (width < surface.width || height < surface.height) {
+        surface.drawn_width = width;
+        surface.drawn_height = height;
+    }
+    return surface;
+}
+
 COMMAND(handle_set_context) {
     TRACY_FUNC_COMMANDS(handle_set_context);
     RenderTarget *rt = helper.pop<RenderTarget *>();
@@ -171,8 +200,21 @@ COMMAND(handle_set_context) {
         render_context->record.color_surface.downscale = false;
     }
 
+    if (renderer.tracks_surfaces) {
+        std::optional<ColorSurfaceDesc> drawn;
+        if (render_context->record.color_surface.data) {
+            drawn = describe_drawn_surface(render_context->record.color_surface, *rt);
+            store_overwritten_surfaces(renderer, mem, *drawn);
+        }
+        renderer.surface_writes.next_scene(drawn);
+    }
+
     if (depth_stencil_surface && !depth_stencil_surface->disabled()) {
         render_context->record.depth_stencil_surface = *depth_stencil_surface;
+        if (renderer.tracks_surfaces) {
+            const auto [width, height] = get_samples(*rt);
+            renderer.surface_writes.use_samples(describe_depth(*depth_stencil_surface, width, height), describe_stencil(*depth_stencil_surface, width, height), depth_stencil_surface->force_store);
+        }
     } else {
         render_context->record.depth_stencil_surface = {};
         render_context->record.depth_stencil_surface.background_depth = 1.0f;
@@ -220,121 +262,52 @@ void signal_notifications(State &state, MemState &mem, const SceGxmNotification 
     signal_gpu_event();
 }
 
+// Queues the notifications of a scene, after what the game reads once they are signaled
+static void queue_scene_signals(State &state, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification) {
+    if (vertex_notification.address || fragment_notification.address)
+        state.completions.push(NotificationSignal{ vertex_notification, fragment_notification });
+    for (CompletionWork &work : state.late_work)
+        state.completions.push(std::move(work));
+    state.late_work.clear();
+}
+
 COMMAND(handle_sync_surface_data) {
     TRACY_FUNC_COMMANDS(handle_sync_surface_data);
 
     const SceGxmNotification vertex_notification = helper.pop<SceGxmNotification>();
     const SceGxmNotification fragment_notification = helper.pop<SceGxmNotification>();
-    // with memory mapping, notifications are signaled another way
-    // also don't try to signal if there are no notifications
-    bool were_notifications_signaled = renderer.features.enable_memory_mapping
-        || (!vertex_notification.address && !fragment_notification.address);
+    // The scene leaves the rest of the memory as it was
+    const ColorSurfaceDesc surface = describe_drawn_surface(render_context->record.color_surface, *render_context->current_render_target);
 
-    auto signal_notifications = [&]() {
-        if (were_notifications_signaled)
-            return;
-
-        were_notifications_signaled = true;
-        // earlier notifications must not be overtaken
-        renderer.complete_readbacks(mem, true);
-        renderer::signal_notifications(renderer, mem, vertex_notification, fragment_notification);
-    };
-
-    if (renderer.current_backend == Backend::OpenGL) {
-        auto &context = *static_cast<gl::GLContext *>(render_context);
-        context.visibility_queries.resolve(mem);
-    }
-
-    if (renderer.disable_surface_sync)
-        // do it as soon as possible
-        signal_notifications();
-
-    if (renderer.current_backend == Backend::Vulkan) {
-        vulkan::VKContext *context = reinterpret_cast<vulkan::VKContext *>(render_context);
-        if (context->is_recording)
-            context->stop_recording(vertex_notification, fragment_notification);
-#ifdef __SWITCH__
-    } else if (renderer.current_backend == Backend::Deko3D) {
-        auto *context = static_cast<deko3d::DKContext *>(render_context);
-        if (context->is_recording)
-            context->stop_recording(vertex_notification, fragment_notification);
-#endif
-    } else if (renderer.current_backend == Backend::OpenGL) {
-        // the render target is no longer read as it was at the scene start
-        static_cast<gl::GLState &>(renderer).surface_cache.end_scene();
-    }
-
-    SceGxmColorSurface *surface = &render_context->record.color_surface;
-    if (helper.cmd->status) {
-        surface = helper.pop<SceGxmColorSurface *>();
-        if (!surface) {
-            signal_notifications();
-            complete_command(renderer, helper, 1);
-            return;
-        }
-    }
-
-    // additional check to make sure we never try to perform surface sync on OpenGL with a non-integer resolution multiplier
-    if (renderer.current_backend == Backend::OpenGL && static_cast<int>(renderer.res_multiplier * 4.0f) % 4 != 0)
-        renderer.disable_surface_sync = true;
-
-    if (renderer.disable_surface_sync || renderer.current_backend != Backend::OpenGL) {
-        if (helper.cmd->status) {
-            complete_command(renderer, helper, 0);
-        }
-        signal_notifications();
-        return;
-    }
-
-#ifndef __ANDROID__
-
-    const size_t width = surface->width;
-    const size_t height = surface->height;
-    const size_t stride_in_pixels = surface->strideInPixels;
-    const Address data = surface->data.address();
-    uint32_t *const pixels = Ptr<uint32_t>(data).get(mem);
-
-    switch (renderer.current_backend) {
-    case Backend::OpenGL:
-        if (helper.cmd->status) {
-            renderer.complete_readbacks(mem, true);
-            gl::lookup_and_get_surface_data(static_cast<gl::GLState &>(renderer), mem, *surface);
-        } else {
-            // the notifications are signaled once the readback lands in guest memory
-            const SceGxmNotification none{};
-            gl::queue_surface_data(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), mem, *surface,
-                were_notifications_signaled ? none : vertex_notification, were_notifications_signaled ? none : fragment_notification);
-            were_notifications_signaled = true;
-        }
-        break;
-
-    case Backend::Vulkan:
-        break;
-
-    default:
-        REPORT_MISSING(renderer.current_backend);
-        break;
-    }
+    const bool store = surface.address && renderer.cpu_read_watch.should_store(renderer, mem, surface);
+    // The store writes to the pages it shares with other surfaces
+    if (store)
+        store_skipped_surfaces(renderer, mem, surface.address, surface.end());
+    renderer.end_scene(*render_context, mem, surface, store, renderer.disable_surface_sync);
 
 #if DEBUG_FRAMEBUFFER
-    if (data != 0 && config.color_surface_debug) {
-        const std::string filename = fmt::format("color_surface_0x{:X}.png", data);
+    // Before the notification, the game can use the memory for something else after it
+    if (store && config.color_surface_debug && gxm::bits_per_pixel(gxm::get_base_format(surface.format)) == 32) {
+        renderer.completions.push(HostWork{ [&mem, surface]() {
+            const std::string filename = fmt::format("color_surface_0x{:X}.png", surface.address);
 
-        // Assuming output is RGBA
-        const int result = stbi_write_png(filename.c_str(), width, height, 4, pixels, stride_in_pixels * 4);
+            const layout::Image image{ surface.layout, surface.width, surface.height, surface.stride, 4 };
+            const uint32_t row_bytes = surface.width * 4;
+            std::vector<uint8_t> pixels(static_cast<size_t>(row_bytes) * surface.height);
+            layout::to_linear(image, Ptr<uint8_t>(surface.address).get(mem), pixels.data(), row_bytes, { 0, 0, surface.width, surface.height });
 
-        if (!result) {
-            LOG_TRACE("Fail to save color surface 0x{:X}", data);
-        }
+            // Assuming output is RGBA
+            const int result = stbi_write_png(filename.c_str(), surface.width, surface.height, 4, pixels.data(), row_bytes);
+
+            if (!result) {
+                LOG_TRACE("Fail to save color surface 0x{:X}", surface.address);
+            }
+        } });
     }
 #endif
-#endif
 
-    if (helper.cmd->status) {
-        complete_command(renderer, helper, 0);
-    }
-
-    signal_notifications();
+    queue_scene_signals(renderer, vertex_notification, fragment_notification);
+    renderer.completions.run(renderer, mem, false);
 }
 
 COMMAND(handle_mid_scene_flush) {
@@ -347,13 +320,13 @@ COMMAND(handle_mid_scene_flush) {
     }
 
     const SceGxmNotification notification = helper.pop<SceGxmNotification>();
-    if (renderer.current_backend == Backend::Vulkan) {
+    if (renderer.current_backend == Backend::Vulkan)
         vulkan::mid_scene_flush(*reinterpret_cast<vulkan::VKContext *>(render_context), notification);
-    }
 #ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D)
+    else if (renderer.current_backend == Backend::Deko3D)
         deko3d::mid_scene_flush(*static_cast<deko3d::DKContext *>(render_context), notification);
 #endif
+    queue_scene_signals(renderer, notification, {});
 }
 
 COMMAND(handle_draw) {
@@ -364,6 +337,16 @@ COMMAND(handle_draw) {
     const std::uint32_t count = helper.pop<const std::uint32_t>();
     const std::uint32_t instance_count = helper.pop<const std::uint32_t>();
     const std::int32_t base_vertex = helper.pop<const std::int32_t>();
+
+    if (may_have_unfinished_writes(renderer)) {
+        const uint32_t index_bytes = count * (format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4);
+        finish_writes_to(renderer, mem, indices.address(), indices.address() + index_bytes);
+        for (const GXMStreamInfo &stream : render_context->record.vertex_streams) {
+            // With memory mapping the size is not known, only the first vertex is looked at
+            if (stream.data)
+                finish_writes_to(renderer, mem, stream.data.address(), stream.data.address() + std::max<uint32_t>(static_cast<uint32_t>(stream.size), 1));
+        }
+    }
 
     // Without a color surface the fragment color is never written to memory. It can only matter if
     // a later draw of the scene reads it back and uses it to discard, to replace the depth or to

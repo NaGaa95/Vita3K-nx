@@ -30,32 +30,28 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 namespace renderer::gl {
 
-struct PendingReadback {
-    GLuint pbo;
-    size_t capacity;
-    size_t size;
-    GLsync fence;
-    SceGxmColorSurface surface;
-    uint32_t width;
-    uint32_t height;
-    int multiplier;
-    bool use_temp;
-    Address begin;
-    Address end;
-    SceGxmNotification vertex_notification;
-    SceGxmNotification fragment_notification;
-};
+struct GLReadbackBuffer final : public ReadbackBuffer {
+    GLuint pbo = 0;
 
-struct ReadbackBuffer {
-    GLuint pbo;
-    size_t capacity;
+    ~GLReadbackBuffer() override;
+    const uint8_t *map(size_t size) override;
+    void unmap() override;
+
+private:
+    bool mapped = false;
+    // the content when the buffer can't be mapped
+    std::vector<uint8_t> copy;
 };
 
 struct DownscaleTarget {
@@ -67,27 +63,56 @@ struct DownscaleTarget {
 };
 
 struct GLState : public renderer::State {
+    // OpenGL ES can't read most of the formats back, so guest memory never holds the pixels of a surface
+#ifdef __ANDROID__
+    static constexpr bool can_store_surfaces = false;
+#else
+    static constexpr bool can_store_surfaces = true;
+#endif
+
     ShaderCache fragment_shader_cache;
     ShaderCache vertex_shader_cache;
     ProgramCache program_cache;
+    // per-pixel tests that may discard disable early depth, so shaders only get them once the game needs them
+    bool mask_used = false;
+    bool side_disable_used = false;
+    // of the settings and the driver the shaders are translated for
+    std::string shader_variant;
+    void update_shader_version();
+    // guest contexts share the host bindings: the one that last set them up, a switch invalidates what the new one cached
+    GLContext *last_scene_context = nullptr;
 
     GLTextureCache texture_cache;
     GLSurfaceCache surface_cache;
-    GLObjectArray<1> raw_dummy_texture;
 
     ScreenRenderer screen_renderer;
     OverlayRenderer overlay_renderer;
 
     bool context_is_current = false;
     bool use_spirv = false;
+    // GL_FRAMEBUFFER_SRGB, since asking GL for it waits for its thread
+    bool srgb_writes = false;
+    // Back-face GXM bias commands do not change the applied OpenGL offset.
+    bool depth_bias_active = false;
+#ifndef __ANDROID__
+    PFNGLCLEARDEPTHPROC clear_depth_unclamped = nullptr;
+#else
+    void (*clear_depth_unclamped)(double) = nullptr;
+#endif
 
     // Does the context have the texture unit the SPIR-V shaders read the mask from?
     bool support_mask_sampler = false;
+    // AMD runs some SPIR-V programs wrong (see needs_fallback_glsl_on_amd), which are then built from GLSL
+    bool spirv_amd_glsl_fallback = false;
+    // the SPIR-V shaders loaded by the precompilation that need GLSL on AMD
+    std::set<Sha256Hash> spirv_glsl_fallback_shaders;
+    bool support_vertex_attrib_binding = false;
+    bool shaders_cache_hashs_dirty = false;
 
-    std::deque<PendingReadback> pending_readbacks;
-    std::vector<ReadbackBuffer> free_readback_buffers;
-    std::vector<uint8_t> readback_scratch;
     std::vector<DownscaleTarget> downscale_targets;
+    GLuint readback_framebuffer = 0;
+    GLuint upload_buffer = 0;
+    std::vector<GLuint> free_visibility_queries;
 
     // Does the driver expose GL_ARB_parallel_shader_compile (or its KHR variant)?
     bool support_parallel_shader_compile = false;
@@ -168,15 +193,19 @@ struct GLState : public renderer::State {
 
     std::string_view get_gpu_name() override;
 
-    void precompile_shader(const ShadersHash &hash) override;
+    void precompile_shader(const ShadersHash &hash, const Config &cfg) override;
+    void precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) override;
     void preclose_action() override;
 
-    bool has_pending_readbacks() const override {
-        return !pending_readbacks.empty();
-    }
-    void complete_readbacks(MemState &mem, bool wait) override;
-    void complete_readbacks_overlapping(MemState &mem, Address begin, Address end) override;
-    GLuint get_downscale_framebuffer(uint32_t width, uint32_t height, GLenum internal_format);
+    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
+    void store_surface(const ColorSurfaceDesc &surface) override;
+    bool wait_fence(uint64_t fence, bool wait) override;
+    // Starts the copy of the texture that holds the surface to a readback buffer, nothing if its format can't be stored
+    std::optional<ColorStore> start_color_store(GLuint texture, const ColorSurfaceDesc &surface);
+    // Copies the surface from guest memory to the texture that holds it, false if it can't
+    bool load_color_surface(MemState &mem, GLuint texture, const ColorSurfaceDesc &surface);
+    void write_visibility_results(MemState &mem, const std::vector<GLContext::VisibilityQuery> &queries);
+    const DownscaleTarget &get_downscale_target(uint32_t width, uint32_t height, GLenum internal_format);
 };
 
 } // namespace renderer::gl

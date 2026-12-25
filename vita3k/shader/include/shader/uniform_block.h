@@ -21,6 +21,7 @@ struct RenderVertUniformBlock {
     float point_scale;
     // 1 when fragments beyond the far plane must be clipped (see scene.cpp).
     float far_clip = 0.0f;
+    float unclamped_depth = 0.0f;
 };
 
 // used internally to identify the field by the shader recompiler
@@ -33,7 +34,8 @@ enum VertUniformFieldId : uint32_t {
     VERT_UNIFORM_z_offset,
     VERT_UNIFORM_z_scale,
     VERT_UNIFORM_point_scale,
-    VERT_UNIFORM_far_clip
+    VERT_UNIFORM_far_clip,
+    VERT_UNIFORM_unclamped_depth
 };
 
 struct alignas(16) RenderFragUniformBlock {

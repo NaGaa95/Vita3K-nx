@@ -154,20 +154,6 @@ struct VisibilityQuery {
     const uint64_t *reports;
 };
 
-// Requests for the wait thread, which handles them in order
-struct FenceWaitRequest {
-    DkFence fence;
-};
-
-struct NotificationRequest {
-    SceGxmNotification notifications[2];
-};
-
-struct SyncSignalRequest {
-    SceGxmSyncObject *sync;
-    uint32_t timestamp;
-};
-
 struct ColorSurfaceCacheInfo;
 
 // copy what the GPU wrote to guest memory
@@ -180,16 +166,6 @@ struct BufferSyncRequest {
     uint32_t generation = 0;
     uint32_t sync_generation = 0;
     bool partial = false;
-};
-
-// write the visibility buffer entries of a scene
-struct VisibilityResolveRequest {
-    std::vector<VisibilityQuery> *queries;
-};
-
-// the readback ring is free up to head
-struct ReadbackDoneRequest {
-    uint64_t head;
 };
 
 struct PostSurfaceSyncRequest {
@@ -205,27 +181,6 @@ struct PostSurfaceSyncRequest {
     // the rest of guest memory is behind the image
     bool partial;
 };
-
-using CallbackRequestFunction = std::function<void()>;
-struct CallbackRequest {
-    CallbackRequestFunction *callback;
-    bool wait_for_gpu = false;
-};
-
-struct DisplayFrameDoneRequest {
-    uint64_t frame_id;
-};
-
-using WaitThreadRequest = std::variant<
-    FenceWaitRequest,
-    NotificationRequest,
-    SyncSignalRequest,
-    BufferSyncRequest,
-    VisibilityResolveRequest,
-    ReadbackDoneRequest,
-    PostSurfaceSyncRequest,
-    CallbackRequest,
-    DisplayFrameDoneRequest>;
 
 struct Submission {
     DkFence fence{};
@@ -385,7 +340,8 @@ struct DKContext : public renderer::Context {
     void bind_targets();
     void begin_visibility_query();
     void end_visibility_query();
-    void stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit = true);
+    // What the guest reads of the scene is queued for it when it is submitted.
+    void stop_recording(bool submit = true);
 
     // check (when the render target has macroblock set) if we are drawing to another block
     void check_for_macroblock_change(bool is_draw);
@@ -406,10 +362,13 @@ struct DKRenderTarget : public renderer::RenderTarget {
     bool mask_may_reject = true;
     // fill the mask with ones before the scene writes to it
     bool mask_clear_pending = false;
-    bool mask_initialized = false;
 
     DKRenderTarget(DKState &state, const SceGxmRenderTargetParams &params);
     ~DKRenderTarget() override;
+
+    // Few scenes have no color surface or use the mask, so these images are only created once needed
+    bool ensure_color();
+    bool ensure_mask();
 };
 
 struct DKFragmentProgram : public renderer::FragmentProgram {

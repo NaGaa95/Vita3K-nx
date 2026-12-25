@@ -26,14 +26,19 @@
 #include <renderer/driver_functions.h>
 #include <renderer/functions.h>
 #include <renderer/state.h>
+#include <renderer/surface_layout.h>
 #include <renderer/types.h>
+#include <util/align.h>
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <renderer/gl/state.h>
 #include <renderer/vulkan/state.h>
 #ifdef __SWITCH__
 #include <renderer/deko3d/state.h>
 #endif
+
+#include <bit>
 
 // keywords.h must be after tracy.h for msvc compiler
 #include <util/keywords.h>
@@ -60,7 +65,7 @@ static void perform_transfer_copy_impl(MemState &mem, const SceGxmTransferImage 
 
             return (tile_address * 1024 + texel_offset_in_tile) * pixel_bytes;
         } else {
-            return texture::encode_morton(dx, dy, img.width, img.height) * pixel_bytes;
+            return layout::swizzled_index(dx, dy, img.width, img.height) * pixel_bytes;
         }
     };
 
@@ -199,6 +204,58 @@ static void perform_transfer_copy_mode(MemState &mem, const SceGxmTransferImage 
     }
 }
 
+// The memory a transfer image can use. The rows go backwards when the stride is negative.
+static std::pair<Address, Address> image_range(const SceGxmTransferImage &image, SceGxmTransferType type) {
+    const Address address = image.address.address();
+    const uint32_t bytes_per_pixel = (gxm::get_bits_per_pixel(image.format) + 7) / 8;
+    const uint32_t right = image.x + image.width;
+    const uint32_t bottom = image.y + image.height;
+    if (type == SCE_GXM_TRANSFER_SWIZZLED)
+        return { address, address + std::min(image.width, image.height) * std::bit_ceil(std::max(right, bottom)) * bytes_per_pixel };
+
+    // A tile is used whole
+    const uint32_t row_height = type == SCE_GXM_TRANSFER_TILED ? layout::TILE_SIZE : 1;
+    const uint32_t row_bytes = align(right, row_height) * row_height * bytes_per_pixel;
+    // The last row only takes its own pixels
+    const uint32_t rows = std::max(align(bottom, row_height) / row_height, 1u);
+    const uint32_t bytes = (rows - 1) * std::abs(image.stride) * row_height + row_bytes;
+    if (image.stride < 0)
+        return { address - std::min(address, bytes), address + row_bytes };
+    // The pixels before the image in its first row can belong to something else
+    const uint32_t left = type == SCE_GXM_TRANSFER_LINEAR ? image.x * bytes_per_pixel : 0;
+    return { address + image.y / row_height * row_height * image.stride + left, address + bytes };
+}
+
+// Runs a transfer now, or after the queued work that writes to its images and the queued transfers. The surface at
+// filled already has the pixels it writes.
+static void run_transfer(State &renderer, MemState &mem, const SceGxmTransferImage &src, SceGxmTransferType src_type,
+    const SceGxmTransferImage &dst, SceGxmTransferType dst_type, std::function<void()> &&transfer, Address filled = 0) {
+    const auto [src_begin, src_end] = image_range(src, src_type);
+    const auto [dst_begin, dst_end] = image_range(dst, dst_type);
+    const auto [src_stored_begin, src_stored_end] = store_skipped_surfaces(renderer, mem, src_begin, src_end);
+    const auto [dst_stored_begin, dst_stored_end] = store_skipped_surfaces(renderer, mem, dst_begin, dst_end);
+    // Without surface sync, a surface that can't be protected keeps what the GPU drew, its memory may never have had it
+    if (renderer.can_protect_memory || !renderer.disable_surface_sync) {
+        if (renderer.tracks_surfaces)
+            renderer.surface_writes.mark_written(dst_begin, dst_end, filled);
+        else
+            renderer.note_transfer_write(dst.address.address());
+    }
+    if (renderer.completions.has_transfer() || renderer.completions.overlaps(src_stored_begin, src_stored_end)
+        || renderer.completions.overlaps(dst_stored_begin, dst_stored_end))
+        renderer.completions.push(HostWork{ std::move(transfer), dst_begin, dst_end, true });
+    else
+        transfer();
+}
+
+// The transfer writes every pixel of the linear image dst
+static void overwrite_samples(State &renderer, const SceGxmTransferImage &dst) {
+    if (!renderer.tracks_surfaces)
+        return;
+    if (const std::optional<ColorSurfaceDesc> memory = describe_transfer(dst))
+        renderer.surface_writes.overwrite_samples(*memory);
+}
+
 COMMAND(handle_transfer_copy) {
     TRACY_FUNC_COMMANDS(handle_transfer_copy);
     const uint32_t colorKeyValue = helper.pop<uint32_t>();
@@ -286,23 +343,10 @@ COMMAND(handle_transfer_copy) {
     }
 #endif
 
-    vulkan::CallbackRequestFunction copy_operation = [run_copy]() {
-        run_copy(nullptr);
-    };
-
-    if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {
-        if (dynamic_cast<vulkan::VKState &>(renderer).surface_cache.check_for_surface(mem, images[0].address.address(), copy_operation, images[1].address.address()))
-            // let the vulkan surface cache handle it
-            return;
-    }
-#ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync) {
-        if (dynamic_cast<deko3d::DKState &>(renderer).surface_cache.check_for_surface(mem, images[0].address.address(), copy_operation, images[1].address.address()))
-            return;
-    }
-#endif
-
-    copy_operation();
+    if (dst_type == SCE_GXM_TRANSFER_LINEAR && colorKeyMode == SCE_GXM_TRANSFER_COLORKEY_NONE)
+        overwrite_samples(renderer, images[1]);
+    renderer.store_transfer_source(mem, images[0].address.address(), 0);
+    run_transfer(renderer, mem, images[0], src_type, images[1], dst_type, [run_copy]() { run_copy(nullptr); });
 }
 
 // Bytes spanned by a transfer region: whole rows up to the last one, then just its pixels.
@@ -341,9 +385,10 @@ COMMAND(handle_transfer_downscale) {
     // adjust the x/y value
     src->address = (src->address.cast<uint8_t>() + src->y * src->stride + src->x * pixel_bytes).cast<void>();
     dst->address = (dst->address.cast<uint8_t>() + dst->y * dst->stride + dst->x * pixel_bytes).cast<void>();
+    src->x = src->y = dst->x = dst->y = 0;
 
     // only rgb formats are supported by the PS Vita for downscaling
-    vulkan::CallbackRequestFunction downscale_operation = [&mem, src, dst, pixel_bytes, source_data]() {
+    std::function<void()> downscale_operation = [&mem, src, dst, pixel_bytes, source_data]() {
         const uint64_t src_size = transfer_region_bytes(*src, pixel_bytes);
         if (!is_valid_addr_range_size(mem, src->address.address(), src_size)
             || !is_valid_addr_range_size(mem, dst->address.address(), transfer_region_bytes(*dst, pixel_bytes))) {
@@ -434,64 +479,51 @@ COMMAND(handle_transfer_downscale) {
         }
     };
 
-    if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {
-        // src->address has already been moved to the first byte the downscale reads.
-        const uint64_t read_size = transfer_region_bytes(*src, pixel_bytes);
-        if (dynamic_cast<vulkan::VKState &>(renderer).surface_cache.check_for_surface(mem, src->address.address(), downscale_operation, dst->address.address(),
-                static_cast<uint32_t>(std::min<uint64_t>(read_size, UINT32_MAX))))
-            // let the vulkan surface cache handle it
-            return;
-    }
-#ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync) {
-        const uint64_t read_size = transfer_region_bytes(*src, pixel_bytes);
-        if (dynamic_cast<deko3d::DKState &>(renderer).surface_cache.check_for_surface(mem, src->address.address(), downscale_operation, dst->address.address(),
-                static_cast<uint32_t>(std::min<uint64_t>(read_size, UINT32_MAX))))
-            return;
-    }
-#endif
-
-    downscale_operation();
+    overwrite_samples(renderer, *dst);
+    // src->address has already been moved to the first byte the downscale reads.
+    renderer.store_transfer_source(mem, src->address.address(), static_cast<uint32_t>(std::min<uint64_t>(transfer_region_bytes(*src, pixel_bytes), UINT32_MAX)));
+    run_transfer(renderer, mem, *src, SCE_GXM_TRANSFER_LINEAR, *dst, SCE_GXM_TRANSFER_LINEAR, std::move(downscale_operation));
 }
 
 COMMAND(handle_transfer_fill) {
     TRACY_FUNC_COMMANDS(handle_transfer_fill);
     const uint32_t fill_color = helper.pop<uint32_t>();
-    const SceGxmTransferImage *dest = helper.pop<SceGxmTransferImage *>();
+    const std::shared_ptr<const SceGxmTransferImage> dest(helper.pop<SceGxmTransferImage *>());
 
-    const auto bpp = gxm::get_bits_per_pixel(dest->format);
-
-    const uint32_t bytes_per_pixel = (bpp + 7) >> 3;
-    for (uint32_t y = 0; y < dest->height; y++) {
-        uint8_t *const row = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + (dest->x * bytes_per_pixel + (y + dest->y) * dest->stride);
-        if (bytes_per_pixel == 4) {
-            std::fill_n(reinterpret_cast<uint32_t *>(row), dest->width, fill_color);
-            continue;
-        }
-        if (bytes_per_pixel == 2) {
-            std::fill_n(reinterpret_cast<uint16_t *>(row), dest->width, static_cast<uint16_t>(fill_color));
-            continue;
-        }
-        for (uint32_t x = 0; x < dest->width; x++) {
-            // Set offset of destination
-            const auto dest_offset = ((x + dest->x) * bytes_per_pixel) + ((y + dest->y) * dest->stride);
-
-            // Set pointer of destination
-            auto dest_ptr = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + dest_offset;
-
-            // Fill color in destination
-            memcpy(dest_ptr, &fill_color, bytes_per_pixel);
-        }
+    Address filled = 0;
+    std::shared_ptr<SurfaceTracking> tracking;
+    if (renderer.current_backend == Backend::OpenGL) {
+        // Before the fill changes the texture, which has fewer pixels than guest memory below 1x
+        const auto [begin, end] = image_range(*dest, SCE_GXM_TRANSFER_LINEAR);
+        store_skipped_surfaces(renderer, mem, begin, end);
+        auto &gl_state = dynamic_cast<gl::GLState &>(renderer);
+        filled = gl_state.surface_cache.transfer_fill(gl_state, *dest, fill_color);
+        if (filled)
+            tracking = renderer.surface_writes.get_tracking(filled);
     }
 
-    if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync)
-        dynamic_cast<vulkan::VKState &>(renderer).surface_cache.note_cpu_write(dest->address.address());
-#ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D && !renderer.disable_surface_sync)
-        dynamic_cast<deko3d::DKState &>(renderer).surface_cache.note_cpu_write(dest->address.address());
-#endif
+    std::function<void()> fill_operation = [&mem, dest, fill_color, tracking]() {
+        const uint32_t bytes_per_pixel = (gxm::get_bits_per_pixel(dest->format) + 7) >> 3;
+        for (uint32_t y = 0; y < dest->height; y++) {
+            uint8_t *const row = reinterpret_cast<uint8_t *>(dest->address.get(mem)) + (dest->x * bytes_per_pixel) + ((y + dest->y) * dest->stride);
+            if (fill_color == 0) {
+                memset(row, 0, static_cast<size_t>(dest->width) * bytes_per_pixel);
+            } else if (bytes_per_pixel == 4) {
+                std::fill_n(reinterpret_cast<uint32_t *>(row), dest->width, fill_color);
+            } else if (bytes_per_pixel == 2) {
+                std::fill_n(reinterpret_cast<uint16_t *>(row), dest->width, static_cast<uint16_t>(fill_color));
+            } else {
+                for (uint32_t x = 0; x < dest->width; x++)
+                    memcpy(row + x * bytes_per_pixel, &fill_color, bytes_per_pixel);
+            }
+        }
+        // The fill ended the protection, and the next CPU write must be seen
+        if (tracking && !tracking->tracked)
+            track_surface(mem, tracking);
+    };
 
-    delete dest;
+    overwrite_samples(renderer, *dest);
+    run_transfer(renderer, mem, *dest, SCE_GXM_TRANSFER_LINEAR, *dest, SCE_GXM_TRANSFER_LINEAR, std::move(fill_operation), filled);
 }
 
 } // namespace renderer

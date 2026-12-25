@@ -154,8 +154,7 @@ std::vector<std::pair<Address, uint32_t>> collect_exec_flush_ranges(EmuEnvState 
             continue;
         }
         const Address seg_end = std::min(end, block->vbase + block->size);
-        const bool block_exec = (((block->type & MEMBLOCK_TYPE_USER_ACCESS_MASK) >> MEMBLOCK_TYPE_USER_ACCESS_SHIFT) & SCE_KERNEL_MEMORY_ACCESS_X) != 0
-            || sysmem->vm_blocks.contains(block->uid);
+        const bool block_exec = (((block->type & MEMBLOCK_TYPE_USER_ACCESS_MASK) >> MEMBLOCK_TYPE_USER_ACCESS_SHIFT) & SCE_KERNEL_MEMORY_ACCESS_X) != 0;
         if (block_exec) {
             out.emplace_back(cur, seg_end - cur);
         } else {
@@ -181,9 +180,9 @@ EXPORT(void, kuKernelFlushCaches, Ptr<void> ptr, SceSize len) {
     if (!ptr || !len)
         return;
 #ifdef VITA3K_NATIVE_CPU
-    // Only mark pages belonging to executable blocks (USER_RX, VM blocks, or
-    // ranges granted KU_KERNEL_PROT_EXEC) as code so flushing plain USER_RW
-    // data buffers does not flip them read-execute.
+    // Only mark pages belonging to executable blocks (USER_RX, which VM blocks
+    // are too, or ranges granted KU_KERNEL_PROT_EXEC) as code so flushing plain
+    // USER_RW data buffers does not flip them read-execute.
     for (const auto &[seg_addr, seg_len] : collect_exec_flush_ranges(emuenv, ptr.address(), len)) {
         if (!set_guest_code_executable(emuenv.mem, seg_addr, seg_len))
             LOG_ERROR("kuKernelFlushCaches: could not make {} (+0x{:X}) executable", log_hex(seg_addr), seg_len);
@@ -259,7 +258,7 @@ static void apply_ku_mem_protect(EmuEnvState &emuenv, Address va, SceSize len, u
     if (is_exec && !is_write) {
         // Keep read-execute code mapped Perm_Rx instead of attaching a write-tracking
         // ReadOnly abort callback that would fire before executing.
-        unprotect_inner(emuenv.mem, va, len);
+        remove_protect(emuenv.mem, va, len);
         set_guest_code_executable(emuenv.mem, va, len);
         return;
     }
@@ -269,13 +268,13 @@ static void apply_ku_mem_protect(EmuEnvState &emuenv, Address va, SceSize len, u
             return abort_aware_fault_callback(fault_addr, write, va, len);
         });
     } else {
-        unprotect_inner(emuenv.mem, va, len);
+        remove_protect(emuenv.mem, va, len);
     }
 }
 
 // kuKernelMemProtect — change memory protection on a range.
 // Uses add_protect for restrictive permissions (so fault handler can catch access),
-// and unprotect_inner to restore access.
+// and remove_protect to restore access.
 EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     TRACY_FUNC(kuKernelMemProtect, addr, len, prot);
     if (!addr)
@@ -290,40 +289,27 @@ EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     return 0;
 }
 
-// kuKernelMemReserve — reserve virtual address space.
-// On real Vita, this allocates virtual address space without physical backing.
-// In Vita3K, we allocate real memory immediately (no lazy allocation).
+// Makes a block of the type at the address addr holds, or anywhere in its partition for NULL, and
+// writes its base to addr
 EXPORT(SceUID, kuKernelMemReserve, Ptr<Ptr<void>> addr, SceSize size, SceKernelMemBlockType memBlockType) {
     TRACY_FUNC(kuKernelMemReserve, addr, size, memBlockType);
-    // An empty reservation takes no pages, so its base could be another block's
-    if (!addr || size == 0)
+    if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    const MemBlockTypeInfo *info = find_type_info(memBlockType);
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_TYPE);
 
     auto &mem = emuenv.mem;
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const auto guard = std::lock_guard<std::mutex>(state->mutex);
-
-    Address requested_addr = (*addr.get(mem)).address();
-    Address allocated_addr;
-
-    if (requested_addr) {
-        allocated_addr = try_alloc_at(mem, requested_addr, size, "kubridge_reserve");
-    } else {
-        allocated_addr = alloc(mem, size, "kubridge_reserve");
-    }
-
-    if (!allocated_addr)
-        return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
-
-    // Store the allocated address back
-    *addr.get(mem) = Ptr<void>(allocated_addr);
-
-    // Track it like any other memory block
-    const SceUID uid = add_block(emuenv.kernel, *state, "kubridge_reserve", memBlockType, allocated_addr, size);
+    const auto block = reserve_block(mem, *state, "kubridge_reserve", *info, size, (*addr.get(mem)).address());
+    if (!block)
+        return RET_ERROR(block.error());
+    open_block(emuenv.kernel, *state, *block);
+    *addr.get(mem) = Ptr<void>((*block)->vbase);
 
     LOG_DEBUG("kuKernelMemReserve: addr=0x{:08X} size={} type=0x{:08X} uid=0x{:08X}",
-        allocated_addr, size, static_cast<uint32_t>(memBlockType), uid);
-    return uid;
+        (*block)->vbase, size, static_cast<uint32_t>(memBlockType), (*block)->uid);
+    return (*block)->uid;
 }
 
 // kuKernelMemCommit — commit physical pages to a reserved range.
@@ -342,29 +328,21 @@ EXPORT(int, kuKernelMemCommit, Ptr<void> addr, SceSize len, uint32_t prot, Ptr<K
             return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
         if (opt->attr & KU_KERNEL_MEM_COMMIT_ATTR_HAS_BASE) {
 #ifdef __SWITCH__
-            const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-            const auto guard = std::lock_guard<std::mutex>(state->mutex);
-            Address base_addr = 0;
-            SceSize base_size = 0;
-            if (const auto vm_block = state->vm_blocks.find(opt->baseBlock); vm_block != state->vm_blocks.end()) {
-                base_addr = vm_block->second.addr;
-                base_size = vm_block->second.size;
-            } else if (const MemBlockRef block = emuenv.kernel.objects.find<MemBlock>(opt->baseBlock)) {
-                base_addr = block->vbase;
-                base_size = block->size;
-            } else {
-                return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
-            }
-            if (opt->baseOffset > base_size || len > base_size - opt->baseOffset)
+            // The lock ref keeps the block until its pages are mirrored
+            const auto lock = lock_block(emuenv.kernel, opt->baseBlock);
+            if (!lock)
+                return RET_ERROR(lock.error());
+            const MemBlock &block = *lock->block();
+            if (opt->baseOffset > block.size || len > block.size - opt->baseOffset)
                 return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-            const Address base = base_addr + opt->baseOffset;
+            const Address base = block.vbase + opt->baseOffset;
             if (!add_page_alias(emuenv.mem, addr.address(), base, len)) {
                 LOG_ERROR("kuKernelMemCommit: could not mirror 0x{:08X} onto 0x{:08X} (len={})",
                     addr.address(), base, len);
                 return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
             }
             LOG_DEBUG("kuKernelMemCommit: mirrored 0x{:08X} -> 0x{:08X}+0x{:X} len={}",
-                addr.address(), base_addr, opt->baseOffset, len);
+                addr.address(), block.vbase, opt->baseOffset, len);
 #else
             LOG_WARN("kuKernelMemCommit: baseBlock mirrors not yet implemented (baseBlock=0x{:08X} offset=0x{:08X})",
                 opt->baseBlock, opt->baseOffset);

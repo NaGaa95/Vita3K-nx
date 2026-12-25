@@ -158,7 +158,10 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
                     auto &buffer = uniform_buffers.at(parameter.container_index);
                     buffer.size = std::max(parameter.resource_index + parameter_size_in_f32, buffer.size);
 
-                    if (!container) {
+                    if (container) {
+                        buffer.reg_block_size = container->size_in_f32;
+                        buffer.reg_start_offset = container->base_sa_offset;
+                    } else {
                         buffer.reg_start_offset = std::min(buffer.reg_start_offset, offset);
                     }
                 }
@@ -192,14 +195,15 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
                 buffer.reg_block_size = container ? container->size_in_f32 : 0;
                 buffer.rw = false;
                 buffer.reg_start_offset = container ? container->base_sa_offset : 0;
-                buffer.size = (parameter.array_size + 3) / 4;
+                buffer.size = std::max<uint32_t>((parameter.array_size + 3) / 4, buffer.reg_block_size);
                 uniform_buffers.emplace(parameter.resource_index, buffer);
             } else {
                 auto &buffer = uniform_buffers.at(parameter.resource_index);
                 buffer.size = std::max((parameter.array_size + 3) / 4, buffer.size);
-                if (buffer.reg_block_size == 0 && container) {
+                if (container) {
                     buffer.reg_block_size = container->size_in_f32;
                     buffer.reg_start_offset = container->base_sa_offset;
+                    buffer.size = std::max(buffer.size, buffer.reg_block_size);
                 }
             }
             break;

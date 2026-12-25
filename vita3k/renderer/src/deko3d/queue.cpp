@@ -21,12 +21,8 @@
 #include <mem/functions.h>
 #include <renderer/functions.h>
 #include <util/log.h>
-#include <util/overloaded.h>
-#include <util/switch_thread.h>
 
 #include <switch.h>
-
-#include <future>
 
 namespace renderer::deko3d {
 
@@ -230,33 +226,55 @@ void DKState::wait_idle() {
     }
 }
 
-void DKState::release_readback() {
-    const uint64_t head = rings[RING_READBACK].get_head();
-    if (request_queue.push(ReadbackDoneRequest{ head }))
-        readback_requested_head = head;
+void DKState::push_fence_wait(const DkFence &fence) {
+    uint64_t number;
+    {
+        const std::lock_guard<std::mutex> lock(queued_fences_mutex);
+        number = ++last_fence_number;
+        queued_fences.emplace_back(number, fence);
+    }
+    completions.push(GpuWait{ number });
 }
 
-void DKState::drain_request_queue(const bool wait_for_gpu) {
-    if (!gpu_request_wait_thread.joinable())
-        return;
-
-    // The callback may outlive this wait if rendering aborts.
-    const auto promise = std::make_shared<std::promise<void>>();
-    auto callback = std::make_unique<CallbackRequestFunction>([promise]() { promise->set_value(); });
-    if (!request_queue.push(CallbackRequest{ callback.get(), wait_for_gpu }))
-        return;
-    callback.release();
-
-    // The wait thread can stop at any time.
-    const auto future = promise->get_future();
-    while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
-        if (render_abort.load(std::memory_order_relaxed) || request_queue.is_aborted())
-            break;
+bool DKState::wait_fence(uint64_t number, bool wait) {
+    DkFence fence;
+    {
+        const std::lock_guard<std::mutex> lock(queued_fences_mutex);
+        // the later fences also cover the ones before them
+        while (queued_fences.front().first < number)
+            queued_fences.pop_front();
+        fence = queued_fences.front().second;
     }
+
+    // After a GPU error no fence will ever signal again. The queued work still runs and unblocks the guest,
+    // the frontend closes the session once it sees the flag.
+    if (queue_usable()) {
+        const DkResult result = dkFenceWait(&fence, wait ? WAIT_SLICE_NS : 0);
+        if (result == DkResult_Timeout)
+            return false;
+        if (result != DkResult_Success) {
+            LOG_CRITICAL("Could not wait for the GPU: the queue is in an error state.");
+            device_lost.store(true, std::memory_order_release);
+        }
+    }
+
+    const std::lock_guard<std::mutex> lock(queued_fences_mutex);
+    queued_fences.pop_front();
+    return true;
+}
+
+HostWork DKState::readback_done_work() {
+    const uint64_t head = rings[RING_READBACK].get_head();
+    readback_requested_head = head;
+    return HostWork{ [this, head]() { readback_processed_head.store(head, std::memory_order_release); } };
+}
+
+void DKState::release_readback() {
+    completions.push(readback_done_work());
 }
 
 void DKState::new_frame() {
-    if (render_abort.load(std::memory_order_relaxed) || request_queue.is_aborted() || device_lost.load(std::memory_order_acquire)) {
+    if (render_abort.load(std::memory_order_relaxed) || device_lost.load(std::memory_order_acquire)) {
         {
             const std::lock_guard<std::mutex> lock(command_finish_one_mutex);
             render_abort.store(true, std::memory_order_relaxed);
@@ -264,8 +282,6 @@ void DKState::new_frame() {
         command_finish_one.notify_all();
         return;
     }
-
-    surface_cache.clear_surfaces_changed();
 
     frame_submissions[frame_timestamp % MAX_FRAMES_RENDERING] = submission_head;
     frame_timestamp++;
@@ -279,97 +295,6 @@ void DKState::new_frame() {
 
 void new_frame(DKContext &context) {
     context.state.new_frame();
-}
-
-void signal_sync_object(DKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {
-    state.request_queue.push(SyncSignalRequest{ sync_object, timestamp });
-}
-
-void DKState::wait_thread_function(const MemState &mem) {
-    switch_pin_to_hardware_priority("Deko3D wait thread", 45);
-
-    // the last fence also covers the ones before
-    DkFence fence{};
-    bool has_fence = false;
-
-    const auto wait_for_fence = [&]() {
-        while (has_fence) {
-            if (!queue_usable() || request_queue.is_aborted())
-                break;
-            const DkResult result = dkFenceWait(&fence, WAIT_SLICE_NS);
-            if (result == DkResult_Success)
-                break;
-            if (result != DkResult_Timeout) {
-                // No fence will ever signal again. Keep this thread alive so queued requests still
-                // complete and unblock the guest; the frontend closes the session once it sees the flag.
-                LOG_CRITICAL("Deko3D wait thread: the queue is in an error state.");
-                device_lost.store(true, std::memory_order_release);
-                break;
-            }
-        }
-        has_fence = false;
-    };
-
-    while (true) {
-        auto wait_request = request_queue.pop();
-        if (!wait_request)
-            break;
-
-        std::visit(overloaded{
-                       [&](FenceWaitRequest &request) {
-                           fence = request.fence;
-                           has_fence = true;
-                       },
-                       [&](NotificationRequest &request) {
-                           if (request.notifications[0].address || request.notifications[1].address) {
-                               wait_for_fence();
-
-                               // same as in handle_sync_surface_data
-                               std::unique_lock<std::mutex> lock(notification_mutex);
-                               if (request.notifications[0].address)
-                                   *request.notifications[0].address.get(mem) = request.notifications[0].value;
-                               if (request.notifications[1].address)
-                                   *request.notifications[1].address.get(mem) = request.notifications[1].value;
-
-                               // unlocking before a notify should be faster
-                               lock.unlock();
-                               notification_ready.notify_all();
-                               renderer::signal_gpu_event();
-                           }
-                       },
-                       [&](SyncSignalRequest &request) {
-                           wait_for_fence();
-                           renderer::subject_done(request.sync, request.timestamp);
-                       },
-                       [&](BufferSyncRequest &request) {
-                           wait_for_fence();
-                           surface_cache.perform_buffer_surface_sync(mem, request);
-                       },
-                       [&](VisibilityResolveRequest &request) {
-                           wait_for_fence();
-                           resolve_visibility(mem, request);
-                       },
-                       [&](ReadbackDoneRequest &request) {
-                           readback_processed_head.store(request.head, std::memory_order_release);
-                       },
-                       [&](PostSurfaceSyncRequest &request) {
-                           wait_for_fence();
-                           surface_cache.perform_post_surface_sync(mem, request);
-                       },
-                       [&](CallbackRequest &request) {
-                           if (request.wait_for_gpu)
-                               wait_for_fence();
-                           if (request.callback) {
-                               (*request.callback)();
-                               delete request.callback;
-                           }
-                       },
-                       [&](DisplayFrameDoneRequest &request) {
-                           wait_for_fence();
-                           mark_display_frame_done(request.frame_id);
-                       } },
-            *wait_request);
-    }
 }
 
 } // namespace renderer::deko3d

@@ -1,5 +1,5 @@
 diff --git a/FilesDbParser.h b/FilesDbParser.h
-index 0dc693325922ddea05f38eeaa74368a5a4367195..fd226ea0310b4668a12082bb7ba3efd55eafb467 100644
+index 0dc6933..fd226ea 100644
 --- a/FilesDbParser.h
 +++ b/FilesDbParser.h
 @@ -100,6 +100,8 @@ struct sce_ng_pfs_file_info_t
@@ -21,10 +21,10 @@ index 0dc693325922ddea05f38eeaa74368a5a4367195..fd226ea0310b4668a12082bb7ba3efd5
  
  bool is_valid_file_type(sce_ng_pfs_file_types type);
 diff --git a/LocalFilesystem.h b/LocalFilesystem.h
-index a23ff8619ee1cefbfadfea289b2541e4d6177ee6..05bebf705748db58efa5e974b4795a61022e7b27 100644
+index a23ff86..e5371ff 100644
 --- a/LocalFilesystem.h
 +++ b/LocalFilesystem.h
-@@ -1,5 +1,15 @@
+@@ -1,5 +1,17 @@
  #pragma once
  
 +// On Horizon/Switch the SD card is exposed through the newlib "sdmc:" devoptab.
@@ -36,16 +36,40 @@ index a23ff8619ee1cefbfadfea289b2541e4d6177ee6..05bebf705748db58efa5e974b4795a61
 +#ifdef PSVPFS_BOOST
 +#include <boost/filesystem.hpp>
 +namespace psvpfs = boost::filesystem;
++using psvpfs_error_code = boost::system::error_code;
 +#else
  #include <filesystem>
 -
  namespace psvpfs = std::filesystem;
++using psvpfs_error_code = std::error_code;
 +#endif
+diff --git a/PfsFilesystem.cpp b/PfsFilesystem.cpp
+index cc37303..2927653 100644
+--- a/PfsFilesystem.cpp
++++ b/PfsFilesystem.cpp
+@@ -41,7 +41,7 @@ void PfsFilesystem::remove_unlisted_files(const std::vector<sce_ng_pfs_file_t>&
+       listed.insert(d.path().get_real());
+ 
+    std::vector<psvpfs::path> unlisted;
+-   std::error_code error;
++   psvpfs_error_code error;
+    for(psvpfs::recursive_directory_iterator i(m_titleIdPath, error), end; !error && i != end; i.increment(error))
+    {
+       //recreate from generic string to normalize slashes, as the linked real paths are
+@@ -60,7 +60,7 @@ void PfsFilesystem::remove_unlisted_files(const std::vector<sce_ng_pfs_file_t>&
+    //a directory that still holds listed files stays
+    for(auto it = unlisted.rbegin(); it != unlisted.rend(); ++it)
+    {
+-      std::error_code check;
++      psvpfs_error_code check;
+       if(psvpfs::is_directory(*it, check) && !psvpfs::is_empty(*it, check))
+          continue;
+ 
 diff --git a/PfsSaveData.cpp b/PfsSaveData.cpp
-index 83eb6563be70cf18311acc956d857747c7e99165..400e618a715383b4c489db44f5414feb82d62cd6 100644
+index 94f737a..7488433 100644
 --- a/PfsSaveData.cpp
 +++ b/PfsSaveData.cpp
-@@ -498,7 +498,8 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
+@@ -509,7 +509,8 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
     std::uint64_t total_bytes = 0;
     for(auto it = psvpfs::recursive_directory_iterator(src); it != psvpfs::recursive_directory_iterator(); ++it)
     {
@@ -55,7 +79,7 @@ index 83eb6563be70cf18311acc956d857747c7e99165..400e618a715383b4c489db44f5414feb
        if(it.depth() == 0 && to_upper(rel.generic_string()) == "SCE_PFS")
        {
           it.disable_recursion_pending();
-@@ -517,7 +518,7 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
+@@ -528,7 +529,7 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
        e.parent = rel.has_parent_path() ? dir_ids.at(rel.parent_path()) : 0;
        const bool in_sce_sys = to_upper(rel.parent_path().generic_string()) == "SCE_SYS";
        e.type = file_type(it->is_directory(), !rel.has_parent_path(), in_sce_sys, e.name);
@@ -64,7 +88,7 @@ index 83eb6563be70cf18311acc956d857747c7e99165..400e618a715383b4c489db44f5414feb
  
        if(fixed_ids && fixed_ids->count(e.key))
        {
-@@ -544,7 +545,7 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
+@@ -555,7 +556,7 @@ int encrypt_savedata(const psvpfs::path& src, const psvpfs::path& dst, PfsProgre
     std::uint64_t done = 0;
     for(auto& e : entries)
     {
@@ -74,7 +98,7 @@ index 83eb6563be70cf18311acc956d857747c7e99165..400e618a715383b4c489db44f5414feb
        if(!(e.type & ATTR_DIR))
        {
 diff --git a/UnicvDbTypes.h b/UnicvDbTypes.h
-index 531f4c31586637034fcd02ea70f25ae56cd7ddf8..95bff4a53b83e0255ab7624be73dbb2b875e601d 100644
+index 531f4c3..95bff4a 100644
 --- a/UnicvDbTypes.h
 +++ b/UnicvDbTypes.h
 @@ -53,6 +53,8 @@ struct sce_irodb_header_t
@@ -114,7 +138,7 @@ index 531f4c31586637034fcd02ea70f25ae56cd7ddf8..95bff4a53b83e0255ab7624be73dbb2b
  
  std::shared_ptr<sce_iftbl_header_base_t> magic_to_ftbl_header(std::string type, std::ostream& output);
 diff --git a/Utils.cpp b/Utils.cpp
-index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d268389650746517912648b59c915 100644
+index abac15c..55646e5 100644
 --- a/Utils.cpp
 +++ b/Utils.cpp
 @@ -9,6 +9,9 @@
@@ -127,7 +151,19 @@ index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d26838965074651791264
  #endif
  
  bool isZeroVector(const std::vector<std::uint8_t>& data)
-@@ -97,7 +100,11 @@ void getFileListNoPfs(psvpfs::path root_path, std::set<psvpfs::path>& files, std
+@@ -98,13 +101,22 @@ void getFileListNoPfs(psvpfs::path root_path, std::set<psvpfs::path>& files, std
+ 
+ bool is_same_directory(const psvpfs::path& left, const psvpfs::path& right)
+ {
+-   std::error_code error;
++#ifdef __SWITCH__
++   // Horizon's stat gives no inode, so equivalent() takes any two directories for the same one
++   return left.lexically_normal() == right.lexically_normal();
++#else
++   psvpfs_error_code error;
+    const bool same = psvpfs::equivalent(left, right, error);
+    return !error && same;
++#endif
  }
  
  psvpfs::path source_path_to_dest_path(const psvpfs::path& source_root, const psvpfs::path& dest_root, const psvpfs::path& source_path) {
@@ -140,7 +176,16 @@ index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d26838965074651791264
     return psvpfs::path(dest_path.generic_string());
  }
  
-@@ -247,6 +254,32 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
+@@ -205,7 +217,7 @@ bool sce_junction::resize(std::uintmax_t size) const
+    if(m_real.empty())
+       return false;
+ 
+-   std::error_code error;
++   psvpfs_error_code error;
+    psvpfs::resize_file(m_real, size, error);
+ 
+    return !error;
+@@ -278,6 +290,32 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
  
     //copy the file
  
@@ -173,7 +218,7 @@ index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d26838965074651791264
     if(psvpfs::exists(new_path))
        psvpfs::remove(new_path);
  
-@@ -257,6 +290,7 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
+@@ -288,6 +326,7 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
        std::cout << "Failed to copy: " << m_real.generic_string() << " to " << new_path.generic_string() << std::endl;
        return false;
     }
@@ -181,7 +226,7 @@ index 59949cd005c4c99a0cafda62043c29d49ee74448..1cc04d2c142d26838965074651791264
  
     return true;
  }
-@@ -269,7 +303,20 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
+@@ -300,7 +339,20 @@ bool sce_junction::copy_existing_file(const psvpfs::path& source_root, const psv
  
     // trim size
     psvpfs::path new_path = source_path_to_dest_path(source_root, destination_root, m_real);

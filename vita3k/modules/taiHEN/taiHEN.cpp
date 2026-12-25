@@ -310,7 +310,7 @@ static SceUID create_hook(EmuEnvState &emuenv, TaihenState *state, SceUID thread
     // Allocate _tai_hook_user in emulated memory (12 bytes)
     Address hook_user_addr = alloc(emuenv.mem, sizeof(TaiHookUser), "taihen_hook_user");
     if (!hook_user_addr) {
-        free(emuenv.mem, trampoline_addr);
+        deallocate(emuenv.mem, trampoline_addr);
         LOG_ERROR("taiHEN hook: failed to allocate hook_user");
         return SCE_KERNEL_ERROR_NO_MEMORY;
     }
@@ -399,7 +399,7 @@ static SceUID create_inline_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
         &pc_patch_end, trampoline_addr, &arch, offset_by_pcdiff, 0);
     if (ret != SUBSTITUTE_OK) {
         LOG_DEBUG("taiHEN inline hook: transform_dis_main failed ({}) at {}", ret, log_hex(code_addr));
-        free(emuenv.mem, trampoline_addr);
+        deallocate(emuenv.mem, trampoline_addr);
         return TAI_ERROR_HOOK_ERROR;
     }
 
@@ -418,7 +418,7 @@ static SceUID create_inline_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
     // Allocate hook_user
     Address hook_user_addr = alloc(emuenv.mem, sizeof(TaiHookUser), "taihen_hook_user");
     if (!hook_user_addr) {
-        free(emuenv.mem, trampoline_addr);
+        deallocate(emuenv.mem, trampoline_addr);
         return SCE_KERNEL_ERROR_NO_MEMORY;
     }
     auto *hook_user = Ptr<TaiHookUser>(hook_user_addr).get(emuenv.mem);
@@ -498,7 +498,7 @@ static SceUID create_export_hook(EmuEnvState &emuenv, TaihenState *state, SceUID
 
     Address hook_user_addr = alloc(emuenv.mem, sizeof(TaiHookUser), "taihen_hook_user");
     if (!hook_user_addr) {
-        free(emuenv.mem, trampoline_addr);
+        deallocate(emuenv.mem, trampoline_addr);
         return SCE_KERNEL_ERROR_NO_MEMORY;
     }
     auto *hook_user = Ptr<TaiHookUser>(hook_user_addr).get(emuenv.mem);
@@ -804,8 +804,8 @@ EXPORT(int, taiHookRelease, SceUID tai_uid, uint32_t hook_ref) {
     }
 
     // Free emulated memory
-    free(emuenv.mem, hook->trampoline);
-    free(emuenv.mem, hook->hook_user_addr);
+    deallocate(emuenv.mem, hook->trampoline);
+    deallocate(emuenv.mem, hook->hook_user_addr);
 
     state->hooks.erase(it);
 

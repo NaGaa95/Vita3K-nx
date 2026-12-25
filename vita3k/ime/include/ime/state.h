@@ -52,7 +52,6 @@ struct Ime {
     uint32_t caps_level = 0;
     uint32_t caretIndex = 0;
     std::deque<ImeEvent> events; // for the next sceImeUpdate, hold the mutex
-    SceImeRect preedit_rect{}; // from sceImeSetPreeditGeometry, for its CHANGE_SIZE event
 
     void deinit() {
         state = false;
@@ -63,6 +62,5 @@ struct Ime {
         caps_level = 0;
         caretIndex = 0;
         events.clear();
-        preedit_rect = {};
     }
 };

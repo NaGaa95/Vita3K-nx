@@ -22,6 +22,8 @@
 #include <cmath>
 
 #include <renderer/functions.h>
+#include <renderer/surface_layout.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/texture/guest_surface.h>
 #include <renderer/texture/packed.h>
 #include <renderer/texture/readback.h>
@@ -214,11 +216,26 @@ static void ensure_surface_sync_buffer(vkutil::Buffer &buffer, vkutil::DestroyQu
     }
 }
 
-// the queue only refuses requests once aborted, the callback is then destroyed without being run
-static void push_callback(VKState &state, CallbackRequestFunction &&callback) {
-    auto request = std::make_unique<CallbackRequestFunction>(std::move(callback));
-    if (state.request_queue.push(CallbackRequest{ request.get() }))
-        request.release();
+static void push_fence_wait(VKState &state, vk::Fence fence) {
+    state.completions.push(GpuWait{ reinterpret_cast<uint64_t>(static_cast<VkFence>(fence)) });
+}
+
+// Destroys the objects of a submission once the work queued for it is done. The deleter also runs if the queue drops it
+// at shutdown.
+static void push_command_cleanup(VKState &state, vk::Fence fence, vk::CommandBuffer cmd_buffer) {
+    const std::shared_ptr<void> objects(nullptr, [&state, fence, cmd_buffer](void *) {
+        try {
+            if (state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max()) != vk::Result::eSuccess)
+                LOG_ERROR("Could not wait for fences.");
+        } catch (const vk::SystemError &e) {
+            LOG_ERROR("Could not wait for fences: {}", e.what());
+        }
+        state.device.destroyFence(fence);
+
+        const std::lock_guard<std::mutex> lock(state.multithread_pool_mutex);
+        state.device.freeCommandBuffers(state.multithread_command_pool, cmd_buffer);
+    });
+    state.completions.push(HostWork{ [objects]() {} });
 }
 
 static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info) {
@@ -602,7 +619,6 @@ void VKSurfaceCache::cleanup() {
     color_address_lookup.clear();
     depth_address_lookup.clear();
     stencil_address_lookup.clear();
-    cpu_surfaces_changed.clear();
     transfer_readback.destroy();
     transfer_native_image.destroy();
     transfer_pixels.clear();
@@ -856,7 +872,7 @@ void VKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info)
             }
             return true;
         },
-        &info.write_watch_id);
+        {}, &info.write_watch_id);
 }
 
 bool VKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
@@ -898,7 +914,7 @@ void VKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
         if (mem)
             prepare_guest_write(*mem, start, end - start);
         else if (state.mem && id != 0)
-            remove_protect(*state.mem, start, id);
+            remove_protect_by_id(*state.mem, start, id);
     }
 }
 #endif
@@ -1015,8 +1031,7 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             }
 
             if (guest_modified) {
-                if (std::ranges::find(cpu_surfaces_changed, info.data.address()) != cpu_surfaces_changed.end())
-                    state.drain_request_queue(true);
+                finish_writes_to(state, mem, info.data.address(), info.data.address() + info.total_bytes);
                 info.texture.transition_to(context->prerender_cmd, vkutil::ImageLayout::TransferDst);
                 load_guest_content(mem, info, context->prerender_cmd);
                 info.texture.transition_to(context->prerender_cmd, vkutil::ImageLayout::ColorAttachmentReadWrite);
@@ -1980,8 +1995,8 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_cub
             if (state.mem && base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && storage_is_rgba8
                 && is_valid_addr_range_size(*state.mem, face_addr, src_bytes)) {
                 std::vector<uint8_t> linear(size_t(layout_w) * layout_h * 4);
-                renderer::texture::swizzled_texture_to_linear_texture(linear.data(), Ptr<const uint8_t>(face_addr).get(*state.mem),
-                    static_cast<uint16_t>(layout_w), static_cast<uint16_t>(layout_h), 32);
+                layout::to_linear({ layout::Type::Swizzled, layout_w, layout_h, layout_w, 4 }, Ptr<const uint8_t>(face_addr).get(*state.mem),
+                    linear.data(), layout_w * 4, { 0, 0, layout_w, layout_h });
 
                 using renderer::texture::PackedColorOrder;
                 PackedColorOrder order = PackedColorOrder::ABGR;
@@ -2342,17 +2357,8 @@ bool VKSurfaceCache::try_transfer_depth_gpu(Address src_address, Address dst_add
 
     dst_info->depth_content_stored = true;
 
-    CallbackRequestFunction cleanup = [&state = this->state, fence, transfer_cmd]() {
-        const vk::Result result = state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max());
-        if (result != vk::Result::eSuccess)
-            LOG_ERROR("Could not wait for the depth transfer fence.");
-
-        state.device.destroyFence(fence);
-
-        const std::lock_guard<std::mutex> lock(state.multithread_pool_mutex);
-        state.device.freeCommandBuffers(state.multithread_command_pool, transfer_cmd);
-    };
-    push_callback(state, std::move(cleanup));
+    push_fence_wait(state, fence);
+    push_command_cleanup(state, fence, transfer_cmd);
     return true;
 }
 
@@ -2618,6 +2624,7 @@ Framebuffer &VKSurfaceCache::retrieve_framebuffer_handle(MemState &mem, SceGxmCo
         color_result = retrieve_color_surface_for_framebuffer(mem, color);
     } else {
         last_written_surface = nullptr;
+        target->ensure_color(static_cast<VKContext *>(state.context)->prerender_cmd);
         color_result.view = target->color.view;
         color_result.base_image = &target->color;
         color_result.storage_view = target->color.view;
@@ -2666,7 +2673,7 @@ Framebuffer &VKSurfaceCache::retrieve_framebuffer_handle(MemState &mem, SceGxmCo
         fb_interlock = state.device.createFramebuffer(fb_info);
     }
 
-    return (framebuffer_array[key] = { fb_standard, fb_interlock, color_result.base_image, framebuffer_width, framebuffer_height, color_result.raw_image });
+    return (framebuffer_array[key] = { fb_standard, fb_interlock, color_result.base_image, { framebuffer_width, framebuffer_height }, color_result.raw_image });
 }
 
 std::map<Address, ColorSurfaceCacheInfo *>::iterator VKSurfaceCache::find_color_surface_containing(Address address, uint32_t size) {
@@ -2693,21 +2700,9 @@ std::map<Address, ColorSurfaceCacheInfo *>::iterator VKSurfaceCache::find_color_
     return color_address_lookup.end();
 }
 
-bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size) {
+void VKSurfaceCache::store_transfer_source(Address source_address, uint32_t source_size) {
     if (!state.features.enable_memory_mapping || state.disable_surface_sync)
-        return false;
-
-    if (target_address)
-        note_cpu_write(target_address);
-
-    if (vector_utils::find_index(cpu_surfaces_changed, source_address) != -1) {
-        // there is a transfer operation pending on this surface, just add the callback after and we are done
-        push_callback(state, std::move(callback));
-
-        if (target_address)
-            cpu_surfaces_changed.push_back(target_address);
-        return true;
-    }
+        return;
 
     auto it = color_address_lookup.find(source_address);
     if (it == color_address_lookup.end()) {
@@ -2715,7 +2710,7 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         // target starts past the surface base and would otherwise read stale guest memory.
         it = find_color_surface_containing(source_address, source_size);
         if (it == color_address_lookup.end())
-            return false;
+            return;
     }
 
     auto &surface = *it->second;
@@ -2724,14 +2719,15 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
     // Note: that's not the best behavior but it should be fine
     // also it prevents invalidated surfaces from causing issues
     if (surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
-        return false;
+        return;
+    // a transfer wrote to it since it was drawn, its memory has the newer pixels
+    if (*surface.dirty)
+        return;
 
     if (surface.gpu_read_sync_only) {
         surface.gpu_read_sync_only = false;
-        if (state.need_cpu_buffer_sync()) {
-            if (const auto range = surface.get_synced_range())
-                state.request_queue.push(*range);
-        }
+        if (const auto range = surface.get_synced_range())
+            state.push_buffer_sync(*range);
     }
 
     // surface-sync-max-pixels: a transfer reads this target's memory, so its
@@ -2775,32 +2771,11 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         vk::SubmitInfo submit_info{};
         submit_info.setCommandBuffers(surface_cmd);
         state.submit_general(submit_info, fence, "surface synchronization submission");
-
-        // now we need to wait for the fence, then destroy it along with the command buffer
-        // to prevent memory leaks
-        // the deleter also runs if the callback is discarded at shutdown or by an exception, so it waits too
-        const std::shared_ptr<void> sync_objects(nullptr, [&state = this->state, fence, surface_cmd](void *) {
-            try {
-                if (state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max()) != vk::Result::eSuccess)
-                    LOG_ERROR("Could not wait for fences.");
-            } catch (const vk::SystemError &e) {
-                LOG_ERROR("Could not wait for fences: {}", e.what());
-            }
-            state.device.destroyFence(fence);
-
-            std::lock_guard<std::mutex> lock(state.multithread_pool_mutex);
-            state.device.freeCommandBuffers(state.multithread_command_pool, surface_cmd);
-        });
-        CallbackRequestFunction vk_callback = [&state = this->state, fence, sync_objects]() {
-            auto result = state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max());
-            if (result != vk::Result::eSuccess)
-                LOG_ERROR("Could not wait for fences.");
-        };
-        push_callback(state, std::move(vk_callback));
+        push_fence_wait(state, fence);
 
         // Double Buffer: the copy lands in the Vulkan buffer, and guest memory
-        // gets it once the fence has signalled (the callback above waits for it).
-        if (writeback_partial && returned_info && returned_info->need_buffer_sync && state.need_cpu_buffer_sync()) {
+        // gets it once the fence has signalled.
+        if (writeback_partial && returned_info && returned_info->need_buffer_sync) {
             const uint32_t guest_bpp = gxm::bits_per_pixel(returned_info->format) / 8;
             const renderer::texture::ReadbackRows rows{
                 returned_info->stride_bytes,
@@ -2808,20 +2783,13 @@ bool VKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
                 returned_info->original_height
             };
             if (const auto span_size = rows.span_size())
-                state.request_queue.push(BufferSyncRequest{ returned_info->data.address(), *span_size, rows });
+                state.push_buffer_sync(BufferSyncRequest{ returned_info->data.address(), *span_size, rows });
         }
 
         if (returned_info)
-            state.request_queue.push(PostSurfaceSyncRequest{ *returned_info });
+            state.completions.push(state.post_surface_sync_work(*returned_info));
+        push_command_cleanup(state, fence, surface_cmd);
     }
-
-    // now push the callback
-    push_callback(state, std::move(callback));
-
-    if (target_address)
-        cpu_surfaces_changed.push_back(target_address);
-
-    return true;
 }
 
 bool VKSurfaceCache::submit_immediate_surface_sync(ColorSurfaceCacheInfo &surface) {
@@ -2872,15 +2840,8 @@ bool VKSurfaceCache::submit_immediate_surface_sync(ColorSurfaceCacheInfo &surfac
     submit_info.setCommandBuffers(surface_command);
     state.submit_general(submit_info, fence, "GPU surface read synchronization");
 
-    CallbackRequestFunction cleanup = [&state = this->state, fence, surface_command]() {
-        const vk::Result result = state.device.waitForFences(fence, vk::True, std::numeric_limits<uint64_t>::max());
-        if (result != vk::Result::eSuccess)
-            LOG_ERROR("Could not wait for the GPU surface read fence.");
-        state.device.destroyFence(fence);
-        const std::lock_guard<std::mutex> lock(state.multithread_pool_mutex);
-        state.device.freeCommandBuffers(state.multithread_command_pool, surface_command);
-    };
-    push_callback(state, std::move(cleanup));
+    push_fence_wait(state, fence);
+    push_command_cleanup(state, fence, surface_command);
     return true;
 }
 
@@ -3248,6 +3209,13 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync(bool scene_end) {
     }
     cmd_buffer.copyImageToBuffer(image_to_copy, image_layout, buffer, copy);
 
+    // The copy is done before anything uses the surface or the buffer again: the next draws, copies, reads of the memory by shaders, and the CPU
+    const vk::MemoryBarrier copied{
+        .srcAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostRead
+    };
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, copied, {}, {});
+
     last_written_surface->sync_rect_only = rect_only;
     last_written_surface->writeback_partial = rect_only && clamp_sync;
 #ifdef VITA3K_IDENTITY_MEMORY
@@ -3261,21 +3229,6 @@ ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync(bool scene_end) {
                 sync_x0, sync_y0, sync_x1, sync_y1);
         else
             log_sync_outcome(*last_written_surface, SyncOutcome::Whole, "written back whole at scene ends");
-    }
-
-    if (last_written_surface->gpu_read_needs_barrier) {
-        const vk::BufferMemoryBarrier barrier{
-            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .buffer = buffer,
-            .offset = offset,
-            .size = *readback_size
-        };
-        cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-            vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader,
-            {}, {}, barrier, {});
     }
 
     ColorSurfaceCacheInfo *return_value = last_written_surface;
@@ -3761,13 +3714,26 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
         return {};
 
     const uint32_t real_height = std::min(height, info.height - line_delta);
+    // the frame can be wider than the surface, only copy what the surface has
+    const uint32_t copy_width = std::min(width, static_cast<uint32_t>(info.width));
 
-    std::vector<uint32_t> frame(width * height, 0);
+    // a stretched frame can be huge once multiplied by the resolution, don't take a screenshot of it
+    constexpr size_t MAX_DUMP_BYTES = 1ull << 30;
+    const size_t pixel_count = static_cast<size_t>(width) * height;
+    const size_t byte_count = pixel_count * 4;
+    if (byte_count > MAX_DUMP_BYTES)
+        return {};
+
+    std::vector<uint32_t> frame(pixel_count, 0);
 
     // we need a temporary buffer and command buffer for this
     // this is a raii buffer, it will be destroyed at the end of this function
-    vkutil::Buffer temp_buff(width * height * 4);
+    vkutil::Buffer temp_buff(byte_count);
     temp_buff.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+    if (!temp_buff.mapped_data)
+        return {};
+    // the parts the copy doesn't write must not be left uninitialized
+    memset(temp_buff.mapped_data, 0, byte_count);
     auto one_time_command = state.create_one_time_command();
     const vk::CommandBuffer cmd_buffer = one_time_command.buffer;
 
@@ -3778,14 +3744,14 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
         .bufferImageHeight = height,
         .imageSubresource = vkutil::color_subresource_layer,
         .imageOffset = { 0, static_cast<int>(line_delta), 0 },
-        .imageExtent = { width, real_height, 1 }
+        .imageExtent = { copy_width, real_height, 1 }
     };
     cmd_buffer.copyImageToBuffer(info.texture.image, vk::ImageLayout::eGeneral, temp_buff.buffer, image_copy);
 
     // this will cause a waitIdle, not an issue
     state.submit_one_time_command(std::move(one_time_command));
 
-    memcpy(frame.data(), temp_buff.mapped_data, frame.size() * 4);
+    memcpy(frame.data(), temp_buff.mapped_data, byte_count);
 
     return frame;
 }

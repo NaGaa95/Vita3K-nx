@@ -20,6 +20,8 @@
 #include <renderer/deko3d/state.h>
 
 #include <renderer/functions.h>
+#include <renderer/surface_layout.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/texture/guest_surface.h>
 
 #include <gxm/functions.h>
@@ -330,7 +332,7 @@ void DKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info)
             }
             return true;
         },
-        &info.write_watch_id);
+        {}, &info.write_watch_id);
 }
 
 bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
@@ -376,7 +378,7 @@ void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
         if (mem)
             prepare_guest_write(*mem, start, end - start);
         else if (state.mem && id != 0)
-            remove_protect(*state.mem, start, id);
+            remove_protect_by_id(*state.mem, start, id);
     }
 }
 #endif
@@ -508,7 +510,6 @@ void DKSurfaceCache::cleanup() {
     phase_view_surfaces.clear();
     depth_address_lookup.clear();
     stencil_address_lookup.clear();
-    cpu_surfaces_changed.clear();
     transfer_pixels.clear();
     transfer_source_image = nullptr;
     transfer_source_scene = ~0ULL;
@@ -683,8 +684,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
 #ifdef VITA3K_IDENTITY_MEMORY
                 (void)consume_write_watch(info);
 #endif
-                if (std::ranges::find(cpu_surfaces_changed, info.data.address()) != cpu_surfaces_changed.end())
-                    state.drain_request_queue(true);
+                finish_writes_to(state, mem, info.data.address(), info.data.address() + info.total_bytes);
                 const uint32_t guest_size = guest_content_size(mem, info);
                 if (guest_size && load_guest_content(mem, info, { 0, 0, info.original_width, info.original_height })) {
                     if (guest_size <= MAX_COMPARED_SIZE) {
@@ -820,6 +820,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         color_address_lookup.erase(address);
         info_added.data = Ptr<void>(0);
         last_written_surface = nullptr;
+        target->ensure_color();
         return { &target->color, target->color.format, target->color.slot };
     }
 
@@ -1374,8 +1375,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_cub
             if (state.mem && base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && texel_bytes == 4
                 && is_valid_addr_range_size(*state.mem, face_addr, src_bytes)) {
                 std::vector<uint8_t> linear(size_t(layout_w) * layout_h * 4);
-                renderer::texture::swizzled_texture_to_linear_texture(linear.data(), Ptr<const uint8_t>(face_addr).get(*state.mem),
-                    static_cast<uint16_t>(layout_w), static_cast<uint16_t>(layout_h), 32);
+                layout::to_linear({ layout::Type::Swizzled, layout_w, layout_h, layout_w, 4 }, Ptr<const uint8_t>(face_addr).get(*state.mem),
+                    linear.data(), layout_w * 4, { 0, 0, layout_w, layout_h });
                 const uint32_t row_bytes = original_width * 4;
                 const uint32_t upload_bytes = row_bytes * original_height;
                 DkGpuAddr staging_addr;
@@ -1808,6 +1809,7 @@ void DKSurfaceCache::retrieve_scene_targets(MemState &mem, SceGxmColorSurface *c
         color_result = retrieve_color_surface_for_framebuffer(mem, color);
     } else {
         last_written_surface = nullptr;
+        target->ensure_color();
         color_result = { &target->color, target->color.format, target->color.slot };
     }
 

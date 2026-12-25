@@ -27,6 +27,7 @@
 #include <gxm/types.h>
 #include <renderer/functions.h>
 #include <renderer/pvrt-dec.h>
+#include <renderer/surface_layout.h>
 #include <util/log.h>
 
 namespace renderer::texture {
@@ -409,140 +410,6 @@ void convert_u2f10f10f10_to_f16f16f16f16(void *dest, const void *data, const uin
     }
 }
 
-// Based on this: http://xen.firefly.nu/up/rearrange.c.html
-// https://fgiesen.wordpress.com/2009/12/13/decoding-morton-codes/
-// Thanks daniel from GXTConvert finding this out first
-
-// Inverse of Part1By1 - "delete" all odd-indexed bits
-static uint32_t compact_one_by_one(uint32_t x) {
-    x &= 0x55555555; // x = -f-e -d-c -b-a -9-8 -7-6 -5-4 -3-2 -1-0
-    x = (x ^ (x >> 1)) & 0x33333333; // x = --fe --dc --ba --98 --76 --54 --32 --10
-    x = (x ^ (x >> 2)) & 0x0f0f0f0f; // x = ---- fedc ---- ba98 ---- 7654 ---- 3210
-    x = (x ^ (x >> 4)) & 0x00ff00ff; // x = ---- ---- fedc ba98 ---- ---- 7654 3210
-    x = (x ^ (x >> 8)) & 0x0000ffff; // x = ---- ---- ---- ---- fedc ba98 7654 3210
-    return x;
-}
-
-uint32_t decode_morton2_y(uint32_t code) {
-    return compact_one_by_one(code >> 0);
-}
-
-uint32_t decode_morton2_x(uint32_t code) {
-    return compact_one_by_one(code >> 1);
-}
-
-static uint32_t Part1By1(uint32_t x) {
-    x &= 0x0000ffff; // x = ---- ---- ---- ---- fedc ba98 7654 3210
-    x = (x ^ (x << 8)) & 0x00ff00ff; // x = ---- ---- fedc ba98 ---- ---- 7654 3210
-    x = (x ^ (x << 4)) & 0x0f0f0f0f; // x = ---- fedc ---- ba98 ---- 7654 ---- 3210
-    x = (x ^ (x << 2)) & 0x33333333; // x = --fe --dc --ba --98 --76 --54 --32 --10
-    x = (x ^ (x << 1)) & 0x55555555; // x = -f-e -d-c -b-a -9-8 -7-6 -5-4 -3-2 -1-0
-    return x;
-}
-
-uint32_t encode_morton(uint16_t x, uint16_t y, uint16_t width, uint16_t height) {
-    assert((width & (width - 1)) == 0);
-    assert((height & (height - 1)) == 0);
-
-    // assuming width < height:
-    // xxxxxxx yyyy
-    uint16_t min = std::min(width, height);
-    uint32_t k = std::bit_width(min) - 1;
-    // upper unswizzled bits
-    // xxx--------
-    uint32_t result = static_cast<uint32_t>((x >> k) | (y >> k)) << 2 * k;
-    // xxxx-x-x-x-
-    result |= (Part1By1(x & (min - 1)) << 1);
-    // xxxxyxyxyxy
-    result |= Part1By1(y & (min - 1));
-    return result;
-}
-
-// The offset of a texel in a swizzled texture is the sum of a part for its column and
-// a part for its row, so they are only computed once each.
-template <size_t texel_size>
-static void unswizzle_texels(uint8_t *dest, const uint8_t *src, const uint32_t width, const uint32_t height) {
-    const uint32_t min = std::min(width, height);
-    const uint32_t k = std::bit_width(min) - 1;
-    const auto offset = [&](const uint32_t position, const uint32_t shift) {
-        return ((Part1By1(position & (min - 1)) << shift) | ((position >> k) << (2 * k))) * static_cast<uint32_t>(texel_size);
-    };
-
-    std::vector<uint32_t> columns(width);
-    for (uint32_t x = 0; x < width; x++)
-        columns[x] = offset(x, 1);
-    for (uint32_t y = 0; y < height; y++) {
-        const uint8_t *const row = src + offset(y, 0);
-        for (uint32_t x = 0; x < width; x++)
-            memcpy(dest + x * texel_size, row + columns[x], texel_size);
-        dest += width * texel_size;
-    }
-}
-
-// Returns false for the sizes it does not handle.
-static bool unswizzle(uint8_t *dest, const uint8_t *src, const uint32_t width, const uint32_t height, const uint32_t texel_size) {
-    if (!std::has_single_bit(width) || !std::has_single_bit(height))
-        return false;
-
-    switch (texel_size) {
-    case 1: unswizzle_texels<1>(dest, src, width, height); return true;
-    case 2: unswizzle_texels<2>(dest, src, width, height); return true;
-    case 4: unswizzle_texels<4>(dest, src, width, height); return true;
-    case 8: unswizzle_texels<8>(dest, src, width, height); return true;
-    case 16: unswizzle_texels<16>(dest, src, width, height); return true;
-    default: return false;
-    }
-}
-
-void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel) {
-    if (bits_per_pixel % 8 != 0) {
-        // Don't support yet
-        return;
-    }
-
-    uint8_t bytes_per_pixel = (bits_per_pixel + 7) >> 3;
-    if (unswizzle(dest, src, width, height, bytes_per_pixel))
-        return;
-
-    uint32_t min = std::min(width, height);
-    uint32_t k = std::bit_width(min) - 1;
-
-    for (uint32_t i = 0; i < width * static_cast<uint32_t>(height); i++) {
-        uint32_t x = decode_morton2_x(i) & (min - 1);
-        uint32_t y = decode_morton2_y(i) & (min - 1);
-        uint32_t upper_bits = (i >> (2 * k)) << k;
-        if (width >= height) {
-            x |= upper_bits;
-        } else {
-            y |= upper_bits;
-        }
-
-        memcpy(dest + (y * width + x) * bytes_per_pixel, src + i * bytes_per_pixel, bytes_per_pixel);
-    }
-}
-
-void tiled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel) {
-    // 32x32 block is assembled to tiled.
-    if (bits_per_pixel % 8 != 0) {
-        // Don't support yet
-        return;
-    }
-
-    const uint32_t bpp = bits_per_pixel >> 3;
-    const uint32_t width_in_tiles = (width + 31) >> 5;
-
-    for (uint32_t y = 0; y < height; y++) {
-        // the rows of a tile are 32 texels
-        for (uint32_t x = 0; x < width; x += 32) {
-            const uint32_t tile_address = (x >> 5) + width_in_tiles * (y >> 5);
-            const uint32_t offset = ((tile_address << 10) | ((y & 0b11111) << 5)) * bpp;
-
-            // Make scanline
-            memcpy(dest + (y * width + x) * bpp, src + offset, std::min<uint32_t>(width - x, 32) * bpp);
-        }
-    }
-}
-
 uint32_t get_compressed_size(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height) {
     switch (base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC1:
@@ -916,27 +783,10 @@ void decompress_bc_image(uint32_t width, uint32_t height, const uint8_t *block_s
  * \param dest      Pointer to the image where the decompressed pixels will be stored.
  */
 void resolve_z_order_compressed_image(uint32_t width, uint32_t height, const uint8_t *src, uint8_t *dest, const uint32_t block_size) {
-    uint32_t block_count_x = (width + 3) / 4;
-    uint32_t block_count_y = (height + 3) / 4;
-    if (unswizzle(dest, src, block_count_x, block_count_y, block_size))
-        return;
-
-    uint32_t min = std::min(block_count_x, block_count_y);
-    uint32_t k = std::bit_width(min) - 1;
-
-    uint32_t block_count = block_count_x * block_count_y;
-    for (uint32_t i = 0; i < block_count; i++) {
-        uint32_t x = decode_morton2_x(i) & (min - 1);
-        uint32_t y = decode_morton2_y(i) & (min - 1);
-        uint32_t upper_bits = (i >> (2 * k)) << k;
-        if (block_count_x >= block_count_y) {
-            x |= upper_bits;
-        } else {
-            y |= upper_bits;
-        }
-
-        std::memcpy(dest + (y * block_count_x + x) * block_size, src + i * block_size, block_size);
-    }
+    const uint32_t block_count_x = (width + 3) / 4;
+    const uint32_t block_count_y = (height + 3) / 4;
+    const layout::Image image{ layout::Type::Swizzled, block_count_x, block_count_y, block_count_x, block_size };
+    layout::to_linear(image, src, dest, block_count_x * block_size, { 0, 0, block_count_x, block_count_y });
 }
 
 } // namespace renderer::texture

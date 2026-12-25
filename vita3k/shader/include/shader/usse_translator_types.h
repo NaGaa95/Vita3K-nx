@@ -136,6 +136,7 @@ struct SpirvShaderParameters {
     spv::Id has_texture_viewport_constant = 0;
 
     spv::Id frag_coord_id = 0;
+    spv::Id default_frag_depth_id = 0;
     spv::Id front_facing_id = 0;
 
     // When using shader interlock, specialization constant telling us if the texture is gamma corrected

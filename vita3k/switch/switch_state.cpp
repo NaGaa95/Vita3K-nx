@@ -21,7 +21,7 @@
 #include <kernel/state.h>
 #include <kernel/thread/thread_state.h>
 #include <util/switch_thread.h>
-#include <rtc/rtc.h>
+#include <util/time.h>
 #include <atomic>
 #include <thread>
 #include <unordered_map>
@@ -35,12 +35,12 @@ extern "C" {
 #include <switch/kernel/svc.h>
 }
 
-uint64_t switch_guest_tick(EmuEnvState &emuenv) {
-    return rtc_get_ticks(emuenv.kernel.base_tick.tick);
+uint64_t switch_guest_clock() {
+    return util::steady_time_us();
 }
 
-void switch_advance_guest_start_tick(EmuEnvState &emuenv, uint64_t delta) {
-    emuenv.kernel.start_tick += delta;
+void switch_advance_guest_process_start(EmuEnvState &emuenv, uint64_t delta) {
+    emuenv.kernel.process_start += delta;
 }
 
 SwitchSessionState &switch_session_state() {

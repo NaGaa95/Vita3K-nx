@@ -23,6 +23,7 @@
 #include <cmath>
 
 #include <gxm/functions.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #ifdef __APPLE__
 #include <renderer/vulkan/triangle_fan.h>
@@ -297,9 +298,8 @@ void mid_scene_flush(VKContext &context, const SceGxmNotification notification) 
         vk::DependencyFlags(), barrier, {}, {});
 
     if (restart_render_pass) {
-        SceGxmNotification empty_notification = { Ptr<uint32_t>(0), 0 };
-        const bool submit = notification.address.address() != 0;
-        context.stop_recording(notification, empty_notification, submit);
+        // a notification waits for this part of the scene
+        context.stop_recording(notification.address.address() != 0);
         context.start_recording();
         context.scene_timestamp++;
     }
@@ -488,9 +488,14 @@ static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         }
 
         for (int i = 0; i < max_stream_idx; i++) {
-            if ((layout.used_streams & (1u << i)) && state.vertex_streams[i].data)
-                // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
-                context.state.buffer_trapping.access_buffer(state.vertex_streams[i].data.address(), static_cast<uint32_t>(state.vertex_streams[i].size), mem, context.state.has_shader_store, false, BufferUse::Vertex);
+            if (!(layout.used_streams & (1u << i)) || !state.vertex_streams[i].data)
+                continue;
+            const Address data = state.vertex_streams[i].data.address();
+            const uint32_t size = static_cast<uint32_t>(state.vertex_streams[i].size);
+            // handle_draw() only looked at the first vertex
+            finish_writes_to(context.state, mem, data, data + size);
+            // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
+            context.state.buffer_trapping.access_buffer(data, size, mem, context.state.has_shader_store, false, BufferUse::Vertex);
         }
     }
 
@@ -705,6 +710,14 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     if (masked_fetch)
         LOG_INFO_ONCE("Using late-tested framebuffer fetch for rejecting GXM masks; programmable blending is ordered per primitive when rasterization-order attachment access is unavailable");
 
+    // the mask is only read by the draws while it can reject pixels, and written by the mask updates
+    if (context.state.features.use_mask_bit && context.render_target->mask_clear_pending && (maskupdate || context.render_target->mask_may_reject)) {
+        if (context.in_renderpass)
+            context.stop_render_pass();
+        context.render_target->ensure_mask();
+        context.clear_mask();
+    }
+
     if (context.in_renderpass && context.in_maskupdate_pass != maskupdate)
         context.stop_render_pass();
 
@@ -738,8 +751,6 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.is_first_scene_draw = false;
     }
 
-
-
     if (context.state.features.preserve_f16_nan_as_u16) {
         const VKFragmentProgram &vk_frag_program = *reinterpret_cast<VKFragmentProgram *>(gxm_fragment_program.renderer_data.get());
         if (vk_frag_program.blending.blendEnable)
@@ -770,6 +781,16 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
 
     if (!maskupdate && context.current_visibility_buffer != nullptr && context.current_query_idx != -1 && !context.is_in_query) {
         context.begin_visibility_query();
+    }
+
+    const auto depth_format = context.record.depth_stencil_surface.get_format();
+    const bool float_depth = gxm::is_float_depth_format(depth_format);
+    const bool unclamped_depth = !maskupdate && context.record.viewport_flat && float_depth
+        && context.state.support_unclamped_depth
+        && context.state.deep_stencil_use == vk::Format::eD32SfloatS8Uint;
+    if (context.record.unclamped_depth != unclamped_depth) {
+        context.record.unclamped_depth = unclamped_depth;
+        context.refresh_pipeline = true;
     }
 
 #ifdef __SWITCH__
@@ -813,8 +834,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         return;
 
     if (config.log_active_shaders) {
-        const std::string hash_text_f = hex_string(context.record.fragment_program.get(mem)->renderer_data->hash);
-        const std::string hash_text_v = hex_string(context.record.vertex_program.get(mem)->renderer_data->hash);
+        const std::string hash_text_f = hex_string(context.record.fragment_program_hash);
+        const std::string hash_text_v = hex_string(context.record.vertex_program_hash);
 
         LOG_DEBUG("\nVertex  : {}\nFragment: {}", hash_text_v, hash_text_f);
         LOG_DEBUG("Vertex default uniform buffer: {}\n", spdlog::to_hex(context.ubo_data[0], 16));
@@ -852,7 +873,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     vert_ublock.z_offset = context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
     vert_ublock.point_scale = pixel_scale;
-    vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
+    vert_ublock.far_clip = !context.record.unclamped_depth && draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
+    vert_ublock.unclamped_depth = context.record.unclamped_depth ? 1.0f : 0.0f;
     vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
     vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
 

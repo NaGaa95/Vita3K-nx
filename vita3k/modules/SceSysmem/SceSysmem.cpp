@@ -26,7 +26,6 @@
 
 #include <packages/sfo.h>
 
-#include <util/align.h>
 #include <util/fs.h>
 #include <util/string_utils.h>
 
@@ -57,8 +56,13 @@ struct SceKernelAllocMemBlockOpt {
     SceSize alignment;
     SceUInt32 uidBaseBlock;
     Ptr<const char> strBaseBlockName;
-    int flags;
-    int reserved[10];
+    // With SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_0x20, the open flags the block allows and the
+    // capabilities an opener must have
+    SceUInt32 openFlags;
+    SceUInt32 capabilities[8];
+    // Only in the largest option
+    SceSize roundupUnitSize;
+    SceUInt32 extAttr;
 };
 static_assert(sizeof(SceKernelAllocMemBlockOpt) == 0x40);
 
@@ -73,176 +77,145 @@ LIBRARY_INIT(SceSysmem) {
     emuenv.kernel.obj_store.create<SysmemState>();
 }
 
-// The error for a block type an app can't allocate, or 0
-static SceInt32 type_error(SceKernelMemBlockType type) {
-    switch (type) {
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_DEVICE_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_GAME_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_NC_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RO_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RW_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RO:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_L1WBWA_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_R:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW:
-        return 0;
-    // Types a Vita knows but keeps from apps
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_TOOL_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_TOOL_NC_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RX_UNCACHE:
-        return SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_TYPE;
-    default:
-        return SCE_KERNEL_ERROR_ILLEGAL_BLOCK_TYPE;
-    }
-}
-
-// The error for a size a block of a user type can't have, or 0
-static SceInt32 size_error(SceKernelMemBlockType type, SceSize size) {
-    if (size == 0)
-        return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
-    switch (type & MEMBLOCK_TYPE_PHYMEMPART_MASK) {
-    case MEMBLOCK_TYPE_PHYMEMPART_CDRAM:
-        return size % MEMBLOCK_CDRAM_MIN_ALIGNMENT ? SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE_CDRAM : 0;
-    case MEMBLOCK_TYPE_PHYMEMPART_PHYCONT:
-        return size % MEMBLOCK_PHYCONT_MIN_ALIGNMENT ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
-    default:
-        return size % MEMBLOCK_MIN_ALIGNMENT ? SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_SIZE : 0;
-    }
-}
-
-// The error for an alignment a block of a user type can't ask for, or 0
-static SceInt32 alignment_error(SceKernelMemBlockType type, SceSize alignment) {
-    // 0 asks for no alignment, which every type takes
-    if (alignment == 0)
-        return 0;
-    const SceUInt32 phymempart = type & MEMBLOCK_TYPE_PHYMEMPART_MASK;
-    if ((alignment & (alignment - 1)) != 0)
-        return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
-    // Under a page the alignment is below what every block has anyway
-    if (phymempart == MEMBLOCK_TYPE_PHYMEMPART_PHYCONT)
-        return alignment >= MEMBLOCK_MIN_ALIGNMENT ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
-    if (phymempart == MEMBLOCK_TYPE_PHYMEMPART_CDRAM) {
-        if (alignment >= MEMBLOCK_MIN_ALIGNMENT && alignment < MEMBLOCK_CDRAM_MIN_ALIGNMENT)
-            return SCE_KERNEL_ERROR_NO_FREE_PHYSICAL_PAGE_CDRAM;
-        return alignment > MiB(64) ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
-    }
-    return alignment > MiB(16) ? SCE_KERNEL_ERROR_INVALID_ARGUMENT : 0;
-}
-
-// Whether the find and info calls show a block of the type to an app
-static bool visible(SceKernelMemBlockType type) {
-    switch (type) {
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_L1WBWA_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_R:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_DEVICE_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_R:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RX:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_GAME_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_CDIALOG_NC_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_TOOL_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_TOOL_NC_RW:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RO_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RW_UNCACHE:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RO:
-    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDIALOG_RW:
-        return true;
-    default:
-        return false;
-    }
-}
-
 // Whether [addr, addr + size) runs past the end of the address space
 static bool wraps(Address addr, SceSize size) {
     return addr + size < addr;
 }
 
-EXPORT(SceUID, sceKernelAllocMemBlock, const char *pName, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOpt *optp) {
+EXPORT(SceUID, sceKernelAllocMemBlock, Ptr<const char> pName, SceKernelMemBlockType type, SceSize size, Ptr<const SceKernelAllocMemBlockOpt> optp) {
     TRACY_FUNC(sceKernelAllocMemBlock, pName, type, size, optp);
-    if (!pName)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    // The type and the size are checked before the name is read, and the name before the option
+    const MemBlockTypeInfo *info;
+    if (const SceInt32 error = check_user_type(type, info))
+        return RET_ERROR(error);
+    if (const SceInt32 error = check_user_size(*info, size))
+        return RET_ERROR(error);
+    UidName name;
+    if (const SceInt32 error = copy_uid_name(emuenv.mem, pName, 0, name))
+        return RET_ERROR(error);
+    SceKernelAllocMemBlockOptKernel kernel_opt{};
     if (optp) {
-        constexpr SceSize OPT_SIZES[] = { 0x14, 0x38, 0x3C, 0x40 };
-        // An app can't choose an address, a physical address or a base block
-        constexpr SceUInt32 ALLOWED_ATTRS = SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_ENABLE_OPEN
-            | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_PHYCONT;
-        if (!std::ranges::contains(OPT_SIZES, optp->size))
+        // The first 0x14 bytes are copied, then the rest of the size the option says. An option of
+        // 0x3C is copied as one of 0x40, and its last word is left out after.
+        constexpr SceSize SMALL_OPT_SIZE = 0x14;
+        SceKernelAllocMemBlockOpt opt{};
+        if (!copy_from_guest(emuenv.mem, &opt, optp.address(), SMALL_OPT_SIZE))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+        // An app can't choose an address, a physical address or a base block. Shared pages need a base
+        // block, so alloc_block refuses them. The option sizes that have the open restriction words take
+        // their attribute too.
+        constexpr SceUInt32 SMALL_OPT_ATTRS = SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_ENABLE_OPEN
+            | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_PHYCONT | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_SHARE_PHYPAGE;
+        constexpr SceUInt32 OPEN_OPT_ATTRS = SMALL_OPT_ATTRS | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_0x20;
+        SceUInt32 allowed_attrs;
+        SceSize copy_size = opt.size;
+        switch (opt.size) {
+        case SMALL_OPT_SIZE:
+            allowed_attrs = SMALL_OPT_ATTRS;
+            break;
+        case 0x38:
+            allowed_attrs = OPEN_OPT_ATTRS;
+            break;
+        case 0x3C:
+            copy_size = sizeof(opt);
+            [[fallthrough]];
+        case 0x40:
+            allowed_attrs = OPEN_OPT_ATTRS | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ROUNDUP;
+            break;
+        default:
             return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT_SIZE);
-        // The last word of the largest option must be 0
-        if (optp->size == sizeof(SceKernelAllocMemBlockOpt) && optp->reserved[9] != 0)
+        }
+        if (!copy_from_guest(emuenv.mem, &opt, optp.address(), copy_size))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+        // The last word of the largest option takes only its two clear bits
+        if (opt.size == sizeof(SceKernelAllocMemBlockOpt) && opt.extAttr > 3)
             return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-        if (optp->attr & ~ALLOWED_ATTRS)
+        if (opt.attr & ~allowed_attrs)
             return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+        kernel_opt.attr = opt.attr;
+        kernel_opt.alignment = opt.alignment;
+        if (opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_0x20) {
+            kernel_opt.openFlags = opt.openFlags;
+            std::ranges::copy(opt.capabilities, kernel_opt.capabilities);
+        }
+        // Only the largest option has the word for the unit the size is rounded up to
+        if (opt.size == sizeof(SceKernelAllocMemBlockOpt))
+            kernel_opt.roundupUnitSize = opt.roundupUnitSize;
     }
-    if (const SceInt32 error = type_error(type))
-        return RET_ERROR(error);
-    if (const SceInt32 error = size_error(type, size))
+    const SceSize alignment = kernel_opt.attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT ? kernel_opt.alignment : 0;
+    if (const SceInt32 error = check_user_alignment(*info, alignment))
         return RET_ERROR(error);
 
-    // Build kernel opts from user opts
-    SceKernelAllocMemBlockOptKernel k_opt = {};
-    k_opt.size = sizeof(k_opt);
-    if (optp && (optp->attr & SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT)) {
-        if (const SceInt32 error = alignment_error(type, optp->alignment))
-            return RET_ERROR(error);
-        k_opt.attr |= SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT;
-        k_opt.alignment = optp->alignment;
-    }
-
-    return CALL_EXPORT(ksceKernelAllocMemBlock, pName, type, size, optp ? &k_opt : nullptr);
+    const auto state = emuenv.kernel.obj_store.get<SysmemState>();
+    const auto block = alloc_block(emuenv.mem, *state, name.data(), *info, size, kernel_opt);
+    if (!block)
+        return RET_ERROR(block.error());
+    // A block refused for its name keeps its memory
+    if (const SceInt32 error = open_block(emuenv.kernel, *state, *block))
+        return RET_ERROR(error);
+    return (*block)->uid;
 }
 
-EXPORT(SceUID, sceKernelAllocMemBlockForVM, const char *pName, SceSize size) {
+EXPORT(SceUID, sceKernelAllocMemBlockForVM, Ptr<const char> pName, SceSize size) {
     TRACY_FUNC(sceKernelAllocMemBlockForVM, pName, size);
+    UidName name;
+    if (const SceInt32 error = copy_uid_name(emuenv.mem, pName, 0, name))
+        return RET_ERROR(error);
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     std::unique_lock<std::mutex> lock(state->mutex);
-    if (!pName)
-        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     // A size of 0 gets past this, and the allocation fails on it
     if (size % MiB(1))
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_SIZE);
-    if (size > MiB(16) - state->vm_space_used)
+    if (size > VM_SPACE_SIZE || state->vm_space_used + size > VM_SPACE_SIZE)
         return RET_ERROR(SCE_KERNEL_ERROR_MEMBLOCK_OVERFLOW);
     state->vm_space_used += size;
     lock.unlock();
 
-    const SceUID uid = CALL_EXPORT(ksceKernelAllocMemBlock, pName, SCE_KERNEL_MEMBLOCK_TYPE_USER_RX, size, nullptr);
+    const auto block = alloc_block(emuenv.mem, *state, name.data(), *find_type_info(SCE_KERNEL_MEMBLOCK_TYPE_USER_RX), size, {});
+    if (block)
+        open_block(emuenv.kernel, *state, *block);
     lock.lock();
-    // The block is missing if the allocation failed, or if another thread freed it before the lock
-    const MemBlockRef block = emuenv.kernel.objects.find<MemBlock>(uid);
-    if (!block) {
+    // Another thread may have freed the block before the lock
+    if (!block || !emuenv.kernel.objects.find<MemBlock>((*block)->uid)) {
         state->vm_space_used -= size;
-        return uid < 0 ? uid : RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
+        return RET_ERROR(block ? SCE_KERNEL_ERROR_INVALID_UID : block.error());
     }
-    state->vm_blocks.emplace(uid, SceKernelVARange{ block->vbase, size });
-    return uid;
+    // With every slot taken the block has none, and sceKernelFreeMemBlockForVM doesn't find it
+    if (const auto slot = std::ranges::find(state->vm_blocks, -1, &VmBlock::uid); slot != state->vm_blocks.end())
+        *slot = { (*block)->uid, size };
+    return (*block)->uid;
 }
 
-EXPORT(int, sceKernelAllocUnmapMemBlock) {
-    TRACY_FUNC(sceKernelAllocUnmapMemBlock);
+EXPORT(SceUID, sceKernelAllocUnmapMemBlock, Ptr<const char> pName, SceSize size) {
+    TRACY_FUNC(sceKernelAllocUnmapMemBlock, pName, size);
+    const auto state = emuenv.kernel.obj_store.get<SysmemState>();
+    {
+        const std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->vm_domain_open)
+            return RET_ERROR(SCE_ERROR_ERRNO_ENOSYS);
+    }
+    UidName name;
+    if (const SceInt32 error = copy_uid_name(emuenv.mem, pName, 0, name))
+        return RET_ERROR(error);
+    if (size % MiB(1))
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_SIZE);
+    // The block for code it makes stays unmapped and locked for the app to map
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelCheckModelCapability) {
-    TRACY_FUNC(sceKernelCheckModelCapability);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelCheckModelCapability, SceInt32 capability) {
+    TRACY_FUNC(sceKernelCheckModelCapability, capability);
+    // Only these two capabilities can be asked for, and Vita3K reports neither
+    constexpr SceInt32 MODEL_CAPABILITIES[] = { 7, 10 };
+    if (!std::ranges::contains(MODEL_CAPABILITIES, capability))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    return 0;
 }
 
-EXPORT(int, sceKernelCloseMemBlock) {
-    TRACY_FUNC(sceKernelCloseMemBlock);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelCloseMemBlock, SceUID uid) {
+    TRACY_FUNC(sceKernelCloseMemBlock, uid);
+    // The free, which also ends an opened block
+    return CALL_EXPORT(sceKernelFreeMemBlock, uid);
 }
 
 EXPORT(int, sceKernelCloseVMDomain) {
@@ -259,16 +232,20 @@ EXPORT(SceUID, sceKernelFindMemBlockByAddr, Address addr, uint32_t size) {
     TRACY_FUNC(sceKernelFindMemBlockByAddr, addr, size);
     if (wraps(addr, size))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    if (!is_valid_addr_len(emuenv.mem, addr, std::max(size, 1u)))
-        return RET_ERROR(SCE_KERNEL_ERROR_VA2PA_FAULT);
+    // The pages and the blocks are checked together, so a block freed meanwhile isn't half seen
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     const auto guard = std::lock_guard<std::mutex>(state->mutex);
+    if (!is_valid_addr_len(emuenv.mem, addr, std::max(size, 1u)))
+        return RET_ERROR(SCE_KERNEL_ERROR_VA2PA_FAULT);
     // Size 0 finds the block that holds addr, any other size only the block that is exactly the range
     const MemBlockRef block = size ? state->find_exact(addr, size) : state->find_containing(addr);
     if (!block)
         return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
-    if (!visible(block->type))
+    if (!is_visible_type(block->type))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    // A thread's stack and TLS have no UID the app holds
+    if (!block->uid)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
     return block->uid;
 }
 
@@ -284,66 +261,32 @@ EXPORT(int, sceKernelFreeMemBlockForVM, SceUID uid) {
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     {
         const auto guard = std::lock_guard<std::mutex>(state->mutex);
-        const auto block = state->vm_blocks.find(uid);
-        if (block == state->vm_blocks.end())
+        const auto slot = std::ranges::find(state->vm_blocks, uid, &VmBlock::uid);
+        if (slot == state->vm_blocks.end())
             return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-        state->vm_space_used -= block->second.size;
-        state->vm_blocks.erase(block);
+        // The UID -1 finds the first free slot, and the size that slot keeps is taken off again
+        state->vm_space_used -= slot->size;
+        slot->uid = -1;
     }
-    return CALL_EXPORT(ksceKernelFreeMemBlock, uid);
-}
-
-uint32_t get_max_user_memory(EmuEnvState &emuenv) {
-    // Default memory configuration
-    uint32_t max_user = MiB(256);
-
-    // if DevKit then max_user = MB(512); else check sfo file for memory expansion mode
-    // Fetch the "ATTRIBUTE2" key from the SFO file to check for memory expansion mode
-    std::string attribute2;
-    if (sfo::get_data_by_key(attribute2, emuenv.sfo_handle, "ATTRIBUTE2")) {
-        // Convert the string to an unsigned 32-bit integer
-        const uint32_t attr_val = string_utils::stoi_def(attribute2, 0, "memory expansion mode");
-
-        switch (attr_val & 0x0C) {
-        case 0x4: // Check for the +29MiB mode
-            max_user += MiB(29);
-            break;
-        case 0x8: // Check for the +77MiB mode
-            max_user += MiB(77);
-            break;
-        case 0xC: // Check for the +109MiB mode
-            max_user += MiB(109);
-            break;
-        default: break;
-        }
-    } else
-        LOG_WARN_ONCE("ATTRIBUTE2 key not found in SFO data.");
-
-    return max_user;
+    return CALL_EXPORT(sceKernelFreeMemBlock, uid);
 }
 
 EXPORT(int, sceKernelGetFreeMemorySize, Ptr<SceKernelFreeMemorySizeInfo> out) {
     TRACY_FUNC(sceKernelGetFreeMemorySize, out);
-    // An info that isn't all mapped is refused as an argument
-    if (!is_valid_addr_len(emuenv.mem, out.address(), sizeof(SceKernelFreeMemorySizeInfo)))
+    // An info the app can't write all of is refused as an argument
+    if (!is_writable_addr_len(emuenv.mem, out.address(), sizeof(SceKernelFreeMemorySizeInfo)))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
     if (out.get(emuenv.mem)->size != sizeof(SceKernelFreeMemorySizeInfo))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
     SceKernelFreeMemorySizeInfo info{};
-
-    const uint32_t max_user = get_max_user_memory(emuenv);
-
-    // Define other memory limits
-    constexpr uint32_t max_cdram = MiB(112); // Max cdram memory (112 MiB)
-    constexpr uint32_t max_phycont = MiB(26); // Max physically contiguous memory (26 MiB)
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const auto guard = std::lock_guard<std::mutex>(state->mutex);
-
-    // Set the free memory size info
-    const auto used = [&](PhyMemPart part) { return state->part_used[static_cast<size_t>(part)]; };
-    info.size_cdram = std::max<int>(max_cdram - used(PhyMemPart::GameCdram), 0);
-    info.size_user = std::max<int>(max_user - used(PhyMemPart::Game), 0);
-    info.size_phycont = std::max<int>(max_phycont - used(PhyMemPart::PhyCont), 0);
+    {
+        const auto guard = std::lock_guard<std::mutex>(state->mutex);
+        // Whole MiB, and main keeps 2 MiB back from the report even when less is free
+        info.size_user = (free_size(*state, PhyMemPart::Game) & ~(MiB(1) - 1)) - MiB(2);
+        info.size_cdram = free_size(*state, PhyMemPart::GameCdram) & ~(MiB(1) - 1);
+        info.size_phycont = free_size(*state, PhyMemPart::PhyCont) & ~(MiB(1) - 1);
+    }
     // The caller's size word stays as it is
     copy_to_guest(emuenv.mem, out.address() + sizeof(SceSize), reinterpret_cast<const uint8_t *>(&info) + sizeof(SceSize), sizeof(info) - sizeof(SceSize));
 
@@ -354,13 +297,12 @@ EXPORT(int, sceKernelGetMemBlockBase, SceUID uid, Ptr<Ptr<void>> basep) {
     TRACY_FUNC(sceKernelGetMemBlockBase, uid, basep);
     if (!basep)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
-    MemBlockRef block;
-    if (const SceInt32 error = find_block(emuenv.kernel, uid, block))
-        return RET_ERROR(error);
-    const Ptr<void> base(block->vbase);
-    if (!is_valid_addr_len(emuenv.mem, basep.address(), sizeof(base)))
+    const auto block = find_block(emuenv.kernel, uid);
+    if (!block)
+        return RET_ERROR(block.error());
+    const Ptr<void> base((*block)->vbase);
+    if (!copy_to_guest(emuenv.mem, basep.address(), &base, sizeof(base)))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
-    copy_to_guest(emuenv.mem, basep.address(), &base, sizeof(base));
     return SCE_KERNEL_OK;
 }
 
@@ -368,6 +310,9 @@ EXPORT(int, sceKernelGetMemBlockBase, SceUID uid, Ptr<Ptr<void>> basep) {
 static SceInt32 info_by_range(EmuEnvState &emuenv, Address addr, SceSize size, Ptr<SceKernelMemBlockInfo> out) {
     if (wraps(addr, size))
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+    // The pages and the blocks are checked together, so a guard page made meanwhile isn't seen mapped
+    const auto state = emuenv.kernel.obj_store.get<SysmemState>();
+    const auto guard = std::lock_guard<std::mutex>(state->mutex);
     if (!is_valid_addr_len(emuenv.mem, addr, std::max(size, 1u)))
         return SCE_KERNEL_ERROR_VA2PA_FAULT;
     SceKernelMemBlockInfo info;
@@ -375,14 +320,12 @@ static SceInt32 info_by_range(EmuEnvState &emuenv, Address addr, SceSize size, P
         return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
     if (info.size != sizeof(info))
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
-    const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const auto guard = std::lock_guard<std::mutex>(state->mutex);
     const MemBlockRef block = state->find_containing(addr);
     if (!block)
         return SCE_KERNEL_ERROR_ERROR;
     if (size > block->size - (addr - block->vbase))
         return SCE_KERNEL_ERROR_MEMBLOCK_RANGE_ERROR;
-    if (!visible(block->type))
+    if (!is_visible_type(block->type))
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
     info = block->info();
     if (!copy_to_guest(emuenv.mem, out.address(), &info, sizeof(info)))
@@ -416,7 +359,8 @@ EXPORT(int, sceKernelGetModelForCDialog) {
 
 EXPORT(int, sceKernelGetSubbudgetInfo) {
     TRACY_FUNC(sceKernelGetSubbudgetInfo);
-    return UNIMPLEMENTED();
+    // A retail unit isn't in development mode, which the call checks before its arguments
+    return RET_ERROR(SCE_KERNEL_ERROR_ONLY_DEVELOPMENT_MODE);
 }
 
 EXPORT(bool, sceKernelIsPSVitaTV) {
@@ -424,14 +368,35 @@ EXPORT(bool, sceKernelIsPSVitaTV) {
     return emuenv.cfg.current_config.pstv_mode;
 }
 
-void create_system_font_blocks(EmuEnvState &emuenv) {
+// Memory expansion mode in bits 3..2 of ATTRIBUTE2
+static constexpr SceUInt32 MEMORY_EXPANSION_MODE_SHIFT = 2;
+static constexpr SceUInt32 MEMORY_EXPANSION_MODE_MASK = 0x3;
+
+// Game memory expansion of each memory expansion mode
+static constexpr std::array<SceSize, 4> GAME_GROWTH = { 0, MiB(29), MiB(77), MiB(109) };
+
+// Returns the Game memory expansion from ATTRIBUTE2
+static SceSize game_growth(const EmuEnvState &emuenv) {
+    std::string attribute2;
+    if (!sfo::get_data_by_key(attribute2, emuenv.sfo_handle, "ATTRIBUTE2")) {
+        LOG_WARN_ONCE("ATTRIBUTE2 key not found in SFO data.");
+        return 0;
+    }
+    const SceUInt32 attr = string_utils::stoi_def(attribute2, 0, "memory expansion mode");
+    return GAME_GROWTH[(attr >> MEMORY_EXPANSION_MODE_SHIFT) & MEMORY_EXPANSION_MODE_MASK];
+}
+
+void init_app_memory(EmuEnvState &emuenv) {
     constexpr std::array<std::pair<const char *, const char *>, 2> fonts = { {
         { "SceSysDefaultLtnFont", "ltn0.pvf" },
         { "SceSysDefaultJpnFont", "jpn0.pvf" },
     } };
 
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const std::lock_guard<std::mutex> guard(state->mutex);
+    {
+        const std::lock_guard<std::mutex> guard(state->mutex);
+        state->game_size = GAME_PART_SIZE + game_growth(emuenv);
+    }
 
     for (const auto &[name, file] : fonts) {
         std::vector<uint8_t> data;
@@ -439,34 +404,28 @@ void create_system_font_blocks(EmuEnvState &emuenv) {
             LOG_WARN("Missing {} for {}, install the firmware font package", file, name);
             continue;
         }
-
-        const uint32_t size = align(static_cast<uint32_t>(data.size()), 0x1000);
-        // Below main memory and far above the uncached range, so app allocations keep their addresses.
-        const Ptr<uint8_t> address(alloc_aligned(emuenv.mem, size, name, 0x1000, 0x7F000000));
-        if (!address)
-            continue;
-        memcpy(address.get(emuenv.mem), data.data(), data.size());
-
-        // Not add_block: the shell owns these blocks, so they must not count against the app's memory.
-        add_system_block(emuenv.kernel, *state, name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, address.address(), size);
+        if (const MemBlockRef block = alloc_shared_block(emuenv.mem, *state, name, static_cast<SceSize>(data.size()))) {
+            open_block(emuenv.kernel, *state, block);
+            memcpy(Ptr<uint8_t>(block->vbase).get(emuenv.mem), data.data(), data.size());
+        }
     }
 }
 
-EXPORT(SceUID, sceKernelOpenMemBlock, const char *pName, int flags) {
+EXPORT(SceUID, sceKernelOpenMemBlock, Ptr<const char> pName, SceUInt32 flags) {
     TRACY_FUNC(sceKernelOpenMemBlock, pName, flags);
     if (!pName)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    // The flags are checked before the name is read
+    if (flags != MEMBLOCK_OPEN_RO && flags != MEMBLOCK_OPEN_RW)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    UidName name;
+    if (const SceInt32 error = copy_uid_name(emuenv.mem, pName, 0, name))
+        return RET_ERROR(error);
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const std::lock_guard<std::mutex> memblock_lock(state->mutex);
-
-    const auto it = std::ranges::find_if(state->blocks, [=](const auto &block) {
-        return strncmp(block.second->name, pName, SCE_UID_NAMELEN) == 0;
-    });
-
-    if (it != state->blocks.end())
-        return it->second->uid;
-
-    return RET_ERROR(SCE_KERNEL_ERROR_UID_CANNOT_FIND_BY_NAME);
+    const auto uid = open_client_block(emuenv.kernel, *state, name.data(), flags);
+    if (!uid)
+        return RET_ERROR(uid.error());
+    return *uid;
 }
 
 EXPORT(int, sceKernelOpenVMDomain) {
@@ -485,15 +444,11 @@ EXPORT(int, sceKernelSyncVMDomain, SceUID block_uid, Address base, uint32_t size
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     {
         const auto guard = std::lock_guard<std::mutex>(state->mutex);
-        // The blocks for code first, then any block
-        SceKernelVARange range;
-        if (const auto vm_block = state->vm_blocks.find(block_uid); vm_block != state->vm_blocks.end())
-            range = vm_block->second;
-        else if (const MemBlockRef block = emuenv.kernel.objects.find<MemBlock>(block_uid))
-            range = { block->vbase, block->size };
-        else
+        const MemBlockRef block = emuenv.kernel.objects.find<MemBlock>(block_uid);
+        if (!block)
             return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_BLOCK_ID);
-        if (base < range.addr || uint64_t(base) + size > uint64_t(range.addr) + range.size)
+        const Address offset = base - block->vbase;
+        if (offset > block->size || size > block->size - offset)
             return RET_ERROR(SCE_KERNEL_ERROR_MEMBLOCK_RANGE_ERROR);
     }
     // Every thread drops its old code, and the kernel lock comes after the sysmem one is released

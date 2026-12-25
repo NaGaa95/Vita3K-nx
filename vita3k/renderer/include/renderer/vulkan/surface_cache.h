@@ -38,7 +38,6 @@ struct PostSurfaceSyncRequest;
 struct VKRenderTarget;
 struct VKState;
 struct Viewport;
-using CallbackRequestFunction = std::function<void()>;
 
 // used for in-shader texture viewport
 struct TextureViewport {
@@ -66,8 +65,7 @@ struct Framebuffer {
     vk::Framebuffer shader_interlock;
     // base color image used by the framebuffer
     vkutil::Image *base_image;
-    uint32_t width;
-    uint32_t height;
+    vk::Extent2D extent;
     vkutil::Image *raw_image = nullptr;
 };
 
@@ -339,12 +337,6 @@ private:
 
     std::map<std::pair<vk::ImageView, vk::ImageView>, Framebuffer> framebuffer_array;
 
-    // used with check_for_surface
-    // contains the addresses of the surfaces that are the target
-    // of a transfer operation from a surface in the GPU in the current frame
-    // use a vector instead of a set because expect it to be always quite small
-    std::vector<Address> cpu_surfaces_changed;
-
     vkutil::Buffer transfer_readback;
     vkutil::Image transfer_native_image;
     std::vector<uint32_t> transfer_pixels;
@@ -352,7 +344,7 @@ private:
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held by the wait thread while it converts a surface
+    // held by the completion thread while it converts a surface
     std::mutex post_sync_mutex;
 
     VKRenderTarget *target = nullptr;
@@ -440,12 +432,8 @@ public:
         vk::RenderPass standard_render_pass, vk::RenderPass interlock_render_pass, vk::ImageView &color_view,
         vk::ImageView &color_storage_view, vk::ImageView &ds_view);
 
-    // Check if the address is one of a used surface
-    // If it is the case, this function returns true, moves the callback
-    // synchronize the surface back to the RAM then only call the callback
-    // if this call is used for a copy or similar operation set the changed address to the destination
-    // so that subsequent calls to check_for_surface with the target destination also get delayed
-    bool check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size = 0);
+    // A transfer reads from the address: what scene ends left on the GPU of the surface there is written back first
+    void store_transfer_source(Address source_address, uint32_t source_size);
     // Called when a transfer writes to address without going through its surface, if it has one
     void note_cpu_write(Address address);
     // The surface whose allocation contains [address, address + size), for a read that starts part
@@ -460,7 +448,7 @@ public:
     // on the GPU.
     void note_texture_memory_read(const SceGxmTexture &texture);
 
-    // If non-null, the return value must be sent as a PostSurfaceSyncRequest.
+    // If non-null, what it copied must still be brought to guest memory (VKState::push_surface_sync).
     // scene_end: the scene that drew the current color surface is ending
     // (surface-sync-max-pixels applies).
     ColorSurfaceCacheInfo *perform_surface_sync(bool scene_end = false);
@@ -488,10 +476,6 @@ public:
 
     void set_render_target(VKRenderTarget *new_target) {
         target = new_target;
-    }
-
-    void clear_surfaces_changed() {
-        cpu_surfaces_changed.clear();
     }
 
 #ifdef VITA3K_IDENTITY_MEMORY

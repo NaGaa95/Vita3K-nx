@@ -62,12 +62,12 @@ apply_one "external/ffmpeg" \
     "eaf918c97e76d3fa7ec5bfea63a307fced559e76"
 apply_one "external/LibAtrac9" \
     "libatrac9-switch.patch" \
-    "82767fe38823c32536726ea798f392b0b49e66b9"
+    "45cd71243a167ec5795f783cfac50df1357382b8"
 apply_one "external/sdl" \
     "sdl-switch.patch" \
     "fa2c02bb6e21974a89ea9824bc53c9932abe5f9c"
 apply_one "external/psvpfstools/psvpfsparser" \
     "psvpfsparser-switch.patch" \
-    "05d43a06a6189302d31091c65e4fc8707476eef3"
+    "f737c47be333c411ef5474e9f89b564a4ba8919f"
 
 printf 'All Switch submodule patches are applied.\n'

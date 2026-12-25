@@ -30,20 +30,14 @@ namespace renderer::gl {
 
 using namespace texture;
 
-void texture::apply_sampler_state(const SceGxmTexture &gxm_texture, const GLenum texture_bind_type, const int anisotropic_filtering, bool force_nearest, bool has_mipmaps) {
+static void apply_sampler_state(const SceGxmTexture &gxm_texture, const GLenum texture_bind_type, const int anisotropic_filtering, const bool has_mipmaps) {
     const SceGxmTextureAddrMode uaddr = (SceGxmTextureAddrMode)(gxm_texture.uaddr_mode);
     const SceGxmTextureAddrMode vaddr = (SceGxmTextureAddrMode)(gxm_texture.vaddr_mode);
 
-    const GLenum mag_filter = force_nearest ? GL_NEAREST : translate_minmag_filter((SceGxmTextureFilter)gxm_texture.mag_filter);
-    const bool strided = gxm_texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED;
-    const GLenum texel_filter = strided ? mag_filter
-                                      : force_nearest ? GL_NEAREST : translate_minmag_filter((SceGxmTextureFilter)gxm_texture.min_filter);
-    GLenum min_filter = texel_filter;
-    if (has_mipmaps && !force_nearest && !strided) {
-        min_filter = texel_filter == GL_LINEAR
-            ? (gxm_texture.mip_filter ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
-            : (gxm_texture.mip_filter ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
-    }
+    const GLenum mag_filter = translate_minmag_filter((SceGxmTextureFilter)gxm_texture.mag_filter);
+    // linear strided textures use the mag filter as the min filter too
+    const GLenum min_filter = gxm_texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED
+        ? mag_filter : translate_minmag_filter((SceGxmTextureFilter)gxm_texture.min_filter);
 
     glTexParameteri(texture_bind_type, GL_TEXTURE_WRAP_S, translate_wrap_mode(uaddr));
     glTexParameteri(texture_bind_type, GL_TEXTURE_WRAP_T, translate_wrap_mode(vaddr));
@@ -51,13 +45,20 @@ void texture::apply_sampler_state(const SceGxmTexture &gxm_texture, const GLenum
     glTexParameterf(texture_bind_type, GL_TEXTURE_LOD_BIAS, (static_cast<float>(gxm_texture.lod_bias) - 31.f) / 8.f);
 #endif
     glTexParameteri(texture_bind_type, GL_TEXTURE_MIN_LOD, gxm_texture.true_lod_min());
-    glTexParameteri(texture_bind_type, GL_TEXTURE_MIN_FILTER, min_filter);
+    // select the mips as Vulkan does: a streamed texture keeps its minimum LOD above the mips it has not loaded yet
+    GLenum mip_min_filter = min_filter;
+    if (has_mipmaps) {
+        if (min_filter == GL_NEAREST)
+            mip_min_filter = gxm_texture.mip_filter ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;
+        else
+            mip_min_filter = gxm_texture.mip_filter ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST;
+    }
+    glTexParameteri(texture_bind_type, GL_TEXTURE_MIN_FILTER, mip_min_filter);
     glTexParameteri(texture_bind_type, GL_TEXTURE_MAG_FILTER, mag_filter);
 
     // anisotropic filtering
     // textures that are point-sampled or have no mipmaps (lookup tables...) can contain data other than color
-    // (the texel filter, as min_filter also holds the mip filter)
-    const bool use_anisotropy = anisotropic_filtering > 1 && (texel_filter != GL_NEAREST || mag_filter != GL_NEAREST) && has_mipmaps;
+    const bool use_anisotropy = anisotropic_filtering > 1 && (min_filter != GL_NEAREST || mag_filter != GL_NEAREST) && has_mipmaps;
     // we don't need to check for the existence of this extension because it is considered an ubiquitous extension
     glTexParameterf(texture_bind_type, GL_TEXTURE_MAX_ANISOTROPY_EXT, use_anisotropy ? static_cast<float>(anisotropic_filtering) : 1.f);
 }
@@ -126,7 +127,12 @@ void GLTextureCache::select(size_t index, const SceGxmTexture &texture) {
     current_index = index;
 }
 
-// from EXT_texture_sRGB_R8 and EXT_texture_sRGB_RG8
+// from EXT_texture_sRGB, EXT_texture_sRGB_R8 and EXT_texture_sRGB_RG8
+#ifndef GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT 0x8C4D
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT 0x8C4E
+#define GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT 0x8C4F
+#endif
 #ifndef GL_SR8_EXT
 #define GL_SR8_EXT 0x8FBD
 #define GL_SRG8_EXT 0x8FBE
@@ -142,6 +148,19 @@ GLenum GLTextureCache::linear_to_srgb(const GLenum format) const {
         if (support_srgb_rg8)
             return GL_SRG8_EXT;
         break;
+    case GL_RGBA:
+    case GL_RGBA8:
+        return GL_SRGB8_ALPHA8;
+    case GL_RGB8:
+        return GL_SRGB8;
+    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
+        return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT;
+    case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
+        return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT;
+    case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+        return GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT;
+    case GL_COMPRESSED_RGBA_BPTC_UNORM:
+        return GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM;
     case GL_COMPRESSED_RGB8_ETC2:
         return GL_COMPRESSED_SRGB8_ETC2;
 #define ASTC_FMT(b_x, b_y)                      \
@@ -151,9 +170,6 @@ GLenum GLTextureCache::linear_to_srgb(const GLenum format) const {
 #include "../texture/astc_formats.inc"
 #undef ASTC_FMT
     default:
-        // the formats with an sRGB version in core OpenGL or in the S3TC, BPTC and ASTC extensions
-        if (const GLenum srgb = texture::linear_to_srgb(format); srgb != format)
-            return srgb;
         break;
     }
     LOG_WARN_ONCE("Trying to use gamma correction with non-compatible format {}", log_hex(format));
@@ -199,7 +215,7 @@ void GLTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
     glTexParameteriv(texture_bind_type, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
 #endif
 
-    apply_sampler_state(gxm_texture, texture_bind_type, anisotropic_filtering, false, mip_count > 1);
+    apply_sampler_state(gxm_texture, texture_bind_type, anisotropic_filtering, mip_count > 1);
 
     const auto texture_type = gxm_texture.texture_type();
     const auto base_fmt = gxm::get_base_format(fmt);
@@ -333,6 +349,8 @@ void GLTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     } else {
         glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(pixels_per_stride));
+        // rows are tightly packed, the default 4 byte alignment reads past rows of 1 or 2 byte texels
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
         const GLenum format = translate_format(base_format);
         const GLenum type = translate_type(base_format);
@@ -341,6 +359,7 @@ void GLTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
         glTexSubImage2D(upload_type, mip_index, 0, 0, width, height, format, type, source);
         unstage();
 
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
 }
@@ -368,7 +387,7 @@ void GLTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format, 
     glTexParameteriv(texture_bind_type, GL_TEXTURE_SWIZZLE_RGBA, swizzle);
 #endif
 
-    apply_sampler_state(gxm_texture, texture_bind_type, anisotropic_filtering, false, mipcount > 1);
+    apply_sampler_state(gxm_texture, texture_bind_type, anisotropic_filtering, mipcount > 1);
 
     bool compressed = gxm::is_bcn_format(base_format) || renderer::texture::is_astc_format(base_format);
     const GLenum internal_format = is_srgb ? linear_to_srgb(translate_internal_format(base_format)) : translate_internal_format(base_format);
@@ -394,8 +413,8 @@ void GLTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format, 
             } else {
                 glTexImage2D(upload_type, mip, internal_format, mip_width, mip_height, 0, format, type, nullptr);
             }
-            mip_width /= 2;
-            mip_height /= 2;
+            mip_width = std::max(mip_width / 2, 1U);
+            mip_height = std::max(mip_height / 2, 1U);
         }
 
         upload_type++;

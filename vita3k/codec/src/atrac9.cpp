@@ -87,11 +87,16 @@ bool Atrac9DecoderState::send(const uint8_t *data, uint32_t size) {
     int decode_used = 0;
 
     // Frames within a superframe are variable-length: bound the reader by what is left of it.
-    const int res = atrac9_fast_decode(decoder_handle, fast_state, data, superframe_data_left, reinterpret_cast<int16_t *>(result.data()), &decode_used);
+    const uint32_t data_left = superframe_data_left > 0 ? static_cast<uint32_t>(superframe_data_left) : 0;
+    const uint32_t limit = std::min(size, data_left);
+    const int res = atrac9_fast_decode(decoder_handle, fast_state, data, static_cast<int>(limit), reinterpret_cast<int16_t *>(result.data()), &decode_used);
     if (res != At9Status::ERR_SUCCESS) {
         LOG_ERROR("Decode failure with code {}", log_hex(res));
         return false;
     }
+
+    if (decode_used > static_cast<int>(limit))
+        decode_used = static_cast<int>(limit);
 
     es_size_used = static_cast<uint32_t>(decode_used);
     superframe_data_left -= decode_used;

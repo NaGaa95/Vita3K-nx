@@ -31,12 +31,18 @@
 #include <cpu/state.h>
 #include <mem/ptr.h>
 #include <util/log.h>
+#include <util/thread.h>
+#include <util/time.h>
 
+#ifdef __SWITCH__
 #include <SDL3/SDL_thread.h>
+#endif
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <random>
+#include <thread>
 #include <utility>
 
 #ifdef __SWITCH__
@@ -44,6 +50,19 @@ extern "C" {
 #include <switch/kernel/random.h>
 }
 #endif
+
+SceInt32 copy_uid_name(const MemState &mem, Ptr<const char> name, SceUInt32 attr, UidName &out) {
+    if (!name)
+        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    // Only the first 32 bytes are read, so a name that fills them may end at a page the app can't read
+    const int length = strncpy_from_guest(mem, out.data(), name.address(), out.size());
+    if (length < 0)
+        return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
+    if (length < static_cast<int>(out.size()))
+        return SCE_KERNEL_OK;
+    out.back() = '\0';
+    return (attr & SCE_KERNEL_ATTR_OPENABLE) ? SCE_KERNEL_ERROR_UID_NAME_TOO_LONG : SCE_KERNEL_OK;
+}
 
 int CorenumAllocator::new_corenum() {
     const std::lock_guard<std::mutex> guard(lock);
@@ -62,23 +81,13 @@ void CorenumAllocator::set_max_core_count(const std::size_t max) {
     alloc.set_maximum(max);
 }
 
-// TODO implement cross platform debug thread name setter and eliminate SDL thread
-struct ThreadParams {
-    KernelState *kernel = nullptr;
-    // Passed in rather than looked up, since the guest may delete the thread before it starts
-    ThreadStateRef thread;
-};
-
 namespace {
 thread_local ThreadStateRef current_thread;
 }
 
-static int SDLCALL thread_function(void *data) {
-    assert(data != nullptr);
-    std::unique_ptr<ThreadParams> params(static_cast<ThreadParams *>(data));
-    KernelState *const kernel = params->kernel;
-    ThreadStateRef thread = std::move(params->thread);
-    params.reset();
+// The thread is passed in rather than looked up, since the guest may delete it before it starts
+static void thread_function(KernelState &kernel, ThreadStateRef thread) {
+    util::set_current_thread_name(thread->name);
     switch_pin_to_app_cores("guest CPU thread");
     switch_apply_guest_thread_priority(thread->get_priority());
     switch_apply_guest_thread_affinity(thread->init_affinity_mask);
@@ -95,22 +104,53 @@ static int SDLCALL thread_function(void *data) {
     current_thread = thread;
     thread->run_loop();
     current_thread = nullptr;
-    const uint32_t r0 = thread->cpu->get_reg(0);
     const SceUID id = thread->id;
     const int processor_id = thread->cpu->processor_id;
     // release our reference first so the erase below destroys the ThreadState before process_exit() is woken
     thread = nullptr;
 
     {
-        std::lock_guard<std::mutex> lock(kernel->mutex);
-        kernel->threads.erase(id);
-        kernel->corenum_allocator.free_corenum(processor_id);
-        kernel->thread_deleted_cond.notify_all();
+        std::lock_guard<std::mutex> lock(kernel.mutex);
+        kernel.threads.erase(id);
+        kernel.corenum_allocator.free_corenum(processor_id);
+        kernel.thread_deleted_cond.notify_all();
     }
 
     switch_perf_unregister();
-    return r0;
 }
+
+#ifdef __SWITCH__
+struct ThreadParams {
+    KernelState &kernel;
+    ThreadStateRef thread;
+};
+
+static int SDLCALL host_thread_function(void *data) {
+    const std::unique_ptr<ThreadParams> params(static_cast<ThreadParams *>(data));
+    thread_function(params->kernel, std::move(params->thread));
+    return 0;
+}
+
+// Returns null when Horizon has no memory or no thread left for it
+static SDL_Thread *create_host_thread(KernelState &kernel, const ThreadStateRef &thread) {
+    auto params = std::make_unique<ThreadParams>(kernel, thread);
+    SDL_Thread *host = nullptr;
+    if (kernel.host_thread_stack_size) {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_ENTRY_FUNCTION_POINTER, reinterpret_cast<void *>(&host_thread_function));
+        SDL_SetStringProperty(props, SDL_PROP_THREAD_CREATE_NAME_STRING, thread->name);
+        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_USERDATA_POINTER, params.get());
+        SDL_SetNumberProperty(props, SDL_PROP_THREAD_CREATE_STACKSIZE_NUMBER, kernel.host_thread_stack_size);
+        host = SDL_CreateThreadWithProperties(props);
+        SDL_DestroyProperties(props);
+    } else {
+        host = SDL_CreateThread(&host_thread_function, thread->name, params.get());
+    }
+    if (host)
+        params.release();
+    return host;
+}
+#endif
 
 KernelState::KernelState()
     : debugger(*this) {
@@ -128,7 +168,7 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
     libkernel_addresses = {};
     timers.start();
     corenum_allocator.set_max_core_count(MAX_CORE_COUNT);
-    start_tick = rtc_get_ticks(rtc_base_ticks());
+    process_start = util::steady_time_us();
     base_tick = { rtc_base_ticks() };
     last_process_time = 0;
     this->call_import = call_import;
@@ -136,14 +176,18 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
 
 #ifdef VITA3K_NATIVE_CPU
     // Guest code runs natively: returning here branches back to Vita3K (ARM).
-    halt_instruction = alloc_block(mem, NATIVE_HALT_CODE_SIZE, "halt_instruction");
-    native_make_halt_code(halt_instruction.get_ptr<uint32_t>().get(mem));
-    if (!set_guest_code_executable(mem, halt_instruction.get(), NATIVE_HALT_CODE_SIZE))
+    halt_instruction = alloc(mem, NATIVE_HALT_CODE_SIZE, "halt_instruction");
+    if (!halt_instruction)
+        return false;
+    native_make_halt_code(Ptr<uint32_t>(halt_instruction).get(mem));
+    if (!set_guest_code_executable(mem, halt_instruction, NATIVE_HALT_CODE_SIZE))
         return false;
 #else
     // Generate halt instruction (NOP + WFI)
-    halt_instruction = alloc_block(mem, 4, "halt_instruction");
-    const auto halt_ptr = halt_instruction.get_ptr<uint16_t>().get(mem);
+    halt_instruction = alloc(mem, 4, "halt_instruction");
+    if (!halt_instruction)
+        return false;
+    const auto halt_ptr = Ptr<uint16_t>(halt_instruction).get(mem);
     halt_ptr[0] = arm::THUMB_NOP;
     halt_ptr[1] = arm::THUMB_WFI;
 #endif
@@ -159,6 +203,7 @@ void KernelState::load_process_param(MemState &mem, Ptr<uint32_t> ptr) {
         return;
     }
     process_param = ptr.cast<SceProcessParam>();
+    objects.any_uid_kind = param->fw_version < 0x03100000;
     // VAR_NID(__sce_libcparam, 0xDF084DFA)
     // no memory leak because we don't allocate memory for this variable intially
     export_nids[0xDF084DFA] = process_param.get(mem)->sce_libc_param.address();
@@ -195,7 +240,7 @@ uint64_t KernelState::process_time() {
     // that was just left out: waiting for it would stop the clock.
     constexpr uint64_t max_step_back = 100'000;
 
-    const uint64_t time = rtc_get_ticks(base_tick.tick) - start_tick;
+    const uint64_t time = util::steady_time_us() - process_start;
     uint64_t last = last_process_time.load(std::memory_order_relaxed);
     do {
         if (last - time <= max_step_back)
@@ -204,9 +249,8 @@ uint64_t KernelState::process_time() {
     return time;
 }
 
-uint64_t KernelState::process_time_at(uint64_t clock_time) const {
-    // The process started at the host clock time start_tick - base_tick.tick
-    return clock_time - (start_tick - base_tick.tick);
+uint64_t KernelState::process_time_at(uint64_t time) const {
+    return time - process_start;
 }
 
 ThreadStateRef KernelState::get_thread(SceUID thread_id) {
@@ -217,7 +261,7 @@ ThreadStateRef KernelState::get_thread(SceUID thread_id) {
     return objects.find<ThreadState>(thread_id);
 }
 
-ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
+std::expected<ThreadStateRef, SceInt32> KernelState::create_thread(MemState &mem, std::string_view name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {
 #ifdef __SWITCH__
     host_threads.reap();
 #endif
@@ -230,23 +274,22 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Threa
     if (!cpu) {
         if (new_core_num >= 0)
             corenum_allocator.free_corenum(new_core_num);
-        return nullptr;
+        return std::unexpected(SCE_KERNEL_ERROR_ERROR);
     }
 #ifdef VITA3K_NATIVE_CPU
     // A guest function the kernel calls returns to the native halt code, in ARM mode
-    cpu->return_pc = halt_instruction.get();
+    cpu->return_pc = halt_instruction;
 #else
     // A guest function the kernel calls returns to the halt instruction, in Thumb mode
-    cpu->return_pc = halt_instruction.get() | arm::THUMB_BIT;
+    cpu->return_pc = halt_instruction | arm::THUMB_BIT;
 #endif
     cpu->set_log_code(debugger.watch_code);
     cpu->set_log_mem(debugger.watch_memory);
-    ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, std::move(entry), init_priority, affinity_mask, stack_size, attr);
-    // A stack size of 0 or no free memory leaves the thread without a stack or TLS
-    if (!thread->stack.get() || !thread->tls.get()) {
+    const ThreadStateRef thread = Ref<ThreadState>::make(id, *this, mem, std::move(cpu), name, std::move(entry), init_priority, affinity_mask, stack_size, attr);
+    if (const SceInt32 error = thread->make_memory()) {
         if (new_core_num >= 0)
             corenum_allocator.free_corenum(new_core_num);
-        return nullptr;
+        return std::unexpected(error);
     }
 
     {
@@ -259,37 +302,22 @@ ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, Threa
             thread->remove();
     }
 
-    auto params = std::make_unique<ThreadParams>();
-    params->kernel = this;
-    params->thread = thread;
-    SDL_Thread *host = nullptr;
-    if (host_thread_stack_size) {
-        const SDL_PropertiesID props = SDL_CreateProperties();
-        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_ENTRY_FUNCTION_POINTER, reinterpret_cast<void *>(&thread_function));
-        SDL_SetStringProperty(props, SDL_PROP_THREAD_CREATE_NAME_STRING, thread->name);
-        SDL_SetPointerProperty(props, SDL_PROP_THREAD_CREATE_USERDATA_POINTER, params.get());
-        SDL_SetNumberProperty(props, SDL_PROP_THREAD_CREATE_STACKSIZE_NUMBER, host_thread_stack_size);
-        host = SDL_CreateThreadWithProperties(props);
-        SDL_DestroyProperties(props);
-    } else {
-        host = SDL_CreateThread(&thread_function, thread->name, params.get());
-    }
+#ifdef __SWITCH__
+    SDL_Thread *const host = create_host_thread(*this, thread);
     if (!host) {
         LOG_ERROR("Could not create host thread for '{}' ({}): {}", name, id, SDL_GetError());
+        thread->remove();
         const std::lock_guard<std::mutex> lock(mutex);
         threads.erase(id);
-        objects.erase(id);
         if (new_core_num >= 0)
             corenum_allocator.free_corenum(new_core_num);
         thread_deleted_cond.notify_all();
-        return nullptr;
+        return std::unexpected(SCE_KERNEL_ERROR_ERROR);
     }
-    params.release();
-#ifdef __SWITCH__
     // libnx has no pthread_detach; join finished threads to release their resources.
     host_threads.add(host);
 #else
-    SDL_DetachThread(host);
+    std::thread(thread_function, std::ref(*this), thread).detach();
 #endif
 
     return thread;
@@ -301,7 +329,7 @@ Ptr<Ptr<void>> KernelState::get_thread_tls_addr(MemState &mem, SceUID thread_id,
     const ThreadStateRef thread = get_thread(thread_id);
     if (!thread)
         return Ptr<Ptr<void>>();
-    return thread->tls.get_ptr<Ptr<void>>() + key;
+    return thread->tls_key_addr(key);
 }
 
 void KernelState::remove_threads() {
@@ -438,9 +466,11 @@ void KernelState::deinit(MemState &mem) {
 
     codec_blocks.clear();
 
-    halt_instruction = nullptr;
+    if (halt_instruction)
+        deallocate(mem, std::exchange(halt_instruction, 0));
 
     process_param = nullptr;
+    objects.any_uid_kind = false;
     client_vtable = Ptr<void>(0);
     shellsvc_client = Ptr<Address>(0);
     libc_dso_handle_main = Ptr<void>(0);

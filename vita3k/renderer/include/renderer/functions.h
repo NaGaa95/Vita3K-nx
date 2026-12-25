@@ -108,6 +108,29 @@ void transfer_fill(State &state, uint32_t fillColor, const SceGxmTransferImage *
 void sync_surface_data(State &state, Context *ctx, const SceGxmNotification vertex_notification, const SceGxmNotification fragment_notification);
 void signal_notifications(State &state, MemState &mem, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification);
 
+// Marks the calling thread as one the renderer runs on, which must never wait for the renderer
+void mark_renderer_thread();
+bool is_renderer_thread();
+// Whether the calling thread can wait for the render thread to store a surface
+bool can_wait_for_renderer(const State &state);
+
+// While one exists on a thread, a CPU read of the memory of a color surface doesn't wait for the surface to
+// be synced, it only has it synced after the next scene. For a thread that reads guest memory while it holds
+// a lock the renderer thread needs, like the one of a notification wait, which would wait for the renderer.
+struct NoCpuReadSync {
+    NoCpuReadSync();
+    ~NoCpuReadSync();
+    NoCpuReadSync(const NoCpuReadSync &) = delete;
+    NoCpuReadSync &operator=(const NoCpuReadSync &) = delete;
+};
+
+/**
+ * Gets the color surface that starts at address up to date in guest memory, so a CPU read that is about
+ * to happen sees what the GPU drew. Returns when it is done. Does nothing if there is no such surface
+ * or surface sync is not available, and when called from a renderer thread.
+ */
+void sync_surface_for_cpu_read(State &state, Address address);
+
 bool create_context(State &state, std::unique_ptr<Context> &context);
 void destroy_context(State &state, std::unique_ptr<Context> &context);
 void destroy_context_during_shutdown(State &state, std::unique_ptr<Context> &context);
@@ -279,9 +302,6 @@ bool is_u5u5u5u1(const SceGxmTextureFormat format);
 void convert_u5u5u5u1_to_u1u5u5u5(void *dest, const void *data, const uint32_t width, const uint32_t height);
 void convert_u1u5u5u5_to_u5u5u5u1(void *dest, const void *data, const uint32_t width, const uint32_t height);
 
-void swizzled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel);
-void tiled_texture_to_linear_texture(uint8_t *dest, const uint8_t *src, uint16_t width, uint16_t height, uint8_t bits_per_pixel);
-
 uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uint16_t height);
 // whether more than one mip level gets uploaded for this texture
 bool has_uploaded_mipmaps(const SceGxmTexture &texture);
@@ -289,10 +309,9 @@ bool has_uploaded_mipmaps(const SceGxmTexture &texture);
 uint32_t texture_source_size(const SceGxmTexture &texture);
 // get the byte stride between consecutive faces of a cubemap texture
 uint32_t cube_face_stride(const SceGxmTexture &texture);
+// Waits until guest memory holds what the scenes and transfers before wrote to the texture and its palette
+void finish_writes_to_texture(State &state, MemState &mem, const SceGxmTexture &texture);
 
-uint32_t decode_morton2_x(uint32_t code);
-uint32_t decode_morton2_y(uint32_t code);
-uint32_t encode_morton(uint16_t x, uint16_t y, uint16_t width, uint16_t height);
 bool can_texture_be_unswizzled_without_decode(SceGxmTextureBaseFormat fmt, bool is_vulkan);
 uint32_t get_compressed_size(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height);
 uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, const MemState &mem);

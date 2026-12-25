@@ -15,7 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
-#include <chrono>
+#include <renderer/functions.h>
 #include <renderer/profile.h>
 #include <renderer/shaders.h>
 #include <renderer/types.h>
@@ -28,12 +28,56 @@
 
 #include <shader/spirv_recompiler.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <iomanip>
+#include <memory>
+#include <set>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace renderer::gl {
+// AMD reads every sampler of a SPIR-V program from the 2D texture bound to its unit, and draws black
+// what a SPIR-V program stores through shader interlock (RX 9070 XT): such programs are built from GLSL there
+static bool needs_fallback_glsl_on_amd(const SceGxmProgram &program, const FeatureState &features) {
+    if (program.is_fragment() && program.is_frag_color_used() && features.should_use_shader_interlock())
+        return true;
+    const auto parameters = program.program_parameters();
+    for (uint32_t i = 0; i < program.parameter_count; i++) {
+        if (parameters[i].category == SCE_GXM_PARAMETER_CATEGORY_SAMPLER && parameters[i].is_sampler_cube())
+            return true;
+    }
+    return false;
+}
+
+static bool spirv_fallback_glsl_on_amd(const std::vector<uint32_t> &code) {
+    constexpr uint32_t OP_TYPE_IMAGE = 25;
+    constexpr uint32_t DIM_CUBE = 3;
+    constexpr uint32_t OP_BEGIN_INVOCATION_INTERLOCK = 5364;
+    // the instructions start after the 5 words of the header
+    for (size_t i = 5; i < code.size();) {
+        const uint32_t word_count = code[i] >> 16;
+        if (word_count == 0)
+            break;
+        const uint32_t opcode = code[i] & 0xFFFF;
+        if ((opcode == OP_TYPE_IMAGE && i + 3 < code.size() && code[i + 3] == DIM_CUBE) || opcode == OP_BEGIN_INVOCATION_INTERLOCK)
+            return true;
+        i += word_count;
+    }
+    return false;
+}
+
+// The shaders of a program built from GLSL in place of SPIR-V, kept apart from the SPIR-V shaders
+// of the other programs that use the same gxp
+static Sha256Hash get_glsl_fallback_hash(Sha256Hash hash) {
+    hash[0] ^= 0x5C;
+    hash[31] ^= 0xC5;
+    return hash;
+}
+
 // Report the compilation log of a shader. This blocks until the driver is done with it,
 // so it must only be called once the owning program is known to have finished linking.
 static void log_shader_error(GLuint shader, const char *type_str) {
@@ -76,22 +120,17 @@ static SharedGLObject compile_glsl(GLenum type, const std::string &source, bool 
         return shader;
     }
 
-    GLint log_length = 0;
-    glGetShaderiv(shader->get(), GL_INFO_LOG_LENGTH, &log_length);
-
-    // Intel driver returns an info log length of at least 1 even if it is empty.
-    if (log_length > 1) {
-        std::vector<GLchar> log;
-        log.resize(log_length);
-        glGetShaderInfoLog(shader->get(), log_length, nullptr, log.data());
-
-        LOG_ERROR("{}", log.data());
-    }
-
     GLint is_compiled = GL_FALSE;
     glGetShaderiv(shader->get(), GL_COMPILE_STATUS, &is_compiled);
-    assert(is_compiled != GL_FALSE);
     if (!is_compiled) {
+        GLint log_length = 0;
+        glGetShaderiv(shader->get(), GL_INFO_LOG_LENGTH, &log_length);
+        if (log_length > 1) {
+            std::vector<GLchar> log(log_length);
+            glGetShaderInfoLog(shader->get(), log_length, nullptr, log.data());
+            LOG_ERROR("{}", log.data());
+        }
+        assert(is_compiled != GL_FALSE);
         return SharedGLObject();
     }
 
@@ -119,37 +158,21 @@ static SharedGLObject compile_spirv(GLenum type, const std::vector<std::uint32_t
         return shader;
     }
 
-    GLint log_length = 0;
-    glGetShaderiv(shader->get(), GL_INFO_LOG_LENGTH, &log_length);
-
-    // Intel driver returns an info log length of at least 1 even if it is empty.
-    if (log_length > 1) {
-        std::vector<GLchar> log;
-        log.resize(log_length);
-        glGetShaderInfoLog(shader->get(), log_length, nullptr, log.data());
-
-        LOG_ERROR("{}", log.data());
-    }
-
     GLint is_compiled = GL_FALSE;
     glGetShaderiv(shader->get(), GL_COMPILE_STATUS, &is_compiled);
-    assert(is_compiled != GL_FALSE);
     if (!is_compiled) {
+        GLint log_length = 0;
+        glGetShaderiv(shader->get(), GL_INFO_LOG_LENGTH, &log_length);
+        if (log_length > 1) {
+            std::vector<GLchar> log(log_length);
+            glGetShaderInfoLog(shader->get(), log_length, nullptr, log.data());
+            LOG_ERROR("{}", log.data());
+        }
+        assert(is_compiled != GL_FALSE);
         return SharedGLObject();
     }
 
     return shader;
-}
-
-static std::string convert_hash_to_hex(const Sha256Hash &hash) {
-    std::string str;
-    str.reserve(hash.size() * 2);
-
-    for (size_t i = 0; i < hash.size(); ++i) {
-        fmt::format_to(std::back_inserter(str), "{:02x}", hash[i]);
-    }
-
-    return str;
 }
 
 // Issue the link without waiting for it. No status query is performed here.
@@ -170,22 +193,18 @@ static SharedGLObject link_program(const SharedGLObject &frag_shader, const Shar
 static bool finalize_program(const PendingProgram &pending) {
     const GLuint program = pending.program->get();
 
-    GLint log_length = 0;
-    glGetProgramiv(program, GL_INFO_LOG_LENGTH, &log_length);
-
-    // Intel driver returns an info log length of at least 1 even if it is empty.
-    if (log_length > 1) {
-        std::vector<GLchar> log;
-        log.resize(log_length);
-        glGetProgramInfoLog(program, log_length, nullptr, log.data());
-
-        LOG_ERROR("{}\n", log.data());
-    }
-
     GLint is_linked = GL_FALSE;
     glGetProgramiv(program, GL_LINK_STATUS, &is_linked);
 
     if (is_linked == GL_FALSE) {
+        GLint log_length = 0;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &log_length);
+        if (log_length > 1) {
+            std::vector<GLchar> log(log_length);
+            glGetProgramInfoLog(program, log_length, nullptr, log.data());
+            LOG_ERROR("{}\n", log.data());
+        }
+
         // The shader status checks were skipped when the compilation was issued,
         // so this is our first chance to tell whether a shader is at fault.
         log_shader_error(pending.frag_shader->get(), "fragment");
@@ -278,9 +297,10 @@ void GLState::poll_pending_programs() {
 }
 
 void GLState::shader_translate_thread() {
+    // The render thread can wait for this one
+    mark_renderer_thread();
     // created by the render thread, whose core and priority it would keep otherwise
     switch_allow_helper_core("shader translate thread");
-
     while (true) {
         ShaderTranslateRequest *request = nullptr;
 
@@ -302,12 +322,12 @@ void GLState::shader_translate_thread() {
         const SceGxmProgram &program = *reinterpret_cast<const SceGxmProgram *>(request->program.data());
         bool ok = false;
         if (request->spirv) {
-            request->target->spirv = load_spirv_shader(program, request->hash, features, false, request->hints, request->maskupdate,
-                shaders_path, shaders_log_path, shader_version + "spv", request->use_shader_cache, shader_debug_dump);
+            request->target->spirv = load_spirv_shader(program, request->hash, request->features, false, request->hints, request->maskupdate,
+                shaders_path, shaders_log_path, request->shader_version + "spv", request->use_shader_cache, shader_debug_dump);
             ok = !request->target->spirv.empty();
         } else {
-            request->target->glsl = load_glsl_shader(program, request->hash, features, request->hints, request->maskupdate,
-                shaders_path, shaders_log_path, shader_version, request->use_shader_cache, shader_debug_dump);
+            request->target->glsl = load_glsl_shader(program, request->hash, request->features, request->hints, request->maskupdate,
+                shaders_path, shaders_log_path, request->shader_version, request->use_shader_cache, shader_debug_dump);
             ok = !request->target->glsl.empty();
         }
 
@@ -328,6 +348,7 @@ static std::vector<uint32_t> copy_program(const SceGxmProgram &program) {
 // to a worker thread, and the GL object is only created here, on the render thread, once the
 // generated source is available.
 static SharedGLObject get_or_translate_shader(GLState &renderer, const SceGxmProgram *program,
+    const FeatureState &shader_features, const std::string &version,
     const Sha256Hash &hash, ShaderCache &cache, const GLenum type, const shader::Hints &hints,
     bool shader_cache, bool spirv, bool maskupdate, bool &is_translating) {
     is_translating = false;
@@ -360,6 +381,8 @@ static SharedGLObject get_or_translate_shader(GLState &renderer, const SceGxmPro
             request->maskupdate = maskupdate;
             request->spirv = use_spirv;
             request->use_shader_cache = shader_cache;
+            request->features = shader_features;
+            request->shader_version = version;
             request->hints = hints;
             if (hints.attributes)
                 request->attributes = *hints.attributes;
@@ -422,6 +445,7 @@ static void wait_for_translation(GLState &renderer, const Sha256Hash &hash, bool
 // Same as get_or_translate_shader, but keeps the source for the compile worker instead of
 // creating the GL shader object.
 static std::shared_ptr<const ShaderTranslation> get_translated_source(GLState &renderer, const SceGxmProgram *program,
+    const FeatureState &shader_features, const std::string &version,
     const Sha256Hash &hash, const GLenum type, const shader::Hints &hints, bool shader_cache, bool spirv, bool maskupdate, bool &is_translating) {
     is_translating = false;
 
@@ -449,6 +473,8 @@ static std::shared_ptr<const ShaderTranslation> get_translated_source(GLState &r
             request->maskupdate = maskupdate;
             request->spirv = spirv;
             request->use_shader_cache = shader_cache;
+            request->features = shader_features;
+            request->shader_version = version;
             request->hints = hints;
             if (hints.attributes)
                 request->attributes = *hints.attributes;
@@ -483,83 +509,299 @@ static std::shared_ptr<const ShaderTranslation> get_translated_source(GLState &r
     return entry;
 }
 
-static SharedGLObject compile_shader(const fs::path &shader_cache_path, const std::string &shader_version, const std::string &hash_hex,
-    const char *type_str, const GLenum type, ShaderCache &cache, const Sha256Hash &hash, bool spirv) {
-    const auto shader_name = shader_cache_path / fmt::format("{}-{}.{}", shader_version, hash_hex, spirv ? "spv" : type_str);
-    SharedGLObject obj;
-    if (spirv) {
-        const auto shader = pre_load_shader_spirv(shader_name);
-        if (shader.empty())
-            return {};
-        obj = compile_spirv(type, shader, false);
-    } else {
-        const auto shader = pre_load_shader_glsl(shader_name);
-        if (shader.empty())
-            return {};
-        obj = compile_glsl(type, shader, false);
+static void add_to_manifest(GLState &renderer, const ShadersHash &program) {
+    if (std::ranges::find(renderer.shaders_cache_hashs, program) == renderer.shaders_cache_hashs.end()) {
+        renderer.shaders_cache_hashs.push_back(program);
+        renderer.shaders_cache_hashs_dirty = true;
     }
-    if (!obj) {
-        LOG_CRITICAL("Error in compile {} shader:\n{}", type_str, hash_hex);
-        return SharedGLObject();
-    }
-
-    // Push shader Compiled
-    cache.emplace(hash, obj);
-    LOG_INFO("{} shader compiled: {}", type_str, hash_hex);
-
-    return obj;
 }
 
-static std::vector<ShadersHash>::iterator get_shaders_hash_index(std::vector<ShadersHash> &shaders_cache_hashs, const Sha256Hash &frag_hash, const Sha256Hash &vert_hash) {
-    const auto shader_hash_index = std::ranges::find_if(shaders_cache_hashs, [&](const ShadersHash &h) {
-        return (h.frag == frag_hash) && (h.vert == vert_hash);
+// The hashes compile_program uses for a program of the manifest
+static ProgramHashes get_program_hashes(const ShadersHash &program) {
+    const bool depth_replacement = (program.flags & ShadersHash::GL_DEPTH_REPLACEMENT) != 0;
+    return ProgramHashes(get_depth_variant_hash(program.frag, depth_replacement), get_depth_variant_hash(program.vert, depth_replacement));
+}
+
+// Shaders built once the game used the mask or disabled one side are stored under another
+// version, which the next launch must start with to find them.
+static void restore_shader_variants(GLState &renderer) {
+    const std::string prefix = fmt::format("v{}{}", shader::CURRENT_VERSION, renderer.shader_variant);
+    visit_cached_shaders(renderer.shaders_path, [&](std::string_view name) {
+        const size_t dash = name.find('-');
+        if (!name.starts_with(prefix) || dash == std::string_view::npos || dash < prefix.size())
+            return;
+        std::string_view tag = name.substr(prefix.size(), dash - prefix.size());
+        if (tag.ends_with("spv"))
+            tag.remove_suffix(3);
+        // the others are from another driver or other settings
+        if (!tag.empty() && tag != "nm" && tag != "ns" && tag != "nmns")
+            return;
+        if (renderer.features.use_mask_bit && !tag.starts_with("nm"))
+            renderer.mask_used = true;
+        if (!tag.ends_with("ns"))
+            renderer.side_disable_used = true;
     });
-
-    return shader_hash_index;
+    renderer.update_shader_version();
 }
 
-void pre_compile_program(GLState &renderer, const ShadersHash &hash) {
-    const auto frag_hash_hex = convert_hash_to_hex(hash.frag);
-    const auto vert_hash_hex = convert_hash_to_hex(hash.vert);
-    const std::string shader_version = renderer.shader_version + (renderer.use_spirv ? "spv" : "");
-    const fs::path frag_name = renderer.shaders_path / fmt::format("{}-{}.{}", shader_version, frag_hash_hex, renderer.use_spirv ? "spv" : "frag");
-    const fs::path vert_name = renderer.shaders_path / fmt::format("{}-{}.{}", shader_version, vert_hash_hex, renderer.use_spirv ? "spv" : "vert");
-    std::error_code ec;
-    const bool frag_exists = fs::is_regular_file(frag_name, ec) && !ec;
-    ec.clear();
-    const bool vert_exists = fs::is_regular_file(vert_name, ec) && !ec;
+void pre_compile_programs(GLState &renderer, const std::vector<ShadersHash> &hashes, bool spirv, const GLState::PrecompileProgress &on_progress) {
+    if (!fs::exists(renderer.shaders_path) || fs::is_empty(renderer.shaders_path))
+        return;
 
-    // Only precompile shaders from the active driver and shader format.
-    if (frag_exists && vert_exists) {
-        // the stage caches hold one format, see compile_program
-        if (renderer.shader_cache_spirv != renderer.use_spirv) {
-            renderer.fragment_shader_cache.clear();
-            renderer.vertex_shader_cache.clear();
-            renderer.shader_cache_spirv = renderer.use_spirv;
-        }
+    restore_shader_variants(renderer);
 
-        // Compile Fragment Shader
-        const SharedGLObject frag_shader = compile_shader(renderer.shaders_path, shader_version,
-            frag_hash_hex, "frag", GL_FRAGMENT_SHADER, renderer.fragment_shader_cache, hash.frag, renderer.use_spirv);
-        if (!frag_shader) {
-            return;
-        }
-
-        // Compile Vertex Shader
-        const SharedGLObject vert_shader = compile_shader(renderer.shaders_path, shader_version,
-            vert_hash_hex, "vert", GL_VERTEX_SHADER, renderer.vertex_shader_cache, hash.vert, renderer.use_spirv);
-        if (!vert_shader) {
-            return;
-        }
-
-        // Compile Program
-        // Kept synchronous: this runs behind the precompilation overlay, where blocking is
-        // expected and the reported progress has to match what is actually done.
-        const ProgramHashes hashes(hash.frag, hash.vert);
-        link_program_sync(renderer.program_cache, frag_shader, vert_shader, hashes);
-        renderer.programs_count_pre_compiled++;
-        LOG_INFO("Program Compiled {}/{}", renderer.programs_count_pre_compiled, renderer.shaders_cache_hashs.size());
+    // A program cannot mix GLSL and SPIR-V shaders, see compile_program
+    const bool use_spirv = renderer.features.spirv_shader && spirv;
+    if (use_spirv != renderer.shader_cache_spirv) {
+        renderer.fragment_shader_cache.clear();
+        renderer.vertex_shader_cache.clear();
+        renderer.shader_cache_spirv = use_spirv;
     }
+
+    using Stage = GLState::PrecompileStage;
+    const auto report = [&](Stage stage, int done, int total) {
+        if (on_progress)
+            on_progress(stage, done, total);
+    };
+
+    // the programs, compiled ones included
+    const int total = static_cast<int>(hashes.size());
+    int done = 0;
+    std::vector<ShadersHash> missing;
+    missing.reserve(hashes.size());
+
+    for (const ShadersHash &hash : hashes) {
+        if (renderer.program_cache.contains(get_program_hashes(hash)))
+            done++;
+        else
+            missing.push_back(hash);
+    }
+
+    if (missing.empty()) {
+        report(Stage::Compiling, done, total);
+        return;
+    }
+
+    // the shaders of these programs, each one once
+    struct ShaderToLoad {
+        Sha256Hash program_hash;
+        bool depth_replacement;
+        GLenum type;
+    };
+    std::vector<ShaderToLoad> shaders_to_load;
+    {
+        std::set<Sha256Hash> listed_frag;
+        std::set<Sha256Hash> listed_vert;
+        const auto list = [&](const Sha256Hash &program_hash, bool depth_replacement, GLenum type) {
+            const bool is_vertex = (type == GL_VERTEX_SHADER);
+            const ShaderCache &cache = is_vertex ? renderer.vertex_shader_cache : renderer.fragment_shader_cache;
+            const Sha256Hash hash = get_depth_variant_hash(program_hash, depth_replacement);
+            if (!cache.contains(hash) && (is_vertex ? listed_vert : listed_frag).insert(hash).second)
+                shaders_to_load.push_back({ program_hash, depth_replacement, type });
+        };
+        for (const ShadersHash &hash : missing) {
+            const bool depth_replacement = (hash.flags & ShadersHash::GL_DEPTH_REPLACEMENT) != 0;
+            list(hash.frag, depth_replacement, GL_FRAGMENT_SHADER);
+            list(hash.vert, depth_replacement, GL_VERTEX_SHADER);
+        }
+    }
+
+    // Kick off all missing shader compilations before querying status so parallel shader compile threads saturate CPU cores
+    struct PendingShader {
+        Sha256Hash hash;
+        SharedGLObject obj;
+        GLenum type;
+    };
+    std::vector<PendingShader> pending_shaders;
+    pending_shaders.reserve(shaders_to_load.size());
+
+    auto queue_shader = [&](const Sha256Hash &program_hash, bool depth_replacement, GLenum type) {
+        const bool is_vertex = (type == GL_VERTEX_SHADER);
+        const Sha256Hash hash = get_depth_variant_hash(program_hash, depth_replacement);
+
+        // same names as in load_shader_generic
+        const char *type_str = is_vertex ? "vert" : "frag";
+        const std::string hash_hex = hex_string(hash);
+        std::string glsl;
+        std::vector<uint32_t> spirv_code;
+        const auto load = [&](const std::string &version) {
+            if (use_spirv)
+                spirv_code = pre_load_shader_spirv(renderer.shaders_path / fmt::format("{}spv-{}.spv", version, hash_hex));
+            else
+                glsl = pre_load_shader_glsl(renderer.shaders_path / fmt::format("{}-{}.{}", version, hash_hex, type_str));
+            return !glsl.empty() || !spirv_code.empty();
+        };
+        bool found = load(renderer.shader_version);
+        // vertex shaders are the same in every variant, and a pair built before the variant changed keeps its older file
+        if (!found && is_vertex) {
+            for (const char *tag : { "nmns", "nm", "ns", "" }) {
+                const std::string version = fmt::format("v{}{}{}", shader::CURRENT_VERSION, renderer.shader_variant, tag);
+                if (version != renderer.shader_version && (found = load(version)))
+                    break;
+            }
+        }
+
+        // made by another driver or with other settings, it is translated when it is first drawn
+        if (!found)
+            return;
+
+        SharedGLObject shader = std::make_shared<GLObject>();
+        if (!shader->init(glCreateShader(type), glDeleteShader))
+            return;
+
+        if (use_spirv) {
+            const GLuint shader_id = shader->get();
+            glShaderBinary(1, &shader_id, GL_SHADER_BINARY_FORMAT_SPIR_V_ARB, spirv_code.data(), static_cast<GLsizei>(spirv_code.size() * sizeof(uint32_t)));
+            glSpecializeShaderARB(shader_id, is_vertex ? "main_vs" : "main_fs", 0, nullptr, nullptr);
+        } else {
+            const GLchar *src_ptr = glsl.c_str();
+            const GLint src_len = static_cast<GLint>(glsl.length());
+            glShaderSource(shader->get(), 1, &src_ptr, &src_len);
+            glCompileShader(shader->get());
+        }
+        if (use_spirv && renderer.spirv_amd_glsl_fallback && spirv_fallback_glsl_on_amd(spirv_code))
+            renderer.spirv_glsl_fallback_shaders.insert(hash);
+        pending_shaders.push_back({ hash, std::move(shader), type });
+    };
+
+    // Loading: read the shaders and hand them to the driver
+    const int load_total = static_cast<int>(shaders_to_load.size());
+    report(Stage::Loading, 0, load_total);
+    for (int i = 0; i < load_total; i++) {
+        if (renderer.precompile_aborted())
+            return;
+        const ShaderToLoad &shader = shaders_to_load[i];
+        queue_shader(shader.program_hash, shader.depth_replacement, shader.type);
+        report(Stage::Loading, i + 1, load_total);
+    }
+
+    // Compiling: link the programs. Counted in programs, the link also waits for the shaders, whose
+    // compilation is checked once the links are done so that it does not hold them back
+    const int compile_total = static_cast<int>(missing.size());
+    int compiled = 0;
+    report(Stage::Compiling, 0, compile_total);
+
+    for (auto &pending : pending_shaders) {
+        if (pending.type == GL_FRAGMENT_SHADER)
+            renderer.fragment_shader_cache.emplace(pending.hash, pending.obj);
+        else
+            renderer.vertex_shader_cache.emplace(pending.hash, pending.obj);
+    }
+
+    // Kick off all program links before querying link status
+    struct PendingLink {
+        ShadersHash hash;
+        SharedGLObject program;
+        SharedGLObject frag;
+        SharedGLObject vert;
+    };
+    std::vector<PendingLink> pending_links;
+    pending_links.reserve(missing.size());
+    // AMD does the work of the link in glLinkProgram itself: the links issued so far are counted as
+    // each new one is issued, otherwise the count would only move once they all are.
+    // Without parallel compilation, each link is waited for before the next one is issued.
+    std::vector<bool> link_finished;
+    link_finished.reserve(missing.size());
+    size_t links_finished = 0;
+    const auto poll_links = [&]() {
+        size_t newly = 0;
+        for (size_t i = 0; i < pending_links.size(); i++) {
+            if (link_finished[i])
+                continue;
+            GLint completed = GL_TRUE;
+            // the link status waits for the link to finish
+            if (renderer.support_parallel_shader_compile)
+                glGetProgramiv(pending_links[i].program->get(), GL_COMPLETION_STATUS_ARB, &completed);
+            else
+                glGetProgramiv(pending_links[i].program->get(), GL_LINK_STATUS, &completed);
+            if (renderer.support_parallel_shader_compile && completed == GL_FALSE)
+                continue;
+            link_finished[i] = true;
+            newly++;
+        }
+        links_finished += newly;
+        compiled += static_cast<int>(newly);
+        report(Stage::Compiling, compiled, compile_total);
+        return newly;
+    };
+
+    for (const ShadersHash &hash : missing) {
+        if (renderer.precompile_aborted())
+            return;
+
+        const ProgramHashes program_hashes = get_program_hashes(hash);
+        // built from GLSL when they are first drawn, see compile_program
+        if (renderer.spirv_glsl_fallback_shaders.contains(std::get<0>(program_hashes)) || renderer.spirv_glsl_fallback_shaders.contains(std::get<1>(program_hashes))) {
+            report(Stage::Compiling, ++compiled, compile_total);
+            continue;
+        }
+        const auto frag_it = renderer.fragment_shader_cache.find(std::get<0>(program_hashes));
+        const auto vert_it = renderer.vertex_shader_cache.find(std::get<1>(program_hashes));
+        if (frag_it == renderer.fragment_shader_cache.end() || vert_it == renderer.vertex_shader_cache.end()) {
+            report(Stage::Compiling, ++compiled, compile_total);
+            continue;
+        }
+
+        SharedGLObject program = std::make_shared<GLObject>();
+        if (!program->init(glCreateProgram(), glDeleteProgram)) {
+            report(Stage::Compiling, ++compiled, compile_total);
+            continue;
+        }
+
+        glAttachShader(program->get(), frag_it->second->get());
+        glAttachShader(program->get(), vert_it->second->get());
+        glLinkProgram(program->get());
+        pending_links.push_back({ hash, std::move(program), frag_it->second, vert_it->second });
+        link_finished.push_back(false);
+        poll_links();
+    }
+
+    while (links_finished < pending_links.size()) {
+        if (renderer.precompile_aborted())
+            return;
+        if (poll_links() == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    for (auto &pending : pending_links) {
+        if (renderer.precompile_aborted())
+            return;
+
+        GLint is_linked = GL_FALSE;
+        glGetProgramiv(pending.program->get(), GL_LINK_STATUS, &is_linked);
+        if (is_linked != GL_FALSE) {
+            glDetachShader(pending.program->get(), pending.frag->get());
+            glDetachShader(pending.program->get(), pending.vert->get());
+            renderer.program_cache[get_program_hashes(pending.hash)] = { std::move(pending.program), ProgramStatus::Ready };
+            renderer.programs_count_pre_compiled++;
+        } else {
+            GLint log_length = 0;
+            glGetProgramiv(pending.program->get(), GL_INFO_LOG_LENGTH, &log_length);
+            if (log_length > 1) {
+                std::vector<GLchar> log(log_length);
+                glGetProgramInfoLog(pending.program->get(), log_length, nullptr, log.data());
+                LOG_ERROR("{}\n", log.data());
+            }
+        }
+    }
+
+    // drop the shaders that failed, they are compiled again when drawn
+    for (auto &pending : pending_shaders) {
+        GLint is_compiled = GL_FALSE;
+        glGetShaderiv(pending.obj->get(), GL_COMPILE_STATUS, &is_compiled);
+        if (is_compiled)
+            continue;
+        GLint log_length = 0;
+        glGetShaderiv(pending.obj->get(), GL_INFO_LOG_LENGTH, &log_length);
+        if (log_length > 1) {
+            std::vector<GLchar> log(log_length);
+            glGetShaderInfoLog(pending.obj->get(), log_length, nullptr, log.data());
+            LOG_ERROR("{}", log.data());
+        }
+        ShaderCache &cache = pending.type == GL_FRAGMENT_SHADER ? renderer.fragment_shader_cache : renderer.vertex_shader_cache;
+        cache.erase(pending.hash);
+    }
+    report(Stage::Compiling, compile_total, compile_total);
 }
 
 static SharedGLObject get_or_compile_shader(const SceGxmProgram *program, const FeatureState &features, const Sha256Hash &hash,
@@ -572,9 +814,7 @@ static SharedGLObject get_or_compile_shader(const SceGxmProgram *program, const 
         if (features.spirv_shader && spirv) {
             obj = compile_spirv(type, load_spirv_shader(*program, hash, features, false, hints, maskupdate, shader_cache_path, shader_log_path, shader_version + "spv", shader_cache, shader_debug_dump), defer_check);
         } else {
-            const std::string source = load_glsl_shader(*program, hash, features, hints, maskupdate,
-                shader_cache_path, shader_log_path, shader_version, shader_cache, shader_debug_dump);
-            obj = compile_glsl(type, source, defer_check);
+            obj = compile_glsl(type, load_glsl_shader(*program, hash, features, hints, maskupdate, shader_cache_path, shader_log_path, shader_version, shader_cache, shader_debug_dump), defer_check);
         }
 
         cache.emplace(hash, obj);
@@ -627,19 +867,24 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
     const SceGxmVertexProgram &vertex_program_gxm = *state.vertex_program.get(mem);
     const SceGxmFragmentProgram &fragment_program_gxm = *state.fragment_program.get(mem);
 
-    const GLFragmentProgram &fragment_program = *reinterpret_cast<GLFragmentProgram *>(
-        fragment_program_gxm.renderer_data.get());
+    const bool glsl_fallback = use_spirv && renderer.spirv_amd_glsl_fallback
+        && (needs_fallback_glsl_on_amd(*fragment_program_gxm.program.get(mem), features) || needs_fallback_glsl_on_amd(*vertex_program_gxm.program.get(mem), features));
+    const bool program_spirv = use_spirv && !glsl_fallback;
 
-    const GLVertexProgram &vertex_program = *reinterpret_cast<GLVertexProgram *>(
-        vertex_program_gxm.renderer_data.get());
-
-    const ProgramHashes hashes(fragment_program.hash, vertex_program.hash);
+    Sha256Hash fragment_hash = get_depth_variant_hash(state.fragment_program_hash, context.shader_hints.gl_depth_replacement);
+    Sha256Hash vertex_hash = get_depth_variant_hash(state.vertex_program_hash, context.shader_hints.gl_depth_replacement);
+    if (glsl_fallback) {
+        fragment_hash = get_glsl_fallback_hash(fragment_hash);
+        vertex_hash = get_glsl_fallback_hash(vertex_hash);
+    }
+    const ProgramHashes hashes(fragment_hash, vertex_hash);
+    // the manifest is shared with the vulkan renderer, so the depth variant is a flag there
+    const ShadersHash manifest_entry{ state.fragment_program_hash, state.vertex_program_hash,
+        context.shader_hints.gl_depth_replacement ? ShadersHash::GL_DEPTH_REPLACEMENT : 0u };
 
     // Draws with effects that cannot be dropped wait for their program instead of being skipped while
-    // it compiles: mask updates, stores to guest memory, passes that only write depth or stencil and
-    // draws counting samples for a visibility query
-    const bool synchronous = maskupdate || may_store_to_memory(state, mem) || (state.skip_color_output && may_write_depth_stencil(state))
-        || context.visibility_queries.counting();
+    // it compiles: mask updates, stores to guest memory and passes that only write depth or stencil
+    const bool synchronous = maskupdate || may_store_to_memory(state, mem) || (state.skip_color_output && may_write_depth_stencil(state));
     if (synchronous)
         wait_for_program(renderer, hashes);
 
@@ -654,15 +899,16 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
 
     // No... It doesn't exist. Now we try to find each object. If it doesn't exist then we can kind
     // of compile it again.
-#ifdef __SWITCH__
-    // A program built mid-game stalls this thread; how long, for the log.
-    const auto build_start = std::chrono::steady_clock::now();
-#endif
 
     // update the hints
     context.shader_hints.color_format = state.color_surface.colorFormat;
-    context.shader_hints.output_register_format = fragment_program.output_register_format;
+    context.shader_hints.output_register_format = fragment_program_gxm.renderer_data->output_register_format;
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
+
+    // the fragment shaders skip the per-pixel tests that may discard until the game needs them
+    FeatureState fragment_features = features;
+    fragment_features.use_mask_bit = features.use_mask_bit && renderer.mask_used;
+    fragment_features.discard_disabled_side = renderer.side_disable_used;
 
     const bool use_async = renderer.use_async_compilation && !synchronous;
     const bool defer_check = renderer.defer_gl_status_checks && !synchronous;
@@ -675,10 +921,10 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
         bool frag_translating = false;
         bool vert_translating = false;
 
-        auto frag_source = get_translated_source(renderer, fragment_program_gxm.program.get(mem),
-            fragment_program.hash, GL_FRAGMENT_SHADER, context.shader_hints, shader_cache, use_spirv, maskupdate, frag_translating);
-        auto vert_source = get_translated_source(renderer, vertex_program_gxm.program.get(mem),
-            vertex_program.hash, GL_VERTEX_SHADER, context.shader_hints, shader_cache, use_spirv, false, vert_translating);
+        auto frag_source = get_translated_source(renderer, fragment_program_gxm.program.get(mem), fragment_features, renderer.shader_version,
+            fragment_hash, GL_FRAGMENT_SHADER, context.shader_hints, shader_cache, program_spirv, maskupdate, frag_translating);
+        auto vert_source = get_translated_source(renderer, vertex_program_gxm.program.get(mem), features, renderer.shader_version,
+            vertex_hash, GL_VERTEX_SHADER, context.shader_hints, shader_cache, program_spirv, false, vert_translating);
 
         if (frag_translating || vert_translating) {
             if (is_compiling)
@@ -691,16 +937,12 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
             return SharedGLObject();
         }
 
-        const auto shader_cache_hash_index = get_shaders_hash_index(renderer.shaders_cache_hashs, fragment_program.hash, vertex_program.hash);
-        if (shader_cache_hash_index == renderer.shaders_cache_hashs.end()) {
-            renderer.shaders_cache_hashs.push_back({ fragment_program.hash, vertex_program.hash });
-            save_shaders_cache_hashs(renderer, renderer.shaders_cache_hashs);
-        }
+        add_to_manifest(renderer, manifest_entry);
 
         const uint64_t id = renderer.next_worker_job++;
-        renderer.worker_programs[id] = { hashes, frag_source, vert_source, use_spirv };
+        renderer.worker_programs[id] = { hashes, frag_source, vert_source, program_spirv };
         renderer.program_cache[hashes] = { SharedGLObject(), ProgramStatus::Compiling };
-        compile_worker->submit({ id, std::move(frag_source), std::move(vert_source), use_spirv });
+        compile_worker->submit({ id, std::move(frag_source), std::move(vert_source), program_spirv });
 
         if (is_compiling)
             *is_compiling = true;
@@ -713,13 +955,13 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
         bool frag_translating = false;
         bool vert_translating = false;
 
-        fragment_shader = get_or_translate_shader(renderer, fragment_program_gxm.program.get(mem),
-            fragment_program.hash, renderer.fragment_shader_cache, GL_FRAGMENT_SHADER, context.shader_hints,
-            shader_cache, spirv, maskupdate, frag_translating);
+        fragment_shader = get_or_translate_shader(renderer, fragment_program_gxm.program.get(mem), fragment_features, renderer.shader_version,
+            fragment_hash, renderer.fragment_shader_cache, GL_FRAGMENT_SHADER, context.shader_hints,
+            shader_cache, program_spirv, maskupdate, frag_translating);
 
-        vertex_shader = get_or_translate_shader(renderer, vertex_program_gxm.program.get(mem),
-            vertex_program.hash, renderer.vertex_shader_cache, GL_VERTEX_SHADER, context.shader_hints,
-            shader_cache, spirv, false, vert_translating);
+        vertex_shader = get_or_translate_shader(renderer, vertex_program_gxm.program.get(mem), features, renderer.shader_version,
+            vertex_hash, renderer.vertex_shader_cache, GL_VERTEX_SHADER, context.shader_hints,
+            shader_cache, program_spirv, false, vert_translating);
 
         if (frag_translating || vert_translating) {
             // Deliberately not cached as Compiling: the next draw has to run the lookup above
@@ -730,34 +972,30 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
             return SharedGLObject();
         }
     } else {
-        wait_for_translation(renderer, fragment_program.hash, use_spirv);
-        wait_for_translation(renderer, vertex_program.hash, use_spirv);
+        wait_for_translation(renderer, fragment_hash, program_spirv);
+        wait_for_translation(renderer, vertex_hash, program_spirv);
 
-        fragment_shader = get_or_compile_shader(fragment_program_gxm.program.get(mem), features, fragment_program.hash, renderer.fragment_shader_cache,
-            GL_FRAGMENT_SHADER, context.shader_hints, shader_cache, spirv, maskupdate, renderer.shaders_path, renderer.shaders_log_path, renderer.shader_version, renderer.shader_debug_dump, renderer.shaders_count_compiled, defer_check);
+        fragment_shader = get_or_compile_shader(fragment_program_gxm.program.get(mem), fragment_features, fragment_hash, renderer.fragment_shader_cache,
+            GL_FRAGMENT_SHADER, context.shader_hints, shader_cache, program_spirv, maskupdate, renderer.shaders_path, renderer.shaders_log_path, renderer.shader_version, renderer.shader_debug_dump, renderer.shaders_count_compiled, defer_check);
 
-        vertex_shader = get_or_compile_shader(vertex_program_gxm.program.get(mem), features, vertex_program.hash, renderer.vertex_shader_cache,
-            GL_VERTEX_SHADER, context.shader_hints, shader_cache, spirv, false, renderer.shaders_path, renderer.shaders_log_path, renderer.shader_version, renderer.shader_debug_dump, renderer.shaders_count_compiled, defer_check);
+        vertex_shader = get_or_compile_shader(vertex_program_gxm.program.get(mem), features, vertex_hash, renderer.vertex_shader_cache,
+            GL_VERTEX_SHADER, context.shader_hints, shader_cache, program_spirv, false, renderer.shaders_path, renderer.shaders_log_path, renderer.shader_version, renderer.shader_debug_dump, renderer.shaders_count_compiled, defer_check);
     }
 
     if (!fragment_shader) {
-        LOG_CRITICAL("Error in get/compile fragment vertex shader:\n{}", hex_string(fragment_program.hash));
+        LOG_CRITICAL("Error in get/compile fragment vertex shader:\n{}", hex_string(fragment_hash));
         renderer.program_cache[hashes] = { SharedGLObject(), ProgramStatus::Failed };
         return SharedGLObject();
     }
 
     if (!vertex_shader) {
-        LOG_CRITICAL("Error in get/compiled vertex shader:\n{}", hex_string(vertex_program.hash));
+        LOG_CRITICAL("Error in get/compiled vertex shader:\n{}", hex_string(vertex_hash));
         renderer.program_cache[hashes] = { SharedGLObject(), ProgramStatus::Failed };
         return SharedGLObject();
     }
 
     // Save shader cache haches
-    const auto shader_cache_hash_index = get_shaders_hash_index(renderer.shaders_cache_hashs, fragment_program.hash, vertex_program.hash);
-    if (shader_cache_hash_index == renderer.shaders_cache_hashs.end()) {
-        renderer.shaders_cache_hashs.push_back({ fragment_program.hash, vertex_program.hash });
-        save_shaders_cache_hashs(renderer, renderer.shaders_cache_hashs);
-    }
+    add_to_manifest(renderer, manifest_entry);
 
     if (!defer_check) {
         // Without GL_ARB_parallel_shader_compile there is no way to poll the link, so it has

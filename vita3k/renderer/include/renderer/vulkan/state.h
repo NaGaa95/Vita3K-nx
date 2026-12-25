@@ -132,7 +132,7 @@ struct VKState : public renderer::State {
     std::array<FrameObject, MAX_FRAMES_RENDERING> frames;
     // shared by all the contexts, like the frame objects
     uint64_t frame_timestamp = 1;
-    // start at 1 because last_frame_waited is set to 0
+    // frame_timestamp % MAX_FRAMES_RENDERING
     int current_frame_idx = 1;
 
     // vector of descriptor pools used for the frame descriptor, they are not really used anywhere
@@ -148,20 +148,15 @@ struct VKState : public renderer::State {
     // modify the behavior of trapping on vertex buffers if there are shader stores
     bool has_shader_store = false;
 
-    // queue where we put requests that need to wait for the GPU
-    Queue<WaitThreadRequest> request_queue;
-    // only used if memory mapping is enabled, one thread for all the contexts as they share the queue
-    std::thread gpu_request_wait_thread;
-    std::mutex new_frame_mutex;
-    std::condition_variable new_frame_condv;
-    uint64_t last_frame_waited = 0;
-
     vkutil::Image default_image;
     vkutil::Image default_raw_image;
+    // bound in place of the mask of the render targets which have none
+    vkutil::Image default_mask;
     vkutil::Buffer default_buffer;
 
     bool support_fsr = false;
     bool support_float16 = false;
+    bool support_unclamped_depth = false;
     bool support_pipeline_creation_cache_control = false;
     // Pipeline creation tells whether its pipeline cache had the pipeline (counted as compiled only when not).
     bool support_pipeline_creation_feedback = false;
@@ -188,8 +183,6 @@ struct VKState : public renderer::State {
     vk::Result submit_and_present_general(const vk::SubmitInfo &submit_info,
         vk::Fence fence, const vk::PresentInfoKHR &present_info, const vk::PresentInfoKHR *extra_present = nullptr);
     void wait_device_idle();
-    // wait until the wait thread has handled everything queued so far
-    void drain_request_queue(bool wait_for_gpu);
     OneTimeCommand create_one_time_command();
     void submit_one_time_command(OneTimeCommand command,
         const char *stage = "one-time command submission");
@@ -198,7 +191,18 @@ struct VKState : public renderer::State {
     bool create(std::unique_ptr<renderer::State> &state, const Config &config);
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
     void cleanup() override;
-    void wait_thread_function(const MemState &mem);
+    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
+    bool wait_fence(uint64_t fence, bool wait) override;
+    void store_transfer_source(MemState &mem, Address address, uint32_t size) override {
+        surface_cache.store_transfer_source(address, size);
+    }
+    void note_transfer_write(Address address) override {
+        surface_cache.note_cpu_write(address);
+    }
+    // Queue what brings a finished copy of the GPU to guest memory
+    void push_buffer_sync(const BufferSyncRequest &request);
+    HostWork post_surface_sync_work(ColorSurfaceCacheInfo &surface);
+    void run_buffer_sync(const BufferSyncRequest &request);
 
     TextureCache *get_texture_cache() override {
         return &texture_cache;
@@ -229,14 +233,10 @@ struct VKState : public renderer::State {
     std::tuple<vk::Buffer, uint32_t> get_matching_mapping(const Ptr<void> address);
     // return the GPU buffer device address and valid relative byte range
     std::tuple<vk::DeviceAddress, int32_t, int32_t> get_matching_device_address(const Address address);
-#ifdef __ANDROID__
-    bool support_custom_drivers() override;
-    void set_turbo_mode(bool set) override;
-#endif
     std::string_view get_gpu_name() override;
     uint32_t get_gpu_version() override;
 
-    void precompile_shader(const ShadersHash &hash) override;
+    void precompile_shader(const ShadersHash &hash, const Config &cfg) override;
     bool prepare_shader(const SceGxmProgram &program) override {
         return pipeline_cache.prepare_shader(program);
     }

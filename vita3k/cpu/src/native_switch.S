@@ -260,9 +260,12 @@ native_import_\name\()_end:
     bx      lr
     native_import_end sceGxmTextureGetData
 
+    // Vita3K checks the alignments below 16, which depend on the format
     native_import sceGxmTextureSetData
     cmp     r0, #0
     beq     1f
+    tst     r1, #15
+    bne     1f
     ldr     r3, [r0, #8]
     and     r3, r3, #3
     bic     r2, r1, #3
@@ -485,6 +488,7 @@ native_import_\name\()_end:
 
     native_import sceGxmTextureSetPalette
     cmp     r0, #0
+    cmpne   r1, #0
     beq     1f
     tst     r1, #0x3F
     bne     1f
@@ -722,6 +726,7 @@ native_import_\name\()_end:
     // Checked in SceGxm.cpp
     .equ CONTEXT_PRECOMPUTED_VERTEX_STATE, 976
     .equ CONTEXT_PRECOMPUTED_FRAGMENT_STATE, 980
+    .equ PRECOMPUTED_STATE_BUFFER_COUNT, 10
     .equ PRECOMPUTED_VERTEX_STATE_UNIFORM_BUFFERS, 12
 
     native_import sceGxmSetPrecomputedVertexState
@@ -739,6 +744,28 @@ native_import_\name\()_end:
     ldr     r0, [r0]
     bx      lr
     native_import_end sceGxmPrecomputedVertexStateGetDefaultUniformBuffer
+
+    // (precomputedState, bufferIndex, bufferData) -> 0 on valid args;
+    // falls through to HLE for null pointers or out-of-range bufferIndex.
+    native_import sceGxmPrecomputedStateSetUniformBuffer
+    cmp     r0, #0
+    cmpne   r2, #0
+    beq     1f
+    cmp     r1, #14                      // SCE_GXM_MAX_UNIFORM_BUFFERS
+    bhs     1f
+    ldrh    r3, [r0, #PRECOMPUTED_STATE_BUFFER_COUNT]
+    add     r12, r1, #1                  // bufferIndex + SCE_GXM_UNIFORM_BUFFER_OFFSET
+    cmp     r12, r3
+    bhs     2f                           // >= buffer_count: no-op, return 0
+    ldr     r3, [r0, #PRECOMPUTED_VERTEX_STATE_UNIFORM_BUFFERS]
+    cmp     r3, #0
+    beq     1f
+    str     r2, [r3, r12, lsl #2]
+2:
+    mov     r0, #0
+    bx      lr
+1:
+    native_import_end sceGxmPrecomputedStateSetUniformBuffer
 
     // The state of a context: only a change goes on into Vita3K, which then
     // tells the renderer
@@ -758,8 +785,8 @@ native_import_\name\()_end:
     .equ CONTEXT_FRONT_DEPTH_BIAS, 440
     .equ CONTEXT_BACK_DEPTH_BIAS, 448
     .equ CONTEXT_TEXTURES, 456
-    .equ CONTEXT_VERTEX_TEXTURES_DIRTY, 1104
-    .equ CONTEXT_FRAGMENT_TEXTURES_DIRTY, 1108
+    .equ CONTEXT_VERTEX_TEXTURES_DIRTY, 1112
+    .equ CONTEXT_FRAGMENT_TEXTURES_DIRTY, 1116
     .equ STENCIL_FUNC, 0
     .equ STENCIL_FAIL, 4
     .equ STENCIL_DEPTH_FAIL, 8

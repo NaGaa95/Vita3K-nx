@@ -90,5 +90,5 @@ Ptr<void> get_client_vtable(KernelState &kernel, MemState &mem);
 // runs; 0 for any other name.
 SceUID builtin_kernel_module_uid(const char *module_name);
 
-// The shell keeps these fonts in shared blocks that libpvf and WebKit open by name before an app starts.
-void create_system_font_blocks(EmuEnvState &emuenv);
+// Sets the app's Game part size and makes the system font blocks
+void init_app_memory(EmuEnvState &emuenv);

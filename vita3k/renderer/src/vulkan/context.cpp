@@ -30,7 +30,6 @@
 #ifdef __SWITCH__
 extern "C" void armDCacheFlush(void *addr, size_t size);
 #endif
-#include <util/overloaded.h>
 #include <util/switch_thread.h>
 
 #include <algorithm>
@@ -111,188 +110,101 @@ static void read_gpu_timers(VKContext &context, uint32_t slot) {
 }
 #endif
 
-void VKState::wait_thread_function(const MemState &mem) {
-    switch_pin_to_hardware_priority("Vulkan wait thread", 45);
-
-    // try to wait for multiple fences at the same time if possible
-    std::vector<vk::Fence> fences;
-
-    auto wait_for_fences = [&]() {
-        while (!fences.empty()) {
-            if (device_lost.load(std::memory_order_acquire)) {
-                fences.clear();
-                return;
-            }
-            // timeout so we can check for shutdown
-            vk::Result result;
-            try {
-                result = device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
-            } catch (const vk::SystemError &) {
-                result = vk::Result::eErrorDeviceLost;
-            }
-            if (result == vk::Result::eSuccess) {
-                // don't reset them
-                fences.clear();
-                return;
-            }
-            if (result == vk::Result::eTimeout) {
-                if (request_queue.is_aborted()) {
-                    fences.clear();
-                    return;
-                }
-                continue;
-            }
-            // Device lost: no fence will ever signal again. Keep this thread
-            // alive so queued requests still complete and unblock the guest;
-            // the frontend closes the session once it sees the flag.
-            LOG_CRITICAL("Vulkan wait thread: the device was lost.");
-            device_lost.store(true, std::memory_order_release);
-            fences.clear();
-            return;
-        }
-    };
-
-    while (true) {
-        auto wait_request = request_queue.pop();
-
-        if (!wait_request)
-            break;
-
-        std::visit(overloaded{
-                       [&](FenceWaitRequest &request) {
-                           fences.push_back(request.fence);
-                       },
-                       [&](NotificationRequest &request) {
-                           if (request.notifications[0].address || request.notifications[1].address) {
-                               wait_for_fences();
-
-                               // same as in handle_sync_surface_data
-                               std::unique_lock<std::mutex> lock(notification_mutex);
-
-                               if (request.notifications[0].address)
-                                   *request.notifications[0].address.get(mem) = request.notifications[0].value;
-                               if (request.notifications[1].address)
-                                   *request.notifications[1].address.get(mem) = request.notifications[1].value;
-
-                               // unlocking before a notify should be faster
-                               lock.unlock();
-                               notification_ready.notify_all();
-                               renderer::signal_gpu_event();
-                               switch_trace(SwitchTrace::Notify);
-                           }
-                       },
-                       [&](FrameDoneRequest &request) {
-                           wait_for_fences();
-
-                           // don't reset them, the reset will be done in the new_frame function
-                           // and these fences can still be waited for during texture uploading
-                           std::unique_lock<std::mutex> lock(new_frame_mutex);
-                           last_frame_waited = request.frame_timestamp;
-                           lock.unlock();
-                           new_frame_condv.notify_one();
-                           switch_trace(SwitchTrace::FrameDone, static_cast<uint32_t>(request.frame_timestamp));
-                       },
-                       [&](BufferSyncRequest &request) {
-                           wait_for_fences();
-                           const auto span = request.rows.count ? request.rows.span_size() : std::optional<uint32_t>(request.size);
-                           if (!span || *span != request.size || !is_valid_addr_range_size(mem, request.location, request.size)) {
-                               LOG_ERROR("Invalid surface readback range");
-                               return;
-                           }
-                           // the mapping itself stays until this queue was drained
-                           std::unique_lock<std::mutex> mappings_lock(mapped_memories_mutex);
-                           const auto mem_it = mapped_memories.lower_bound(request.location);
-                           const bool is_mapped = mem_it != mapped_memories.end();
-                           mappings_lock.unlock();
-                           if (!is_mapped || !renderer::texture::readback_range_fits(mem_it->first, mem_it->second.size, request.location, request.size)) {
-                               LOG_ERROR("Surface readback range is not fully mapped");
-                               return;
-                           }
-#ifdef __SWITCH__
-                           if (std::holds_alternative<ExternalBuffer>(mem_it->second.buffer_impl)) {
-                               // The GPU wrote guest memory directly; drop
-                               // the stale CPU cache lines.
-                               armDCacheFlush(Ptr<void>(request.location).get(mem), request.size);
-                               surface_cache.record_buffer_sync_hash(mem, request);
-                               return;
-                           }
-#endif
-                           auto *mapped_buffer = std::get_if<vkutil::Buffer>(&mem_it->second.buffer_impl);
-                           const uint64_t buffer_offset = uint64_t(mem_it->second.buffer_offset) + request.location - mem_it->first;
-                           if (!mapped_buffer || !mapped_buffer->mapped_data
-                               || !renderer::texture::readback_range_fits(0, mapped_buffer->size, buffer_offset, request.size)) {
-                               LOG_ERROR("Surface readback exceeds its host buffer");
-                               return;
-                           }
-                           switch_trace(SwitchTrace::BufferSyncBegin, request.size / 1024);
-                           mapped_buffer->invalidate(buffer_offset, request.size);
-                           const auto *src = static_cast<const uint8_t *>(mapped_buffer->mapped_data) + buffer_offset;
-#ifdef __SWITCH__
-                           surface_cache.perform_buffer_surface_sync(mem, request, src);
-                           switch_trace(SwitchTrace::BufferSyncEnd);
-#else
-                           auto *dst = Ptr<uint8_t>(request.location).get(mem);
-                           if (request.rows.count)
-                               renderer::texture::copy_readback_rows({ dst, request.size }, { src, request.size }, request.rows);
-                           else
-                               memcpy(dst, src, request.size);
-#endif
-                       },
-                       [&](PostSurfaceSyncRequest &request) {
-                           wait_for_fences();
-
-                           switch_trace(SwitchTrace::PostSyncBegin, request.rect.extent.width * request.rect.extent.height);
-                           surface_cache.perform_post_surface_sync(mem, request);
-                           switch_trace(SwitchTrace::PostSyncEnd);
-                       },
-                       [&](SyncSignalRequest &request) {
-                           wait_for_fences();
-
-                           renderer::subject_done(request.sync, request.timestamp);
-                           switch_trace(SwitchTrace::SyncSignal, request.timestamp);
-                       },
-                       [&](CallbackRequest &request) {
-                           if (request.wait_for_gpu)
-                               wait_for_fences();
-                           if (request.callback) {
-                               (*request.callback)();
-                               delete request.callback;
-                           }
-                       },
-                       [&](DisplayFrameDoneRequest &request) {
-                           wait_for_fences();
-                           mark_display_frame_done(request.frame_id);
-                       } },
-            *wait_request);
-    }
+void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+    VKContext &context = static_cast<VKContext &>(scene_context);
+    if (context.is_recording)
+        context.stop_recording();
 }
 
-static void clear_mask(vk::CommandBuffer cmd_buffer, VKRenderTarget &rt, const float value) {
-    const bool initialized = rt.mask.layout != vkutil::ImageLayout::Undefined;
-    vk::ImageMemoryBarrier mask_barrier{
-        .srcAccessMask = initialized ? vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead : vk::AccessFlags(),
-        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-        .oldLayout = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eTransferDstOptimal,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = rt.mask.image,
-        .subresourceRange = vkutil::color_subresource_range
-    };
-    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
-        vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, mask_barrier);
-    const vk::ClearColorValue mask_clear{
-        .float32 = std::array<float, 4>{ value, value, value, value }
-    };
-    cmd_buffer.clearColorImage(rt.mask.image, vk::ImageLayout::eTransferDstOptimal, mask_clear, vkutil::color_subresource_range);
-    mask_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-    mask_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
-    mask_barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
-    mask_barrier.newLayout = vk::ImageLayout::eGeneral;
-    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-        vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {}, mask_barrier);
-    rt.mask.layout = vkutil::ImageLayout::StorageImage;
-    rt.mask_clear_pending = false;
+bool VKState::wait_fence(uint64_t fence, bool wait) {
+    // Device lost: no fence will ever signal again. The queued work still runs and unblocks the guest,
+    // the frontend closes the session once it sees the flag.
+    if (device_lost.load(std::memory_order_acquire))
+        return true;
+
+    // the fence is not reset here, it can still be waited for until new_frame() resets it
+    const vk::Fence vk_fence(reinterpret_cast<VkFence>(fence));
+    // the wait ends from time to time so that the thread sees a shutdown
+    vk::Result result;
+    try {
+        result = device.waitForFences(vk_fence, VK_TRUE, wait ? 100'000'000ULL : 0);
+    } catch (const vk::SystemError &) {
+        result = vk::Result::eErrorDeviceLost;
+    }
+    if (result == vk::Result::eTimeout)
+        return false;
+    if (result != vk::Result::eSuccess) {
+        LOG_CRITICAL("The Vulkan device was lost.");
+        device_lost.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
+// Brings what the GPU wrote to its copy of the memory to the guest
+void VKState::run_buffer_sync(const BufferSyncRequest &request) {
+    const auto span = request.rows.count ? request.rows.span_size() : std::optional<uint32_t>(request.size);
+    if (!span || *span != request.size || !is_valid_addr_range_size(*mem, request.location, request.size)) {
+        LOG_ERROR("Invalid surface readback range");
+        return;
+    }
+    // the mapping itself stays until the queue was finished
+    std::unique_lock<std::mutex> mappings_lock(mapped_memories_mutex);
+    const auto mem_it = mapped_memories.lower_bound(request.location);
+    const bool is_mapped = mem_it != mapped_memories.end();
+    mappings_lock.unlock();
+    if (!is_mapped || !renderer::texture::readback_range_fits(mem_it->first, mem_it->second.size, request.location, request.size)) {
+        LOG_ERROR("Surface readback range is not fully mapped");
+        return;
+    }
+#ifdef __SWITCH__
+    if (std::holds_alternative<ExternalBuffer>(mem_it->second.buffer_impl)) {
+        // The GPU wrote guest memory directly; drop
+        // the stale CPU cache lines.
+        armDCacheFlush(Ptr<void>(request.location).get(*mem), request.size);
+        surface_cache.record_buffer_sync_hash(*mem, request);
+        return;
+    }
+#endif
+    auto *mapped_buffer = std::get_if<vkutil::Buffer>(&mem_it->second.buffer_impl);
+    const uint64_t buffer_offset = uint64_t(mem_it->second.buffer_offset) + request.location - mem_it->first;
+    if (!mapped_buffer || !mapped_buffer->mapped_data
+        || !renderer::texture::readback_range_fits(0, mapped_buffer->size, buffer_offset, request.size)) {
+        LOG_ERROR("Surface readback exceeds its host buffer");
+        return;
+    }
+    switch_trace(SwitchTrace::BufferSyncBegin, request.size / 1024);
+    mapped_buffer->invalidate(buffer_offset, request.size);
+    const auto *src = static_cast<const uint8_t *>(mapped_buffer->mapped_data) + buffer_offset;
+#ifdef __SWITCH__
+    surface_cache.perform_buffer_surface_sync(*mem, request, src);
+    switch_trace(SwitchTrace::BufferSyncEnd);
+#else
+    auto *dst = Ptr<uint8_t>(request.location).get(*mem);
+    if (request.rows.count)
+        renderer::texture::copy_readback_rows({ dst, request.size }, { src, request.size }, request.rows);
+    else
+        memcpy(dst, src, request.size);
+#endif
+}
+
+void VKState::push_buffer_sync(const BufferSyncRequest &request) {
+    // Without a copy to bring over, the GPU writes to guest memory itself. What reads it waits for that all the same.
+    completions.push(HostWork{ [this, request]() {
+                                  if (need_cpu_buffer_sync())
+                                      run_buffer_sync(request);
+                              },
+        request.location, request.location + request.size });
+}
+
+HostWork VKState::post_surface_sync_work(ColorSurfaceCacheInfo &surface) {
+    const PostSurfaceSyncRequest request(surface);
+    const Address begin = surface.data.address();
+    return HostWork{ [this, request]() {
+                        switch_trace(SwitchTrace::PostSyncBegin, request.rect.extent.width * request.rect.extent.height);
+                        surface_cache.perform_post_surface_sync(*mem, request);
+                        switch_trace(SwitchTrace::PostSyncEnd);
+                    },
+        begin, begin + surface.total_bytes };
 }
 
 void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const FeatureState &features) {
@@ -372,17 +284,16 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.start_recording(true);
 
     if (features.use_mask_bit) {
-        rt->mask_may_reject = !context.record.depth_stencil_surface.mask;
-        // a mask of ones is only needed once the scene updates it, which few games do
+        // the mask is only cleared if the scene uses it
+        rt->mask_initial_value = context.record.depth_stencil_surface.mask ? 1.0f : 0.0f;
+        rt->mask_clear_pending = true;
+        rt->mask_may_reject = rt->mask_initial_value == 0.0f;
         if (state.mask_logs.load(std::memory_order_relaxed) < 24) {
             static int scenes_logged = 0;
             if (scenes_logged++ < 6)
                 LOG_INFO("Mask: a scene starts with the mask at {} (depth/stencil surface {}), render target {}x{}", rt->mask_may_reject ? 0 : 1,
                     ds_surface_fin ? "set" : "none", rt->width, rt->height);
         }
-        rt->mask_clear_pending = !rt->mask_may_reject;
-        if (rt->mask_may_reject || rt->mask.layout == vkutil::ImageLayout::Undefined)
-            clear_mask(context.render_cmd, *rt, rt->mask_may_reject ? 0.0f : 1.0f);
     }
 
     bool force_load = context.record.depth_stencil_surface.force_load;
@@ -418,8 +329,7 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
     context.current_framebuffer = framebuffer.standard;
     context.current_shader_interlock_framebuffer = framebuffer.shader_interlock;
     context.current_color_base_image = framebuffer.base_image;
-    context.current_fb_width = framebuffer.width;
-    context.current_fb_height = framebuffer.height;
+    context.current_framebuffer_extent = framebuffer.extent;
     context.current_color_raw_view = framebuffer.raw_image ? framebuffer.raw_image->view : state.default_raw_image.view;
 
     // make sure we are not keeping any texture from the previous pass
@@ -578,9 +488,6 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
     if (!is_recording)
         start_recording();
 
-    if (maskupdate && render_target->mask_clear_pending)
-        clear_mask(render_cmd, *render_target, 1.0f);
-
     vk::ImageAspectFlags macroblock_clear;
     if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock) {
         // Only the first pass may discard the attachment; later new blocks need a local clear.
@@ -614,11 +521,11 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
     }
 
     // Zero width means no framebuffer; it can otherwise be smaller than the target.
-    if (current_fb_width != 0) {
+    if (!maskupdate && current_framebuffer_extent.width != 0) {
         const uint32_t offset_x = static_cast<uint32_t>(curr_renderpass_info.renderArea.offset.x);
         const uint32_t offset_y = static_cast<uint32_t>(curr_renderpass_info.renderArea.offset.y);
-        const uint32_t max_width = current_fb_width - std::min(current_fb_width, offset_x);
-        const uint32_t max_height = current_fb_height - std::min(current_fb_height, offset_y);
+        const uint32_t max_width = current_framebuffer_extent.width - std::min(current_framebuffer_extent.width, offset_x);
+        const uint32_t max_height = current_framebuffer_extent.height - std::min(current_framebuffer_extent.height, offset_y);
         curr_renderpass_info.renderArea.extent.width = std::min(curr_renderpass_info.renderArea.extent.width, max_width);
         curr_renderpass_info.renderArea.extent.height = std::min(curr_renderpass_info.renderArea.extent.height, max_height);
     }
@@ -692,7 +599,7 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
 
     if (state.features.use_mask_bit) {
         vk::DescriptorImageInfo mask_info{
-            .imageView = render_target->mask.view,
+            .imageView = render_target->mask.view ? render_target->mask.view : state.default_mask.view,
             .imageLayout = vk::ImageLayout::eGeneral
         };
         write_descr.dstBinding = 1;
@@ -710,6 +617,35 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
             state.device.updateDescriptorSets(write_descr, {});
         }
     }
+}
+
+void VKContext::clear_mask() {
+    const bool initialized = render_target->mask.layout != vkutil::ImageLayout::Undefined;
+    vk::ImageMemoryBarrier mask_barrier{
+        .srcAccessMask = initialized ? vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eShaderRead : vk::AccessFlags(),
+        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .oldLayout = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = render_target->mask.image,
+        .subresourceRange = vkutil::color_subresource_range
+    };
+    render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+        vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, mask_barrier);
+    const float value = render_target->mask_initial_value;
+    const vk::ClearColorValue mask_clear{
+        .float32 = std::array<float, 4>{ value, value, value, value }
+    };
+    render_cmd.clearColorImage(render_target->mask.image, vk::ImageLayout::eTransferDstOptimal, mask_clear, vkutil::color_subresource_range);
+    mask_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    mask_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
+    mask_barrier.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+    mask_barrier.newLayout = vk::ImageLayout::eGeneral;
+    render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {}, mask_barrier);
+    render_target->mask.layout = vkutil::ImageLayout::StorageImage;
+    render_target->mask_clear_pending = false;
 }
 
 void VKContext::stop_render_pass() {
@@ -920,10 +856,22 @@ void VKContext::resolve_visibility_queries() {
     finish();
 }
 
-void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {
+void VKContext::stop_recording(bool submit) {
     if (!is_recording) {
         LOG_ERROR("Stopping recording while not recording");
         return;
+    }
+
+    // a mask update pass cannot clear the depth stencil
+    if (is_first_scene_draw && initial_depth_stencil_clear && in_maskupdate_pass)
+        stop_render_pass();
+    if (is_first_scene_draw && initial_depth_stencil_clear && !in_renderpass) {
+        // a scene without draws has no macroblock selected, clear the whole target
+        const bool previous_ignore_macroblock = ignore_macroblock;
+        if (last_macroblock_x == static_cast<uint16_t>(~0))
+            ignore_macroblock = true;
+        start_render_pass(false);
+        ignore_macroblock = previous_ignore_macroblock;
     }
 
     if (in_renderpass)
@@ -1000,39 +948,28 @@ void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNot
 #endif
 
     if (state.features.enable_memory_mapping) {
-        // send it to the wait queue
-        state.request_queue.push(FenceWaitRequest{ fence });
+        state.completions.push(GpuWait{ reinterpret_cast<uint64_t>(static_cast<VkFence>(fence)) });
 
-        if (state.need_cpu_buffer_sync()) {
-            // sync all the visibility buffers
-            for (const auto &range : visibility_sync_ranges)
-                state.request_queue.push(range);
+        // the results of the visibility tests
+        for (const auto &range : visibility_sync_ranges)
+            state.push_buffer_sync(range);
 
-            // we must sync the two buffers
-            if (surface_info && surface_info->need_buffer_sync) {
-                if (const auto range = surface_info->get_synced_range())
-                    state.request_queue.push(*range);
-            }
+        // we must sync the two buffers
+        if (surface_info && surface_info->need_buffer_sync) {
+            if (const auto range = surface_info->get_synced_range())
+                state.push_buffer_sync(*range);
         }
 
         // A small-pass write-back (surface-sync-max-pixels) converts its float
         // texels on the CPU after the game is told the scene is done: the game
         // reads that memory now and then, a moment late is fine, and waiting
         // for the conversion cost Sonic & All-Stars Racing Transformed frames.
-        const bool post_sync_after = surface_info && surface_info->need_post_surface_sync && surface_info->sync_rect_only;
-        if (surface_info && surface_info->need_post_surface_sync && !post_sync_after)
-            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
-
-        if (notif1.address || notif2.address) {
-            // notifications last
-            NotificationRequest request = {
-                .notifications = { notif1, notif2 },
-            };
-            state.request_queue.push(request);
+        if (surface_info && surface_info->need_post_surface_sync) {
+            if (surface_info->sync_rect_only)
+                state.late_work.push_back(state.post_surface_sync_work(*surface_info));
+            else
+                state.completions.push(state.post_surface_sync_work(*surface_info));
         }
-
-        if (post_sync_after)
-            state.request_queue.push(PostSurfaceSyncRequest{ *surface_info });
     }
     visibility_sync_ranges.clear();
 }
@@ -1065,8 +1002,7 @@ void VKContext::check_for_macroblock_change(bool is_draw) {
                 // no need to copy the texture after this renderpass
                 stop_render_pass();
             } else {
-                SceGxmNotification empty_notification{};
-                stop_recording(empty_notification, empty_notification, false);
+                stop_recording(false);
                 start_recording();
                 scene_timestamp++;
             }
@@ -1089,8 +1025,7 @@ bool VKContext::wait_oldest_submission() {
     // Waited in slices: a shutdown may leave this work unfinished, as in new_frame.
     vk::Result result = vk::Result::eTimeout;
     while (result == vk::Result::eTimeout) {
-        if (state.render_abort.load(std::memory_order_relaxed) || state.request_queue.is_aborted()
-            || state.device_lost.load(std::memory_order_acquire))
+        if (state.render_abort.load(std::memory_order_relaxed) || state.device_lost.load(std::memory_order_acquire))
             return false;
         result = state.device.waitForFences(oldest.fence, VK_TRUE, 100'000'000ULL);
     }
@@ -1107,9 +1042,7 @@ bool VKContext::wait_oldest_submission() {
 void new_frame(VKContext &context) {
     VKState &state = context.state;
     const auto abort_requested = [&]() {
-        if (!state.render_abort.load(std::memory_order_relaxed)
-            && !state.request_queue.is_aborted()
-            && !state.device_lost.load(std::memory_order_acquire))
+        if (!state.render_abort.load(std::memory_order_relaxed) && !state.device_lost.load(std::memory_order_acquire))
             return false;
         {
             const std::lock_guard<std::mutex> lock(state.command_finish_one_mutex);
@@ -1121,11 +1054,9 @@ void new_frame(VKContext &context) {
     if (abort_requested())
         return;
 
-    if (state.features.enable_memory_mapping) {
-        FrameDoneRequest request = { state.frame_timestamp };
-        state.request_queue.push(request);
+    state.frame().completion_position = state.completions.position();
 
-        state.surface_cache.clear_surfaces_changed();
+    if (state.features.enable_memory_mapping) {
 #ifdef __SWITCH__
         // Switch Double Buffer keeps an entry per index buffer address, and
         // games that draw from rings of index data ask for a new one every
@@ -1202,26 +1133,18 @@ void new_frame(VKContext &context) {
     // wait on all fences still present to make sure
     if (!frame.rendered_fences.empty()) {
         // wait for the fences, then reset them
+        // the completion thread may still use them
+        state.completions.finish(frame.completion_position);
 
-        if (state.features.enable_memory_mapping) {
-            // this will underflow for the first MAX_FRAMES_RENDERING frames
-            // but that's not an issue as frame.rendered_fences will be empty
-            uint64_t previous_frame_timestamp = state.frame_timestamp - MAX_FRAMES_RENDERING;
-
-            // the wait is done by the wait thread
-            std::unique_lock<std::mutex> lock(state.new_frame_mutex);
-            while (!abort_requested() && state.last_frame_waited < previous_frame_timestamp)
-                state.new_frame_condv.wait_for(lock, std::chrono::milliseconds(100));
-        } else {
-            while (!abort_requested()) {
-                const auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, 100'000'000ULL);
-                if (result == vk::Result::eSuccess)
-                    break;
-                if (result == vk::Result::eTimeout)
-                    continue;
-                LOG_ERROR("Could not wait for fences.");
-                context.state.device_lost.store(true, std::memory_order_release);
-            }
+        // it only waits for the fences of the scenes it has work for
+        while (!abort_requested()) {
+            const auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, 100'000'000ULL);
+            if (result == vk::Result::eSuccess)
+                break;
+            if (result == vk::Result::eTimeout)
+                continue;
+            LOG_ERROR("Could not wait for fences.");
+            context.state.device_lost.store(true, std::memory_order_release);
         }
 
         // Shutdown may acknowledge a frame without completing its GPU work.
@@ -1233,7 +1156,7 @@ void new_frame(VKContext &context) {
         for (VKContext *other : state.contexts)
             other->release_completed_submissions(frame.rendered_fences);
 
-        // reset the fences in both case (the wait thread does not do that as they can still be used)
+        // reset the fences in both case (the completion thread does not do that as they can still be used)
         device.resetFences(frame.rendered_fences);
         frame.rendered_fences.clear();
     }
@@ -1269,16 +1192,6 @@ void new_frame(VKContext &context) {
     context.last_frag_texture_count = ~0;
 
     frame.frame_timestamp = state.frame_timestamp;
-}
-
-void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp) {
-    assert(state.features.enable_memory_mapping);
-
-    SyncSignalRequest request{
-        .sync = sync_object,
-        .timestamp = timestamp
-    };
-    state.request_queue.push(request);
 }
 
 } // namespace renderer::vulkan

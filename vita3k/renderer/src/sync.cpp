@@ -92,15 +92,15 @@ COMMAND(handle_signal_sync_object) {
     SceGxmSyncObject *sync = helper.pop<Ptr<SceGxmSyncObject>>().get(mem);
     const uint32_t timestamp = helper.pop<uint32_t>();
 
-    if (features.enable_memory_mapping && config.current_config.high_accuracy) {
-#ifdef __SWITCH__
-        if (renderer.current_backend == Backend::Deko3D) {
-            deko3d::signal_sync_object(dynamic_cast<deko3d::DKState &>(renderer), sync, timestamp);
-            return;
-        }
+    // The guest can destroy the object after its last signal, so that one must not overtake the others.
+    bool in_order = (features.enable_memory_mapping && config.current_config.high_accuracy) || renderer.completions.has_signal(sync);
+#ifndef __SWITCH__
+    // The work that waits for the sync object may read what the queued work writes. The Switch does not wait for it: each
+    // frame would only start once the GPU is done with the last one.
+    in_order = in_order || renderer.completions.overlaps(0, UINT32_MAX);
 #endif
-        assert(renderer.current_backend == renderer::Backend::Vulkan);
-        vulkan::signal_sync_object(dynamic_cast<vulkan::VKState &>(renderer), sync, timestamp);
+    if (in_order) {
+        renderer.completions.push(SyncObjectSignal{ sync, timestamp });
     } else {
         renderer::subject_done(sync, timestamp);
     }
@@ -111,32 +111,34 @@ COMMAND(handle_wait_sync_object) {
     SceGxmSyncObject *sync = helper.pop<Ptr<SceGxmSyncObject>>().get(mem);
     const uint32_t timestamp = helper.pop<uint32_t>();
 
+    // The thread that signals it may wait for a CPU read first
+    const int32_t wait_micros = renderer.completions.has_thread() ? 2000 : 500;
+    while (renderer::wishlist(sync, timestamp, wait_micros) == SyncWaitResult::TimedOut) {
 #ifdef __SWITCH__
-    // Guest threads are suspended while the quick menu is open, so nothing can
-    // signal this object. Give the wait up while paused so the render thread can
-    // draw the menu; the guest resubmits on resume.
-    while (renderer::wishlist(sync, timestamp, 2000) == renderer::SyncWaitResult::TimedOut) {
+        // Guest threads are suspended while the quick menu is open, so nothing can
+        // signal this object. Give the wait up while paused so the render thread can
+        // draw the menu; the guest resubmits on resume.
         if (renderer.paused.load(std::memory_order_relaxed)
             || renderer.render_abort.load(std::memory_order_relaxed))
             break;
-    }
-#else
-    renderer::wishlist(sync, timestamp);
 #endif
+        run_cpu_reads(renderer);
+        renderer.completions.run(renderer, mem, true);
+    }
 }
 
 COMMAND(handle_notification) {
     TRACY_FUNC_COMMANDS(handle_notification);
     SceGxmNotification notif = helper.pop<SceGxmNotification>();
 
-    {
-        std::unique_lock<std::mutex> lock(renderer.notification_mutex);
-        uint32_t *val = notif.address.get(mem);
-        if (val) // Ratchet and clank Trilogy request this
-            *val = notif.value;
+    // Earlier work, such as a transfer that waits for a surface, must not be overtaken. Without any, there is no need to
+    // wait for the scenes the GPU still draws.
+    if (renderer.completions.has_writes() || renderer.completions.has_notification(notif.address.address())) {
+        renderer.completions.push(NotificationSignal{ {}, notif });
+        renderer.completions.run(renderer, mem, false);
+    } else {
+        signal_notifications(renderer, mem, {}, notif);
     }
-    renderer.notification_ready.notify_all();
-    signal_gpu_event();
 }
 
 COMMAND(handle_set_screen_filter) {
@@ -162,24 +164,22 @@ COMMAND(new_frame) {
     TRACY_FUNC_COMMANDS(new_frame);
     renderer::Context *active_context = helper.pop<renderer::Context *>();
     const uint64_t frame_id = helper.pop<uint64_t>();
-    if (renderer.current_backend == Backend::Vulkan) {
-        auto &vk_state = static_cast<vulkan::VKState &>(renderer);
-        if (features.enable_memory_mapping)
-            vk_state.request_queue.push(vulkan::DisplayFrameDoneRequest{ frame_id });
-        else
+    if (renderer.completions.has_thread())
+        renderer.completions.push(HostWork{ [&renderer, frame_id]() {
             renderer.mark_display_frame_done(frame_id);
+            switch_trace(SwitchTrace::FrameDone, static_cast<uint32_t>(frame_id));
+        } });
+    else
+        renderer.mark_display_frame_done(frame_id);
+    if (renderer.current_backend == Backend::Vulkan) {
         if (active_context) {
             vulkan::new_frame(*reinterpret_cast<vulkan::VKContext *>(active_context));
         }
 #ifdef __SWITCH__
     } else if (renderer.current_backend == Backend::Deko3D) {
-        auto &dk_state = static_cast<deko3d::DKState &>(renderer);
-        dk_state.request_queue.push(deko3d::DisplayFrameDoneRequest{ frame_id });
         if (active_context)
             deko3d::new_frame(*static_cast<deko3d::DKContext *>(active_context));
 #endif
-    } else {
-        renderer.mark_display_frame_done(frame_id);
     }
     renderer.mark_consumed_display_frame(frame_id);
 }
@@ -193,13 +193,7 @@ void finish(State &state, Context *context, bool wait_for_gpu) {
     if (state.render_abort.load(std::memory_order_relaxed))
         return;
 
-    // Wait for the VK wait thread to finish processing all pending requests.
-    if (state.current_backend == Backend::Vulkan && state.features.enable_memory_mapping)
-        static_cast<vulkan::VKState &>(state).drain_request_queue(wait_for_gpu);
-#ifdef __SWITCH__
-    if (state.current_backend == Backend::Deko3D)
-        static_cast<deko3d::DKState &>(state).drain_request_queue(wait_for_gpu);
-#endif
+    state.completions.finish();
 }
 
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal) {

@@ -190,6 +190,18 @@ static const GLint *translate_swizzle_4444(SceGxmTextureSwizzle4Mode mode) {
     return swizzle_rgba;
 }
 
+// GL_UNSIGNED_SHORT_5_6_5 reads the first component from the top bits, but it is in the bottom bits of a BGR texel
+static const GLint *translate_swizzle_565(SceGxmTextureSwizzle3Mode mode) {
+    switch (mode) {
+    case SCE_GXM_TEXTURE_SWIZZLE3_BGR:
+        return swizzle_rgb;
+    case SCE_GXM_TEXTURE_SWIZZLE3_RGB:
+        return swizzle_bgr;
+    }
+
+    return swizzle_rgb;
+}
+
 // U1U5U5U5 is uploaded as GL_UNSIGNED_SHORT_5_5_5_1 (red read from bits 11-15, alpha from bit 0).
 // GXM names the fields from the most significant bit: U5U5U5U1_RGBA is R5G5B5A1 and
 // U5U5U5U1_BGRA is B5G5R5A1. The variants keeping their 1-bit field in bit 15 (ABGR, ARGB,
@@ -249,32 +261,6 @@ static const GLint *translate_swizzle(SceGxmTextureSwizzleYUV422Mode mode) {
     }
 
     return swizzle_yuyv_csc0;
-}
-
-GLenum linear_to_srgb(GLenum format) {
-    switch (format) {
-    case GL_RGB:
-    case GL_RGB8:
-        return GL_SRGB8;
-    case GL_RGBA:
-    case GL_RGBA8:
-        return GL_SRGB8_ALPHA8;
-    case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
-        return 0x8C4D; // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
-    case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
-        return 0x8C4E; // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT
-    case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
-        return 0x8C4F; // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT
-    case GL_COMPRESSED_RGBA_BPTC_UNORM:
-        return GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM;
-#define ASTC_FMT(b_x, b_y) \
-    case GL_COMPRESSED_RGBA_ASTC_##b_x##x##b_y: \
-        return GL_COMPRESSED_SRGB8_ALPHA8_ASTC_##b_x##x##b_y;
-#include "../texture/astc_formats.inc"
-#undef ASTC_FMT
-    default:
-        return format;
-    }
 }
 
 GLenum translate_internal_format(SceGxmTextureBaseFormat base_format) {
@@ -658,7 +644,6 @@ const GLint *translate_swizzle(SceGxmTextureFormat fmt) {
         return translate_swizzle(static_cast<SceGxmTextureSwizzle2ModeAlt>(swizzle));
 
     // 3 components.
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
     case SCE_GXM_TEXTURE_BASE_FORMAT_S5S5U6:
     case SCE_GXM_TEXTURE_BASE_FORMAT_X8S8S8U8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
@@ -667,6 +652,9 @@ const GLint *translate_swizzle(SceGxmTextureFormat fmt) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
         return translate_swizzle(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
+
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
+        return translate_swizzle_565(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5:
         return translate_swizzle_1555(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));

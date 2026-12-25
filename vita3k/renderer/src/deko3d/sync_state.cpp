@@ -197,10 +197,9 @@ void flush_dynamic_state(DKContext &context, const bool is_line_draw) {
             // the back state is not used when two sided is disabled
             dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, front.write_mask, front.ref, front.compare_mask);
         } else {
-            // GXM's front state is for clockwise triangles, which are the back faces here
             const GxmStencilStateValues &back = record.back_stencil_state_values;
-            dkCmdBufSetStencil(cmd, DkFace_Back, front.write_mask, front.ref, front.compare_mask);
-            dkCmdBufSetStencil(cmd, DkFace_Front, back.write_mask, back.ref, back.compare_mask);
+            dkCmdBufSetStencil(cmd, DkFace_Front, front.write_mask, front.ref, front.compare_mask);
+            dkCmdBufSetStencil(cmd, DkFace_Back, back.write_mask, back.ref, back.compare_mask);
         }
         context.stencil_dirty = false;
     }

@@ -51,15 +51,14 @@ bool init_switch_session(const fs::path &storage_path, Root &root_paths,
 // again when it maps the next NRO into this process.
 bool switch_restore_loader_heap();
 
-// Current value of the clock behind sceKernelGetProcessTime, in Vita ticks
-// (microseconds). Defined away from the frontend because kernel/state.h declares
-// Mutex and Semaphore, which collide with libnx's.
-uint64_t switch_guest_tick(EmuEnvState &emuenv);
+// Current value of the clock behind sceKernelGetProcessTime, in microseconds.
+uint64_t switch_guest_clock();
 
-// Pushes kernel.start_tick forward so `delta` ticks of wall time do not appear in
+// Pushes kernel.process_start forward so `delta` microseconds of wall time do not appear in
 // sceKernelGetProcessTime. Horizon freezes the whole process on HOME or sleep,
-// which would otherwise reach the guest as one enormous frame delta.
-void switch_advance_guest_start_tick(EmuEnvState &emuenv, uint64_t delta);
+// which would otherwise reach the guest as one enormous frame delta. Defined away from
+// the frontend because kernel/state.h declares Mutex and Semaphore, which collide with libnx's.
+void switch_advance_guest_process_start(EmuEnvState &emuenv, uint64_t delta);
 
 // Routes stderr (Mesa and the NVK shader compiler) into the emulator log.
 void switch_capture_stderr();

@@ -852,7 +852,7 @@ void release_system(State &ngs, MemState &mem, System *system) {
         }
         const Address rack_memspace = rack->memspace.address();
         rack->~Rack();
-        ::free(mem, rack_memspace);
+        deallocate(mem, rack_memspace);
     }
 
     system->racks().clear();
@@ -860,7 +860,7 @@ void release_system(State &ngs, MemState &mem, System *system) {
     system->release_host_state();
     const Address memspace = system->memspace.address();
     system->~System();
-    ::free(mem, memspace);
+    deallocate(mem, memspace);
 }
 
 Ptr<Rack> init_rack(MemState &mem, System *system, const SceNgsRackDescription *description) {
@@ -975,7 +975,7 @@ void release_rack(State &ngs, MemState &mem, System *system, Rack *rack) {
 
     const Address memspace = rack->memspace.address();
     rack->~Rack();
-    ::free(mem, memspace);
+    deallocate(mem, memspace);
 }
 
 Ptr<VoiceDefinition> get_voice_definition(State &ngs, MemState &mem, ngs::BussType type) {

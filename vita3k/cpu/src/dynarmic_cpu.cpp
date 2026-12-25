@@ -213,8 +213,9 @@ public:
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr addr) override {
         if (cpu.log_mem)
             LOG_TRACE("Instruction fetch at address 0x{:X}", addr);
-        // Nothing can run outside of mapped memory. Zeros would run as no-ops up to the next mapped page.
-        if (addr < cpu.mem.host_page_size || !is_valid_addr_range_size(cpu.mem, addr, sizeof(uint32_t)))
+        // Code can't run from a page that isn't mapped, like the null pages or a block that was
+        // freed, and the fetch ends the app
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(uint32_t)))
             return std::nullopt;
         const uint32_t *const code = Ptr<uint32_t>(addr).get(cpu.mem);
         return code ? std::optional<std::uint32_t>(*code) : std::nullopt;
@@ -283,14 +284,13 @@ public:
         static constexpr uint32_t POP_R4_PC = 0xE8BD8010;
         static constexpr size_t BODY_WORDS = 19;
 
-        // Address validation accepts the allocated but inaccessible null page.
-        if (pc < cpu.mem.host_page_size || !is_valid_addr_range_size(cpu.mem, pc, sizeof(uint32_t)))
+        if (!is_valid_addr_len(cpu.mem, pc, sizeof(uint32_t)))
             return MonoLoaderOp::None;
 
         const uint32_t *w = Ptr<uint32_t>(static_cast<Address>(pc)).get(cpu.mem);
         if (w[0] != PUSH_R4_LR)
             return MonoLoaderOp::None;
-        if (!is_valid_addr_range_size(cpu.mem, pc, sizeof(uint32_t) * BODY_WORDS))
+        if (!is_valid_addr_len(cpu.mem, pc, sizeof(uint32_t) * BODY_WORDS))
             return MonoLoaderOp::None;
 
         const bool shape = is_movw(w[1], 0) && is_movt(w[2], 0) && w[3] == LDR_R0_R0
@@ -336,12 +336,9 @@ public:
         }
     }
 
-    // Logs and returns true if guest code may not access the size bytes at addr
-    bool invalid_access(const char *access, Dynarmic::A32::VAddr addr, uint32_t size) {
+    // Logs the access to addr and stops the guest code with a fault
+    void fault(const char *access, Dynarmic::A32::VAddr addr) {
         MemState &mem = cpu.mem;
-        // A page without host backing has a null page-table entry
-        if (addr >= mem.host_page_size && is_valid_addr_range_size(mem, addr, size) && Ptr<uint8_t>(addr).get(mem))
-            return false;
         const uint32_t pc = cpu.get_pc();
         if (LOG_INVALID_ACCESS) {
             LOG_ERROR("Invalid {} at 0x{:x}\n{}", access, addr, cpu.get_context().description());
@@ -354,13 +351,15 @@ public:
         } else {
             LOG_ERROR("Invalid {} at 0x{:x} by thread {} (pc 0x{:x})", access, addr, cpu.thread_id, pc);
         }
-        return true;
+        cpu.jit->HaltExecution(HALT_FAULT);
     }
 
     template <typename T>
     T MemoryRead(Dynarmic::A32::VAddr addr) {
-        if (invalid_access("read", addr, sizeof(T)))
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("read", addr);
             return 0;
+        }
         const T ret = *Ptr<T>(addr).get(cpu.mem);
         if (cpu.log_mem) {
             LOG_TRACE("Read uint{}_t at address: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, ret);
@@ -386,8 +385,10 @@ public:
 
     template <typename T>
     void MemoryWrite(Dynarmic::A32::VAddr addr, T value) {
-        if (invalid_access("write", addr, sizeof(T)))
+        if (!is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("write", addr);
             return;
+        }
         *Ptr<T>(addr).get(cpu.mem) = value;
         if (cpu.log_mem) {
             LOG_TRACE("Write uint{}_t at addr: 0x{:x}, val = 0x{:x}", sizeof(T) * 8, addr, value);
@@ -412,8 +413,11 @@ public:
 
     template <typename T>
     bool MemoryWriteExclusive(Dynarmic::A32::VAddr addr, T value, T expected) {
-        if (invalid_access("exclusive write", addr, sizeof(T)))
+        // An exclusive access also faults at an address that isn't a multiple of its size
+        if (addr % sizeof(T) != 0 || !is_valid_addr_len(cpu.mem, addr, sizeof(T))) {
+            fault("exclusive write", addr);
             return false;
+        }
         const bool result = Ptr<T>(addr).atomic_compare_and_swap(cpu.mem, value, expected);
         if (cpu.log_mem) {
             LOG_TRACE("Write uint{}_t at addr: 0x{:x}, val = 0x{:x}, expected = 0x{:x}", sizeof(T) * 8, addr, value, expected);
@@ -485,20 +489,20 @@ public:
 #endif
             break;
         case Dynarmic::A32::Exception::UndefinedInstruction:
-            LOG_WARN("Undefined instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value_or(0), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Undefined instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         case Dynarmic::A32::Exception::UnpredictableInstruction:
-            LOG_WARN("Unpredictable instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value_or(0), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Unpredictable instruction at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         case Dynarmic::A32::Exception::DecodeError:
-            LOG_WARN("Decode error at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value_or(0), cpu.disassemble(pc, nullptr));
+            LOG_WARN("Decode error at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
             InterpreterFallback(pc, 1);
             break;
         default:
             LOG_WARN("Unknown exception {} Raised at pc = 0x{:x}", static_cast<size_t>(exception), pc);
-            LOG_TRACE("at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryReadCode(pc).value_or(0), cpu.disassemble(pc, nullptr));
+            LOG_TRACE("at address 0x{:X}, instruction 0x{:X} ({})", pc, MemoryRead32(pc), cpu.disassemble(pc, nullptr));
         }
     }
 
@@ -778,10 +782,11 @@ GuestExit DynarmicCPU::run(RunMode mode) {
         }
     }
     // The NID is the word after the SVC. A stepped SVC reports the debugger stop with it.
-    if (Dynarmic::Has(reason, HALT_IMPORT))
-        return { GuestExit::Kind::import, *Ptr<uint32_t>(get_pc() + arm::ARM_INSTRUCTION_SIZE).get(mem), step };
+    // A fault comes first, since the code up to an import ran on with the access left out
     if (Dynarmic::Has(reason, HALT_FAULT))
         return { GuestExit::Kind::fault };
+    if (Dynarmic::Has(reason, HALT_IMPORT))
+        return { GuestExit::Kind::import, *Ptr<uint32_t>(get_pc() + arm::ARM_INSTRUCTION_SIZE).get(mem), step };
     // A run that halted stopped at the return address, and a step never returns
     if (!step && Dynarmic::Has(reason, HALT_RETURN))
         return { GuestExit::Kind::returned, get_reg(0) };

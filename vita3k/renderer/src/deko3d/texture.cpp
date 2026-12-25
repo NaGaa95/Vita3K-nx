@@ -22,6 +22,7 @@
 #include <gxm/types.h>
 #include <mem/functions.h>
 #include <renderer/functions.h>
+#include <renderer/shaders.h>
 #include <util/align.h>
 #include <util/log.h>
 
@@ -84,10 +85,12 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
         return;
     }
 
-    if (is_vertex)
-        context.shader_hints.vertex_textures[unit] = format;
-    else
-        context.shader_hints.fragment_textures[unit] = format;
+    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[unit] : context.shader_hints.fragment_textures[unit];
+    if (hint != format) {
+        if (needs_other_shaders(hint, format))
+            context.refresh_pipeline = true;
+        hint = format;
+    }
 
     DKState &state = context.state;
     DKTextureCache &texture_cache = state.texture_cache;
@@ -148,6 +151,7 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
         texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
         handle = dkMakeTextureHandle(surface->slot, texture_cache.get_retrieved_sampler());
     } else {
+        renderer::texture::finish_writes_to_texture(state, mem, texture);
         texture_cache.cache_and_bind_texture(texture, mem);
         handle = dkMakeTextureHandle(texture_cache.current_texture->image.slot, texture_cache.get_retrieved_sampler());
         bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, palette_hash, handle };

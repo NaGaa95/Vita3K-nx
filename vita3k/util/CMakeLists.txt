@@ -2,6 +2,7 @@ add_library(
 	util
 	STATIC
 	src/android_driver.cpp
+	src/archive_utils.cpp
 	src/float_to_half.cpp
 	src/fs_remove.cpp
 	src/fs_utils.cpp
@@ -17,6 +18,7 @@ add_library(
 	src/switch_thread.cpp
 	src/switch_vibration.cpp
 	src/sysinfo.cpp
+	src/thread.cpp
 	src/tracy.cpp
 	src/vita_theme_utils.cpp
 )
@@ -29,7 +31,7 @@ endif()
 
 target_include_directories(util PUBLIC include)
 target_link_libraries(util PUBLIC fmt spdlog http mem)
-target_link_libraries(util PRIVATE libcurl crypto SDL3::SDL3)
+target_link_libraries(util PRIVATE 7zip libcurl crypto SDL3::SDL3)
 if(ANDROID)
 	target_link_libraries(util PUBLIC emuenv android xxHash::xxhash)
 	target_link_libraries(util PRIVATE adrenotools)

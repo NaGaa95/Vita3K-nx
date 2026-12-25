@@ -19,6 +19,7 @@ add_library(
     include/overlay/shader_precompile_progress.h
     include/overlay/pause_overlay.h
     include/overlay/words.h
+    include/overlay/touch_cursor.h
     src/compiled_resource.cpp
     src/font.cpp
     src/element.cpp
@@ -35,6 +36,7 @@ add_library(
     src/shader_precompile_progress.cpp
     src/pause_overlay.cpp
     src/words.cpp
+    src/touch_cursor.cpp
 )
 
 target_include_directories(overlay PUBLIC include)

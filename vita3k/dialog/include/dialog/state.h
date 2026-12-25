@@ -59,7 +59,8 @@ struct MsgState {
 };
 
 struct TrophyState {
-    uint32_t tick;
+    // When the setup dialog finishes
+    std::chrono::steady_clock::time_point done;
 };
 
 struct SavedataState {

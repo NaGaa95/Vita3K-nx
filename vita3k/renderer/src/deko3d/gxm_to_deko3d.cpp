@@ -205,14 +205,13 @@ DkPolygonMode translate_polygon_mode(SceGxmPolygonMode polygon_mode) {
 }
 
 DkFace translate_cull_mode(SceGxmCullMode cull_mode) {
-    // In gxm, the font face is always counter clockwise
     switch (cull_mode) {
     case SCE_GXM_CULL_NONE:
         return DkFace_None;
     case SCE_GXM_CULL_CW:
-        return DkFace_Back;
-    case SCE_GXM_CULL_CCW:
         return DkFace_Front;
+    case SCE_GXM_CULL_CCW:
+        return DkFace_Back;
     default:
         LOG_ERROR("Unknown cull mode {}", log_hex(cull_mode));
         return DkFace_None;

@@ -46,7 +46,6 @@
 #include <overlay/display_manager.h>
 
 #include <algorithm>
-#include <future>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -428,6 +427,9 @@ VKState::VKState(int gpu_idx)
     , texture_cache(*this)
     , screen_renderer(*this)
     , buffer_trapping(*this) {
+    // the surface cache has its own tracking
+    can_protect_memory = false;
+    tracks_surfaces = false;
 }
 
 void VKState::submit_general(const vk::SubmitInfo &submit_info, vk::Fence fence, const char *stage) {
@@ -531,25 +533,6 @@ void VKState::wait_device_idle() {
     } catch (const vk::SystemError &error) {
         LOG_ERROR("Vulkan device wait failed: {}", error.what());
         device_lost.store(true, std::memory_order_release);
-    }
-}
-
-void VKState::drain_request_queue(const bool wait_for_gpu) {
-    if (!gpu_request_wait_thread.joinable())
-        return;
-
-    // The callback may outlive this wait if rendering aborts.
-    const auto promise = std::make_shared<std::promise<void>>();
-    auto callback = std::make_unique<CallbackRequestFunction>([promise]() { promise->set_value(); });
-    if (!request_queue.push(CallbackRequest{ callback.get(), wait_for_gpu }))
-        return;
-    callback.release();
-
-    // The wait thread can stop at any time.
-    const auto future = promise->get_future();
-    while (future.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
-        if (render_abort.load(std::memory_order_relaxed) || request_queue.is_aborted())
-            break;
     }
 }
 
@@ -870,7 +853,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
     }
 
 #ifdef __ANDROID__
-    if (support_custom_drivers()) {
+    if (physical_device_properties.vendorID == 0x5143) /* vendor ID 0x5143 is Qualcomm, being stock or turnip */ {
         // First I was looking for "Turnip" in the device name, however some turnip driver do not have it in their name for whatever reason....
         // so as a ugly workaround, say it is a turnip driver if the major driver version is less than 100
         uint32_t major_driver_version = physical_device_properties.driverVersion >> 22;
@@ -929,6 +912,10 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_timeline_semaphore = false;
 #endif
         bool support_image_view_usage = false;
+        bool support_depth_clip_enable = false;
+        bool support_depth_range_unrestricted = false;
+        bool support_depth_clamp_zero_one = false;
+        bool support_float_controls = false;
         const std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
@@ -954,12 +941,19 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 #endif
             // makes FSR faster
             { vk::KHRShaderFloat16Int8ExtensionName, &support_float16 },
+            // halves that round as a Vita's do, on any GPU
+            { vk::KHRShaderFloatControlsExtensionName, &support_float_controls },
             { vk::EXTPipelineCreationCacheControlExtensionName, &support_pipeline_creation_cache_control },
             { vk::EXTPipelineCreationFeedbackExtensionName, &support_pipeline_creation_feedback },
             // used for accurate programmable blending on desktop GPUs
             { vk::EXTFragmentShaderInterlockExtensionName, &support_shader_interlock },
             { VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &support_vertex_input_dynamic_state },
             { VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME, &support_legacy_vertex_attributes },
+            // Preserve unnormalized floating-point depth without clipping or clamping.
+            { vk::EXTDepthClipEnableExtensionName, &support_depth_clip_enable },
+            { vk::EXTDepthRangeUnrestrictedExtensionName, &support_depth_range_unrestricted },
+            { vk::EXTDepthClampZeroOneExtensionName, &support_depth_clamp_zero_one },
+            { vk::KHRDepthClampZeroOneExtensionName, &support_depth_clamp_zero_one },
 #ifdef __APPLE__
             // Needed to create the MoltenVK device
             { vk::KHRPortabilitySubsetExtensionName, &temp_bool },
@@ -1001,6 +995,24 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             }
         }
 #endif
+
+        support_unclamped_depth = support_depth_clip_enable && support_depth_range_unrestricted && support_depth_clamp_zero_one;
+        if (support_unclamped_depth) {
+            auto features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDepthClipEnableFeaturesEXT, vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>();
+            support_unclamped_depth = features.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>().depthClipEnable
+                && features.get<vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>().depthClampZeroOne;
+        }
+        // Without depthClampZeroOne, depth outside the viewport range is undefined,
+        // even with depth clipping disabled and depth_range_unrestricted enabled.
+        if (!support_unclamped_depth) {
+            std::erase_if(device_extensions, [](const char *name) {
+                const std::string_view extension(name);
+                return extension == vk::EXTDepthClipEnableExtensionName
+                    || extension == vk::EXTDepthRangeUnrestrictedExtensionName
+                    || extension == vk::EXTDepthClampZeroOneExtensionName
+                    || extension == vk::KHRDepthClampZeroOneExtensionName;
+            });
+        }
 
         bool support_memory_mapping = true;
         if (support_buffer_device_address) {
@@ -1075,7 +1087,18 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFloat16Int8Features>();
             support_float16 = static_cast<bool>(props.get<vk::PhysicalDeviceShaderFloat16Int8Features>().shaderFloat16);
         }
-        features.use_f16_conversion = support_float16 && physical_device_properties.vendorID == 0x1002;
+        // AMD already rounds halves to nearest without them, and declaring them made a frame 5% slower on a Vega iGPU.
+        // On NVIDIA GPUs packHalf2x16 rounds to the nearest even too.
+        if (support_float16 && support_float_controls && physical_device_properties.vendorID != 0x1002 && physical_device_properties.vendorID != 0x10DE) {
+            auto props = physical_device.getProperties2KHR<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceFloatControlsProperties>();
+            const auto &float_controls = props.get<vk::PhysicalDeviceFloatControlsProperties>();
+            features.f16_float_controls = float_controls.shaderRoundingModeRTEFloat16 && float_controls.shaderDenormPreserveFloat16;
+        }
+        // AMD rounds halves to nearest without float controls. Elsewhere, packHalf2x16 may truncate, where a Vita rounds
+        // each half to the nearest even.
+        features.use_f16_conversion = support_float16 && (features.f16_float_controls || physical_device_properties.vendorID == 0x1002);
+        if (features.use_f16_conversion)
+            LOG_INFO("Converting halves with OpFConvert{}", features.f16_float_controls ? ", rounding to nearest even with float controls" : "");
 
         if (support_rasterized_order_access) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT>();
@@ -1123,7 +1146,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
             vk::PhysicalDeviceTimelineSemaphoreFeatures,
             vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
-            vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT>
+            vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT,
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+            vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>
             device_info{
                 vk::DeviceCreateInfo{
                     .pEnabledFeatures = &enabled_features },
@@ -1145,13 +1170,22 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT{
                     .vertexInputDynamicState = VK_TRUE },
                 vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT{
-                    .legacyVertexAttributes = VK_TRUE }
+                    .legacyVertexAttributes = VK_TRUE },
+                vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
+                    .depthClipEnable = VK_TRUE },
+                vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT{
+                    .depthClampZeroOne = VK_TRUE }
             };
         device_info.get().setQueueCreateInfos(queue_infos);
         device_info.get().setPEnabledExtensionNames(device_extensions);
         if (!support_native_unaligned_vertex_input) {
             device_info.unlink<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
             device_info.unlink<vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT>();
+        }
+
+        if (!support_unclamped_depth) {
+            device_info.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
+            device_info.unlink<vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>();
         }
 
         if (!support_memory_mapping)
@@ -1267,6 +1301,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             default_raw_image.init_image(vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eInputAttachment | vk::ImageUsageFlagBits::eTransferDst);
             default_raw_image.transition_to(cmd_buffer, vkutil::ImageLayout::StorageImage);
         }
+
+        // the mask of the render targets that don't need one
+        default_mask = vkutil::Image(1, 1, vk::Format::eR8G8B8A8Unorm);
+        default_mask.init_image(vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
+        default_mask.transition_to(cmd_buffer, vkutil::ImageLayout::StorageImage);
         submit_one_time_command(std::move(one_time_command));
 
         // create the default sampler
@@ -1369,10 +1408,13 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
 
     features.enable_memory_mapping = mapping_method != MappingMethod::Disabled;
     features.force_full_precision = cfg.current_config.force_full_precision;
-    features.saturate_f16 = cfg.current_config.force_full_precision;
 #ifdef __SWITCH__
+    // it makes shaders with many halves twice as large
+    features.emulate_vita_precision = features.force_full_precision;
     features.keep_unrounded_halves = !features.force_full_precision;
     features.use_register_block = features.enable_memory_mapping;
+#else
+    features.emulate_vita_precision = use_high_accuracy;
 #endif
 
 #ifdef __ANDROID__
@@ -1432,6 +1474,10 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
 #else
     texture_cache.init(true, texture_folder(), game_id);
 #endif
+
+    // The thread runs before any command, so work queued without a context, like a transfer's sync signal,
+    // and a finish both find it
+    completions.start_thread(*this, mem);
 }
 
 void VKState::cleanup() {
@@ -1456,15 +1502,10 @@ void VKState::cleanup() {
     lsfg::end_session();
 #endif
 
-    request_queue.abort();
-    if (gpu_request_wait_thread.joinable())
-        gpu_request_wait_thread.join();
-
-    // callbacks that were never run still own their std::function
-    for (auto pending = request_queue.take_all(); !pending.empty(); pending.pop()) {
-        if (auto *callback = std::get_if<CallbackRequest>(&pending.front()))
-            delete callback->callback;
-    }
+    completions.stop(*this);
+    readback_buffers.clear();
+    cpu_read_watch.clear();
+    surface_writes.clear();
 
     context = nullptr;
 
@@ -1519,6 +1560,7 @@ void VKState::cleanup() {
 
     default_image.destroy();
     default_raw_image.destroy();
+    default_mask.destroy();
     default_buffer.destroy();
 
     for (auto &pool : frame_descriptor_pools)
@@ -1560,10 +1602,8 @@ void VKState::cleanup() {
 
     gxp_ptr_map.clear();
     shaders_cache_hashs.clear();
-    request_queue.reset();
     frame_timestamp = 1;
     current_frame_idx = 1;
-    last_frame_waited = 0;
     last_scene_id = 0;
     shaders_count_compiled = 0;
     programs_count_pre_compiled = 0;
@@ -1628,7 +1668,11 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             screen_renderer.swapchain_image_idx);
     }
 
-    if (frame.base) {
+    // a frame larger than the device can create as an image can't be shown, it is left black
+    const uint32_t max_image_dimension = physical_device_properties.limits.maxImageDimension2D;
+    const bool frame_too_large = frame.base && (static_cast<uint32_t>(frame.image_size.x) > max_image_dimension || static_cast<uint32_t>(frame.image_size.y) > max_image_dimension);
+
+    if (frame.base && !frame_too_large) {
         // Check if the surface exists
         Viewport viewport;
         viewport.width = static_cast<uint32_t>(frame.image_size.x * res_multiplier);
@@ -1639,7 +1683,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             frame.base, frame.pitch, viewport);
         log_presentation(frame, static_cast<bool>(surface_handle), mem);
 
-        if (!surface_handle) {
+        // the frame is uploaded through the staging buffer, a frame that doesn't fit in it is left black
+        const bool fits_in_staging = static_cast<uint64_t>(frame.pitch) * static_cast<uint64_t>(frame.image_size.y) * 4 <= ScreenRenderer::STAGING_SIZE;
+
+        if (!surface_handle && fits_in_staging) {
             vkutil::Image &vita_surface = screen_renderer.vita_surface[screen_renderer.swapchain_image_idx];
             if (frame.image_size.x != vita_surface.width || frame.image_size.y != vita_surface.height) {
                 // re-create the image
@@ -1648,7 +1695,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 vita_surface.init_image(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
             }
 
-            // copy surface to staging buffer, a frame larger than the display takes shows black
+            // copy surface to staging buffer
             const vk::DeviceSize texture_data_size = vk::DeviceSize(frame.pitch) * frame.image_size.y * 4;
             auto &staging = screen_renderer.vita_surface_staging[screen_renderer.swapchain_image_idx];
             if (staging.size < texture_data_size) {
@@ -1656,10 +1703,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
                 staging = vkutil::Buffer(texture_data_size);
                 staging.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc_cached);
             }
-            if (texture_data_size <= ScreenRenderer::STAGING_SIZE)
-                memcpy(staging.mapped_data, frame.base.get(mem), texture_data_size);
-            else
-                std::memset(staging.mapped_data, 0, texture_data_size);
+            memcpy(staging.mapped_data, frame.base.get(mem), texture_data_size);
             if (!staging.is_host_coherent())
                 staging.flush(0, texture_data_size);
 #ifdef __SWITCH__
@@ -1694,9 +1738,13 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
-        screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
-        screen_renderer.render(surface_handle, layout, viewport);
-    } else if (has_overlays) {
+        if (surface_handle) {
+            screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
+            screen_renderer.render(surface_handle, layout, viewport);
+        } else {
+            screen_renderer.begin_default_render_pass();
+        }
+    } else if (has_overlays || frame_too_large) {
         screen_renderer.begin_default_render_pass();
     }
 
@@ -1805,7 +1853,9 @@ uint32_t VKState::get_features_mask() {
         | (uint32_t(support_native_unaligned_vertex_input) << 13)
         | (uint32_t(features.use_f16_conversion) << 14)
         | (uint32_t(features.keep_unrounded_halves) << 15)
-        | (uint32_t(features.use_register_block) << 17);
+        | (uint32_t(features.f16_float_controls) << 16)
+        | (uint32_t(features.use_register_block) << 17)
+        | (uint32_t(features.emulate_vita_precision) << 18);
 }
 
 int VKState::get_supported_filters() {
@@ -1971,13 +2021,17 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         // add 4 KiB because we can as an easy way to prevent crashes due to memory accesses right after the memory boundary
         // also make sure later the mapped address is 4K aligned
         vkutil::Buffer buffer(size + KiB(4));
+        // this is the guest memory itself, which the guest and the renderer also read: a sequential write access
+        // can give write-combined memory, slow to read and where the writes of another thread can show up late
         constexpr vma::AllocationCreateInfo memory_mapped_alloc = {
-            .flags = vma::AllocationCreateFlagBits::eMapped | vma::AllocationCreateFlagBits::eHostAccessSequentialWrite,
+            .flags = vma::AllocationCreateFlagBits::eMapped | vma::AllocationCreateFlagBits::eHostAccessRandom,
             .usage = vma::MemoryUsage::eAutoPreferHost,
             .requiredFlags = vk::MemoryPropertyFlagBits::eHostCoherent,
             .preferredFlags = vk::MemoryPropertyFlagBits::eHostCached,
         };
-        buffer.init_buffer(mapped_memory_flags, memory_mapped_alloc);
+        // ask for a 4 KiB aligned buffer so the host memory already is, the offset below is then 0 and
+        // the buffer offsets (surface copies for example) keep the alignment of the guest address
+        buffer.init_buffer(mapped_memory_flags, memory_mapped_alloc, KiB(4));
         const uintptr_t buffer_ptr_val = std::bit_cast<uintptr_t>(buffer.mapped_data);
         const uintptr_t buffer_offset = align(buffer_ptr_val, KiB(4)) - buffer_ptr_val;
         auto *const mapped_start = std::bit_cast<uint8_t *>(buffer_ptr_val + buffer_offset);
@@ -2168,8 +2222,6 @@ void VKState::unmap_memory(MemState &mem, Ptr<void> address) {
 
     // we need to wait in case the buffer is being used
     wait_device_idle();
-    // the wait thread can still have something to copy from it to the memory of the game
-    drain_request_queue(false);
 
     switch (mapping_method) {
     case MappingMethod::ExernalHost:
@@ -2440,7 +2492,7 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string 
 
 namespace renderer::vulkan {
 
-void VKState::precompile_shader(const ShadersHash &hash) {
+void VKState::precompile_shader(const ShadersHash &hash, const Config &) {
     Sha256Hash empty_hash{};
     if (hash.vert != empty_hash) {
         pipeline_cache.precompile_shader(hash.vert);
@@ -2454,9 +2506,6 @@ void VKState::precompile_shader(const ShadersHash &hash) {
 }
 
 void VKState::preclose_action() {
-    // Stop the GPU request wait thread before destruction begins.
-    request_queue.abort();
-
 #ifndef __SWITCH__
     // make sure we are in a game
     if (shaders_path.empty())
@@ -2469,22 +2518,6 @@ void VKState::preclose_action() {
 void VKState::wait_gpu_idle() {
     wait_device_idle();
 }
-
-#ifdef __ANDROID__
-bool VKState::support_custom_drivers() {
-    // vendor ID 0x5143 is Qualcomm, being stock or turnip
-    return physical_device_properties.vendorID == 0x5143;
-}
-
-void VKState::set_turbo_mode(bool set) {
-#ifdef USE_ADRENO_TOOLS
-    if (!support_custom_drivers())
-        return;
-
-    adrenotools_set_turbo(set);
-#endif
-}
-#endif
 
 BufferTrapping::BufferTrapping(VKState &state)
     : state(state) {}

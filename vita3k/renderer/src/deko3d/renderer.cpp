@@ -48,6 +48,9 @@ DKState::DKState()
     , shader_cache(*this)
     , texture_cache(*this)
     , screen_renderer(*this) {
+    // the surface cache has its own tracking
+    can_protect_memory = false;
+    tracks_surfaces = false;
 }
 
 bool DKState::init() {
@@ -129,13 +132,13 @@ bool DKState::create(const Config &config) {
             return true;
         };
     }
-    // freed by the wait thread
+    // freed by the completion thread
     rings[RING_READBACK].make_room = [this]() {
         Ring &ring = rings[RING_READBACK];
         const uint64_t tail = ring.get_tail();
         ring.release_until(readback_processed_head.load(std::memory_order_acquire));
         while (ring.get_tail() == tail && readback_requested_head > tail) {
-            if (render_abort.load(std::memory_order_relaxed) || request_queue.is_aborted() || !queue_usable())
+            if (render_abort.load(std::memory_order_relaxed) || !queue_usable())
                 return false;
             svcSleepThread(50'000);
             ring.release_until(readback_processed_head.load(std::memory_order_acquire));
@@ -219,7 +222,8 @@ void DKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     // texture viewport is faster but not entirely accurate
     features.use_texture_viewport = !cfg.current_config.high_accuracy;
     features.force_full_precision = cfg.current_config.force_full_precision;
-    features.saturate_f16 = cfg.current_config.force_full_precision;
+    // it makes shaders with many halves twice as large
+    features.emulate_vita_precision = cfg.current_config.force_full_precision;
 
 #ifdef VITA3K_IDENTITY_MEMORY
     use_guest_mirror = has_guest_mirror && cfg.current_config.memory_mapping != "disabled" && cfg.switch_buffer_protection;
@@ -243,6 +247,8 @@ void DKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     // guest writes cannot be trapped, so textures are checked with a hash
     texture_cache.init(false, texture_folder(), game_id);
 #endif
+
+    completions.start_thread(*this, mem);
 }
 
 void DKState::set_app(const char *title_id, const char *self_name) {
@@ -254,14 +260,8 @@ void DKState::cleanup() {
     if (queue)
         wait_idle();
 
-    request_queue.abort();
-    if (gpu_request_wait_thread.joinable())
-        gpu_request_wait_thread.join();
-    // callbacks that were never run
-    for (auto pending = request_queue.take_all(); !pending.empty(); pending.pop()) {
-        if (auto *callback = std::get_if<CallbackRequest>(&pending.front()))
-            delete callback->callback;
-    }
+    completions.stop(*this);
+    queued_fences.clear();
 
     context = nullptr;
 
@@ -456,8 +456,6 @@ void DKState::unmap_memory(MemState &mem, Ptr<void> address) {
 
     // we need to wait in case the memory is being used
     wait_idle();
-    // the wait thread can still have something to copy to it
-    drain_request_queue(false);
 
     const std::lock_guard<std::mutex> lock(mapped_memories_mutex);
 #ifdef VITA3K_IDENTITY_MEMORY
@@ -607,7 +605,7 @@ std::string_view DKState::get_gpu_name() {
 #endif
 }
 
-void DKState::precompile_shader(const ShadersHash &hash) {
+void DKState::precompile_shader(const ShadersHash &hash, const Config &cfg) {
     // compiled shaders are read from the pack when a draw first needs them
     programs_count_pre_compiled++;
 }
@@ -625,8 +623,6 @@ void DKState::set_prepared(const std::string &signature) {
 }
 
 void DKState::preclose_action() {
-    // Stop the GPU request wait thread before destruction begins.
-    request_queue.abort();
 }
 
 void DKState::wait_gpu_idle() {

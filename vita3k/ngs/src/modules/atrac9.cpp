@@ -235,13 +235,19 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
         runtime->decoded_superframe_pcm16.resize(static_cast<size_t>(samples_per_superframe) * channel_count);
     else
         runtime->decoded_superframe_samples.resize(static_cast<size_t>(samples_per_superframe) * sizeof(float) * 2);
-    uint32_t decoded_superframe_pos = 0;
     bool got_decode_error = false;
-    // A decoder flush must resume at a superframe boundary, including after errors.
-    const int32_t pos_after_this_superframe = state->current_byte_position_in_buffer + static_cast<int32_t>(superframe_size);
+
     // decode a whole superframe at a time
+    const int32_t superframe_start_position = state->current_byte_position_in_buffer;
+    const uint8_t *const superframe_end = input + superframe_size;
+    uint32_t decoded_superframe_pos = 0;
     for (uint32_t frame = 0; frame < runtime->decoder->get(DecoderQuery::AT9_FRAMES_IN_SUPERFRAME); frame++) {
-        if (!runtime->decoder->send(input, 0)) {
+        // don't let frames start past their superframe's end
+        if (input >= superframe_end) {
+            got_decode_error = true;
+            break;
+        }
+        if (!runtime->decoder->send(input, static_cast<uint32_t>(superframe_end - input))) {
             got_decode_error = true;
             break;
         }
@@ -333,8 +339,8 @@ bool Atrac9Module::decode_more_data(KernelState &kern, const MemState &mem, cons
     }
 
     if (got_decode_error) {
-        // Update before the callback, which may key off and reset this position.
-        state->current_byte_position_in_buffer = pos_after_this_superframe;
+        // A decoder flush must resume at a superframe boundary. Set before the callback, which may key off and reset it.
+        state->current_byte_position_in_buffer = superframe_start_position + static_cast<int32_t>(superframe_size);
         if (!data.invoke_callback(kern, mem, thread_id, SCE_NGS_AT9_DECODE_ERROR, state->current_byte_position_in_buffer,
                 params->buffer_params[state->current_buffer].buffer.address(), scheduler_lock, voice_lock))
             return true;

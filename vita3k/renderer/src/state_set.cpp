@@ -19,6 +19,7 @@
 #include <renderer/commands.h>
 #include <renderer/driver_functions.h>
 #include <renderer/state.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/types.h>
 
 #include <renderer/gl/functions.h>
@@ -112,16 +113,15 @@ COMMAND_SET_STATE(program) {
         const bool was_maskupdate = render_context->record.is_maskupdate;
         render_context->record.fragment_program = program.cast<SceGxmFragmentProgram>();
         const SceGxmFragmentProgram *gxm_program = render_context->record.fragment_program.get(mem);
-        render_context->record.fragment_program_hash = gxm_program->renderer_data->hash;
         render_context->record.is_maskupdate = gxm_program->is_maskupdate;
         const bool left_maskupdate = was_maskupdate && !render_context->record.is_maskupdate;
 
         switch (renderer.current_backend) {
         case Backend::OpenGL:
-            gl::sync_blending(render_context->record, renderer.features, mem);
+            gl::sync_blending(*static_cast<gl::GLContext *>(render_context), render_context->record, renderer.features, mem);
             if (left_maskupdate) {
-                gl::sync_stencil_func(render_context->record, false);
-                gl::sync_stencil_func(render_context->record, true);
+                gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, false);
+                gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, true);
             }
             break;
 
@@ -147,8 +147,6 @@ COMMAND_SET_STATE(program) {
         }
     } else {
         render_context->record.vertex_program = program.cast<SceGxmVertexProgram>();
-        const SceGxmVertexProgram *gxm_program = render_context->record.vertex_program.get(mem);
-        render_context->record.vertex_program_hash = gxm_program->renderer_data->hash;
     }
 
     if (renderer.current_backend == Backend::Vulkan) {
@@ -166,6 +164,8 @@ COMMAND_SET_STATE(uniform_buffer) {
     const bool is_vertex = helper.pop<bool>();
     const int block_num = helper.pop<int>();
     const std::uint32_t size = helper.pop<std::uint32_t>();
+
+    finish_writes_to(renderer, mem, data.address(), data.address() + size);
 
     renderer::ShaderProgram *program = is_vertex ? reinterpret_cast<ShaderProgram *>(render_context->record.vertex_program.get(mem)->renderer_data.get())
                                                  : reinterpret_cast<ShaderProgram *>(render_context->record.fragment_program.get(mem)->renderer_data.get());
@@ -231,11 +231,8 @@ COMMAND_SET_STATE(viewport) {
         const float yScale = helper.pop<float>() * factor;
         const float zScale = helper.pop<float>();
 
-        const float ymin = yOffset + yScale;
-        const float ymax = yOffset - yScale - 1;
-
         render_context->record.viewport_flip[0] = 1.0f;
-        render_context->record.viewport_flip[1] = (ymin < ymax) ? -1.0f : 1.0f;
+        render_context->record.viewport_flip[1] = yScale < 0.0f ? -1.0f : 1.0f;
         render_context->record.viewport_flip[2] = 1.0f;
         render_context->record.viewport_flip[3] = 1.0f;
         render_context->record.z_offset = zOffset;
@@ -292,7 +289,7 @@ COMMAND_SET_STATE(viewport) {
     if (previous_flat != flat && render_context->record.cull_mode != SCE_GXM_CULL_NONE) {
         switch (renderer.current_backend) {
         case Backend::OpenGL:
-            gl::sync_cull(render_context->record);
+            gl::sync_cull(*static_cast<gl::GLContext *>(render_context), render_context->record);
             break;
 
         case Backend::Vulkan:
@@ -315,8 +312,8 @@ COMMAND_SET_STATE(viewport) {
         switch (renderer.current_backend) {
         case Backend::OpenGL:
             // We need to sync again state that uses the flip
-            gl::sync_cull(render_context->record);
-            gl::sync_clipping(static_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context));
+            gl::sync_cull(*static_cast<gl::GLContext *>(render_context), render_context->record);
+            gl::sync_clipping(static_cast<gl::GLState &>(renderer), *static_cast<gl::GLContext *>(render_context));
             break;
 
         case Backend::Vulkan:
@@ -350,8 +347,7 @@ COMMAND_SET_STATE(depth_bias) {
     switch (renderer.current_backend) {
     case Backend::OpenGL:
         if (is_front)
-            // The slope factor applies per raster pixel, so it scales with the resolution.
-            gl::sync_depth_bias(static_cast<float>(factor) * renderer.res_multiplier, unit, is_front);
+            gl::sync_depth_bias(static_cast<gl::GLState &>(renderer), *static_cast<gl::GLContext *>(render_context), factor, unit, is_front);
         break;
 
     case Backend::Vulkan:
@@ -385,7 +381,7 @@ COMMAND_SET_STATE(depth_func) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_depth_func(depth_func, is_front);
+        gl::sync_depth_func(*static_cast<gl::GLContext *>(render_context), depth_func, is_front);
         break;
 
     case Backend::Vulkan:
@@ -416,7 +412,7 @@ COMMAND_SET_STATE(depth_write_enable) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_depth_write_enable(mode, is_front);
+        gl::sync_depth_write_enable(*static_cast<gl::GLContext *>(render_context), mode, is_front);
         break;
 
     case Backend::Vulkan:
@@ -446,7 +442,7 @@ COMMAND_SET_STATE(polygon_mode) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_polygon_mode(render_context->record, is_front);
+        gl::sync_polygon_mode(*static_cast<gl::GLContext *>(render_context), render_context->record, is_front);
         break;
 
     case Backend::Vulkan:
@@ -474,7 +470,7 @@ COMMAND_SET_STATE(point_line_width) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_point_line_width(static_cast<gl::GLState &>(renderer), width, is_front);
+        gl::sync_point_line_width(static_cast<gl::GLState &>(renderer), *static_cast<gl::GLContext *>(render_context), width, is_front);
         break;
 
     case Backend::Vulkan:
@@ -518,7 +514,7 @@ COMMAND_SET_STATE(stencil_func) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_stencil_func(render_context->record, !is_front);
+        gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, !is_front);
         break;
 
     case Backend::Vulkan:
@@ -550,7 +546,7 @@ COMMAND_SET_STATE(stencil_ref) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_stencil_func(render_context->record, !is_front);
+        gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, !is_front);
         break;
 
     case Backend::Vulkan:
@@ -576,7 +572,7 @@ COMMAND_SET_STATE(texture) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_texture(dynamic_cast<gl::GLState &>(renderer), *reinterpret_cast<gl::GLContext *>(render_context), mem, texture_index, texture,
+        gl::sync_texture(static_cast<gl::GLState &>(renderer), *static_cast<gl::GLContext *>(render_context), mem, texture_index, texture,
             config);
         break;
 
@@ -605,9 +601,9 @@ COMMAND_SET_STATE(two_sided) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_polygon_mode(render_context->record, false);
-        gl::sync_stencil_func(render_context->record, false);
-        gl::sync_stencil_func(render_context->record, true);
+        gl::sync_polygon_mode(*static_cast<gl::GLContext *>(render_context), render_context->record, false);
+        gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, false);
+        gl::sync_stencil_func(*static_cast<gl::GLContext *>(render_context), render_context->record, true);
         break;
 
     case Backend::Vulkan:
@@ -638,7 +634,7 @@ COMMAND_SET_STATE(cull_mode) {
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
-        gl::sync_cull(render_context->record);
+        gl::sync_cull(*static_cast<gl::GLContext *>(render_context), render_context->record);
         break;
 
     case Backend::Vulkan:
@@ -698,8 +694,8 @@ COMMAND_SET_STATE(visibility_buffer) {
     } else if (renderer.current_backend == Backend::Deko3D) {
         deko3d::sync_visibility_buffer(*static_cast<deko3d::DKContext *>(render_context), buffer, stride);
 #endif
-    } else if (renderer.current_backend == Backend::OpenGL) {
-        static_cast<gl::GLContext *>(render_context)->visibility_queries.set_buffer(buffer, stride);
+    } else {
+        gl::sync_visibility_buffer(*static_cast<gl::GLContext *>(render_context), buffer, stride);
     }
 }
 
@@ -715,8 +711,8 @@ COMMAND_SET_STATE(visibility_index) {
     } else if (renderer.current_backend == Backend::Deko3D) {
         deko3d::sync_visibility_index(*static_cast<deko3d::DKContext *>(render_context), enable, index, is_increment);
 #endif
-    } else if (renderer.current_backend == Backend::OpenGL) {
-        static_cast<gl::GLContext *>(render_context)->visibility_queries.set_index(enable, index, is_increment);
+    } else {
+        gl::sync_visibility_index(*static_cast<gl::GLContext *>(render_context), enable, index, is_increment);
     }
 }
 

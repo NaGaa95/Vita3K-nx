@@ -31,8 +31,6 @@
 #include <util/log.h>
 #include <util/string_utils.h>
 
-#include <SDL3/SDL_timer.h>
-
 #include <mutex>
 #include <span>
 
@@ -49,7 +47,7 @@ void complete_trophy_setup_dialog(DialogState &dialog) {
     if (dialog.type != TROPHY_SETUP_DIALOG || dialog.status != SCE_COMMON_DIALOG_STATUS_RUNNING)
         return;
 
-    if (SDL_GetTicks() < dialog.trophy.tick)
+    if (std::chrono::steady_clock::now() < dialog.trophy.done)
         return;
 
     dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
@@ -809,7 +807,8 @@ EXPORT(int, sceNpTrophySetupDialogInit, const Ptr<SceNpTrophySetupDialogParam> p
 
     emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_RUNNING;
     emuenv.common_dialog.type = TROPHY_SETUP_DIALOG;
-    emuenv.common_dialog.trophy.tick = SDL_GetTicks() + ((param.get(emuenv.mem)->options & 0x01) ? 3000 : 0);
+    const auto delay = std::chrono::milliseconds((param.get(emuenv.mem)->options & 0x01) ? 3000 : 0);
+    emuenv.common_dialog.trophy.done = std::chrono::steady_clock::now() + delay;
     return 0;
 }
 
@@ -993,7 +992,7 @@ static void check_save_file(const uint32_t index, EmuEnvState &emuenv, const cha
                 vfs::read_file(VitaIoDevice::ux0, icon_buf_tmp, emuenv.vita_fs_path, thumbnail_path);
             } else if (iconBuf && (iconBufSize > 0)) {
                 const Address icon_start = empty_param->iconBuf.address();
-                if (is_valid_addr_range(emuenv.mem, icon_start, icon_start + iconBufSize - 1)) {
+                if (is_valid_addr_len(emuenv.mem, icon_start, iconBufSize)) {
                     icon_buf_tmp.insert(icon_buf_tmp.end(), iconBuf, iconBuf + iconBufSize);
                 } else {
                     LOG_WARN("Save slot {} icon buffer 0x{:X} of 0x{:X} bytes is not mapped, skipping the icon", index, icon_start, iconBufSize);
@@ -1346,7 +1345,7 @@ EXPORT(SceInt32, sceSaveDataDialogGetResult, SceSaveDataDialogResult *result) {
             // got a null one back and crashed reading it, To LOVE-Ru Darkness among them.)
             if (result_slotinfo->slotParam && result_slotinfo->isExist && selected < save_dialog.slot_id.size()) {
                 const Address param = result_slotinfo->slotParam.address();
-                if (is_valid_addr_range(emuenv.mem, param, param + sizeof(SceAppUtilSaveDataSlotParam) - 1))
+                if (is_valid_addr_len(emuenv.mem, param, sizeof(SceAppUtilSaveDataSlotParam)))
                     sdslot_read_slot_param(emuenv, save_dialog.slot_id[selected], result_slotinfo->slotParam.get(emuenv.mem), export_name);
             }
         }

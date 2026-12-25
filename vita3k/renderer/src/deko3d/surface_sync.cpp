@@ -25,7 +25,6 @@
 #include <renderer/texture/readback.h>
 #include <util/change_hash.h>
 #include <util/log.h>
-#include <util/vector_utils.h>
 
 #include <switch.h>
 
@@ -82,13 +81,6 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
     if (!bytes || info.total_bytes == 0)
         return 0;
     return change_hash(bytes, info.total_bytes);
-}
-
-// the queue only refuses requests once aborted, the callback is then destroyed without being run
-static void push_callback(DKState &state, CallbackRequestFunction &&callback) {
-    auto request = std::make_unique<CallbackRequestFunction>(std::move(callback));
-    if (state.request_queue.push(CallbackRequest{ request.get() }))
-        request.release();
 }
 
 static void pack_float_surface(uint8_t *dst, const uint8_t *src, const ColorSurfaceCacheInfo &surface, const DkScissor &region) {
@@ -361,21 +353,9 @@ void DKSurfaceCache::note_cpu_write(const Address address) {
     }
 }
 
-bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size) {
+void DKSurfaceCache::store_transfer_source(Address source_address, uint32_t source_size) {
     if (state.disable_surface_sync)
-        return false;
-
-    if (target_address)
-        note_cpu_write(target_address);
-
-    if (vector_utils::find_index(cpu_surfaces_changed, source_address) != -1) {
-        // there is a transfer operation pending on this surface, just add the callback after and we are done
-        push_callback(state, std::move(callback));
-
-        if (target_address)
-            cpu_surfaces_changed.push_back(target_address);
-        return true;
-    }
+        return;
 
     auto it = color_address_lookup.find(source_address);
     if (it == color_address_lookup.end()) {
@@ -383,7 +363,7 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         // target starts past the surface base and would otherwise read stale guest memory.
         it = find_color_surface_containing(source_address, source_size);
         if (it == color_address_lookup.end())
-            return false;
+            return;
     }
 
     auto &surface = *it->second;
@@ -391,14 +371,17 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
     // Note: that's not the best behavior but it should be fine
     // also it prevents invalidated surfaces from causing issues
     if (surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
-        return false;
+        return;
+    // a transfer wrote to it since it was drawn, its memory has the newer pixels
+    if (surface.dirty)
+        return;
 
     // With surface_sync_max_pixels, its scene ends write it back whole from now on
     surface.memory_read_seen = true;
 
     // we found something
     if (!surface.need_surface_sync || surface.writeback_partial) {
-        // write the surface back first, the callback runs after that
+        // write the surface back first, the transfer runs after that
         surface.need_surface_sync = true;
 
         // the surface of the scene being drawn is still to be written back
@@ -409,27 +392,23 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         last_written_surface = scene_surface;
 
         if (synced) {
-            const DkFence fence = state.submit();
-            state.request_queue.push(FenceWaitRequest{ fence });
-            send_surface_sync(*synced, copy);
+            state.push_fence_wait(state.submit());
+            if (std::optional<HostWork> work = surface_sync_work(*synced, copy))
+                state.completions.push(std::move(*work));
             state.release_readback();
         }
     }
-
-    // now push the callback
-    push_callback(state, std::move(callback));
-
-    if (target_address)
-        cpu_surfaces_changed.push_back(target_address);
-
-    return true;
 }
 
-void DKSurfaceCache::send_surface_sync(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy) {
-    if (surface.need_post_surface_sync)
-        state.request_queue.push(PostSurfaceSyncRequest{ &surface, surface.generation, surface.sync_generation, surface.synced_rect, copy.source, copy.size, surface.writeback_partial });
-    else if (copy.size != 0)
-        state.request_queue.push(copy);
+std::optional<HostWork> DKSurfaceCache::surface_sync_work(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy) {
+    if (surface.need_post_surface_sync) {
+        const PostSurfaceSyncRequest request{ &surface, surface.generation, surface.sync_generation, surface.synced_rect, copy.source, copy.size, surface.writeback_partial };
+        const Address begin = surface.data.address();
+        return HostWork{ [this, request]() { perform_post_surface_sync(*state.mem, request); }, begin, begin + surface.total_bytes };
+    }
+    if (copy.size == 0)
+        return std::nullopt;
+    return HostWork{ [this, copy]() { perform_buffer_surface_sync(*state.mem, copy); }, copy.location, copy.location + copy.size };
 }
 
 ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &copy, const bool scene_end) {

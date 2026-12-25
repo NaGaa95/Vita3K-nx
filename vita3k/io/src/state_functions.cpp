@@ -28,6 +28,8 @@
 #endif
 
 #include <io/state.h>
+#include <mem/functions.h>
+
 #include <cerrno>
 #include <limits>
 
@@ -41,6 +43,14 @@ static const uint32_t page_size = []() -> uint32_t {
 #endif
 }();
 
+#ifndef __SWITCH__
+static void touch_input_byte(volatile uint8_t *input_addr, size_t index) {
+    notify_write_access(const_cast<uint8_t *>(input_addr + index));
+    const uint8_t value = input_addr[index];
+    input_addr[index] = value;
+}
+#endif
+
 SceOff FileStats::read(void *input_data, const int element_size, const SceSize element_count) const {
     if (!get_file_pointer())
         return -1;
@@ -48,7 +58,14 @@ SceOff FileStats::read(void *input_data, const int element_size, const SceSize e
     if (element_size == 0 || element_count == 0)
         return 0;
 
-#ifdef __SWITCH__
+    const size_t requested_bytes = static_cast<size_t>(element_size) * element_count;
+#ifndef __SWITCH__
+    // Notify protected-memory callbacks before preserving each byte, then touch each page for host I/O.
+    volatile uint8_t *input_addr = reinterpret_cast<volatile uint8_t *>(input_data);
+    for (size_t i = 0; i < requested_bytes; i += page_size)
+        touch_input_byte(input_addr, i);
+    touch_input_byte(input_addr, requested_bytes - 1);
+#else
     if (!(get_open_mode() & SCE_O_RDONLY)) {
         errno = EBADF;
         return -1;
@@ -57,14 +74,14 @@ SceOff FileStats::read(void *input_data, const int element_size, const SceSize e
         errno = EINVAL;
         return -1;
     }
-#endif
-
+#ifdef VITA3K_IDENTITY_MEMORY
     // Trigger write protection without changing bytes beyond a short read.
-    const size_t requested_bytes = static_cast<size_t>(element_size) * element_count;
     volatile uint8_t *input_addr = reinterpret_cast<volatile uint8_t *>(input_data);
     for (size_t i = 0; i < requested_bytes; i += page_size)
         input_addr[i] = input_addr[i];
     input_addr[requested_bytes - 1] = input_addr[requested_bytes - 1];
+#endif
+#endif
 
 #ifdef __SWITCH__
     int64_t bytes;
