@@ -619,8 +619,15 @@ bool USSETranslatorVisitor::v32nmad(
     set_repeat_multiplier(2, 2, 2, 2);
     const int dest_offset = get_repeat_offset(inst.opr.dest, 0, RepeatMode::SLMSI, inst.opr.dest.bank, true);
     const int src1_offset = get_repeat_offset(inst.opr.src1, 0, RepeatMode::SLMSI, inst.opr.src1.bank);
-    const int src2_offset = get_repeat_offset(inst.opr.src2, 0, RepeatMode::SLMSI, inst.opr.src2.bank);
+    int src2_offset = get_repeat_offset(inst.opr.src2, 0, RepeatMode::SLMSI, inst.opr.src2.bank);
     reset_repeat_multiplier();
+
+    // The second source can be the pair that the first one gets with its SMBO offset (Phantasy Star Nova). Adding the
+    // offset to it again would leave the bank.
+    if (m_smbo_active && inst.opr.src1.bank == RegisterBank::SECATTR && inst.opr.src2.bank == RegisterBank::SECATTR
+        && src1_offset == src2_offset && inst.opr.src1.num + src1_offset == inst.opr.src2.num
+        && inst.opr.src2.num + src2_offset >= REG_SA_COUNT)
+        src2_offset = 0;
 
     spv::Id result = do_alu_op(inst, source_mask, dest_mask, src1_offset, src2_offset);
 

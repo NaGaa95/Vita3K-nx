@@ -140,6 +140,7 @@ bool USSETranslatorVisitor::smlsi(
     parse_increment(0, src0_inc_mode, src0_inc);
     parse_increment(1, src1_inc_mode, src1_inc);
     parse_increment(2, src2_inc_mode, src2_inc);
+    m_smbo_active = false;
 
     LOG_DISASM("{}", disasm_str);
 
@@ -164,6 +165,7 @@ bool USSETranslatorVisitor::smbo(Imm1 nosched,
     parse_offset(0, src0_offset);
     parse_offset(1, src1_offset);
     parse_offset(2, src2_offset);
+    m_smbo_active = true;
 
     return true;
 }
