@@ -53,6 +53,7 @@
 #include <touch/state.h>
 #include <util/log.h>
 #include <nids/functions.h>
+#include <util/switch_power.h>
 #include <util/switch_thread.h>
 #include <util/switch_vibration.h>
 #include <util/switch_overlay.h>
@@ -2669,6 +2670,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             }
 
             app::update_runtime_metrics(*emuenv, runtime_metrics);
+            switch_power_update();
 
             if (!session_controller->is_running())
                 running = false;
@@ -2693,6 +2695,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 #endif
         switch_stop_preemption_watchdog();
         switch_stop_vibration();
+        switch_power_release();
 
         if (quick_menu_open) {
             hide_switch_quick_menu(*session_controller, quick_menu_overlay);

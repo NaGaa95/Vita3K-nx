@@ -1841,6 +1841,8 @@ void run_switch_installer(EmuEnvState &emuenv) {
     // also throttles the GPU, which is fine here - the install is crypto + SD-IO
     // bound and only paints a tiny progress UI.
     appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+    // A large game takes longer than the console waits to go to sleep.
+    appletSetMediaPlaybackState(true);
 
     // Keep the work on the application cores (0/1/2) and OFF core 3, which is
     // reserved for the OS on homebrew. mask 0b0111 = cores 0,1,2; a running thread
@@ -1891,6 +1893,7 @@ void run_switch_installer(EmuEnvState &emuenv) {
     // Restore the default clocks so the returning launcher / next game is not left
     // in a throttled-GPU boost state.
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    appletSetMediaPlaybackState(false);
     if (have_prev_mask)
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, prev_preferred_core, prev_affinity_mask);
 }
