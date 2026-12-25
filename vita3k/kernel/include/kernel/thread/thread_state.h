@@ -164,6 +164,8 @@ public:
 #ifdef VITA3K_NATIVE_CPU
     // CPUState::fast_import (thread.cpp)
     static bool run_fast_import(void *thread, uint32_t nid);
+#endif
+#ifdef __SWITCH__
     // Before each import: sleeps a little when the thread has only been asking for the time
     void rest_between_clock_reads(uint32_t nid);
     struct {

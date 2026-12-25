@@ -606,6 +606,36 @@ void guest_sched_forget_cpu(CPUState *cpu) {
         g_sched_cv.notify_all();
 }
 
+#ifdef __SWITCH__
+// A game that waits for its next frame by reading the clock in a loop (Need for
+// Speed Most Wanted, 2 million times a second) kept a core at 99%. After 0.2 ms
+// of nothing else from the same call site and stack frame, the thread sleeps
+// 0.05 ms between two reads. Checking LR and SP avoids throttling real work
+// that brackets short operations (e.g. timed malloc/free wrappers) with clock
+// reads.
+void ThreadState::rest_between_clock_reads(uint32_t nid) {
+    if (nid != 0xB110C123) // sceKernelGetProcessTimeWide
+        return;
+    const uint64_t serial = cpu->import_serial.load(std::memory_order_relaxed);
+    const uint32_t lr = cpu->get_lr();
+    const uint32_t sp = cpu->get_sp();
+    const auto now = std::chrono::steady_clock::now();
+    if (serial != clock_reads.import_serial + 1 || lr != clock_reads.lr || sp != clock_reads.sp
+        || now - clock_reads.last > std::chrono::microseconds(10)) {
+        clock_reads.first = now;
+    }
+    clock_reads.import_serial = serial;
+    clock_reads.lr = lr;
+    clock_reads.sp = sp;
+    clock_reads.last = now;
+    if (now - clock_reads.first > std::chrono::microseconds(200)) {
+        guest_sched_release_for_block();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        clock_reads.last = std::chrono::steady_clock::now();
+    }
+}
+#endif
+
 #ifdef VITA3K_NATIVE_CPU
 // Imports a native thread runs without returning to run_loop (NativeCPU::run):
 // frequent ones that never block, end or suspend the thread. GXM state and
@@ -700,33 +730,6 @@ static bool is_fast_import(uint32_t nid) {
     }
 }
 
-// A game that waits for its next frame by reading the clock in a loop (Need for
-// Speed Most Wanted, 2 million times a second) kept a core at 99%. After 0.2 ms
-// of nothing else from the same call site and stack frame, the thread sleeps
-// 0.05 ms between two reads. Checking LR and SP avoids throttling real work
-// that brackets short operations (e.g. timed malloc/free wrappers) with clock
-// reads.
-void ThreadState::rest_between_clock_reads(uint32_t nid) {
-    if (nid != 0xB110C123) // sceKernelGetProcessTimeWide
-        return;
-    const uint64_t serial = cpu->import_serial.load(std::memory_order_relaxed);
-    const uint32_t lr = cpu->get_lr();
-    const uint32_t sp = cpu->get_sp();
-    const auto now = std::chrono::steady_clock::now();
-    if (serial != clock_reads.import_serial + 1 || lr != clock_reads.lr || sp != clock_reads.sp
-        || now - clock_reads.last > std::chrono::microseconds(10)) {
-        clock_reads.first = now;
-    }
-    clock_reads.import_serial = serial;
-    clock_reads.lr = lr;
-    clock_reads.sp = sp;
-    clock_reads.last = now;
-    if (now - clock_reads.first > std::chrono::microseconds(200)) {
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
-        clock_reads.last = std::chrono::steady_clock::now();
-    }
-}
-
 // What run_loop does for an import, minus its locking and scheduling.
 bool ThreadState::run_fast_import(void *thread_ptr, uint32_t nid) {
     ThreadState &thread = *static_cast<ThreadState *>(thread_ptr);
@@ -757,6 +760,9 @@ bool ThreadState::run_light_import(uint32_t nid) {
         return true;
     if (!kernel.is_light_import(*cpu, nid))
         return false;
+#ifdef __SWITCH__
+    rest_between_clock_reads(nid);
+#endif
     current_import_nid.store(nid, std::memory_order_relaxed);
     cpu->write_call_result(kernel.call_import(*cpu, nid, id));
     current_import_nid.store(0, std::memory_order_relaxed);
@@ -896,7 +902,7 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
         // the abort handler, then the debugger's hold
         switch (exit.kind) {
         case GuestExit::Kind::import: {
-#ifdef VITA3K_NATIVE_CPU
+#ifdef __SWITCH__
             rest_between_clock_reads(exit.value);
 #endif
             current_import_nid.store(exit.value, std::memory_order_relaxed);

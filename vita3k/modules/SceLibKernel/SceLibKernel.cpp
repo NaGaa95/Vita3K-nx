@@ -2002,6 +2002,7 @@ bool is_light_import(CPUState &cpu, uint32_t nid) {
     case 0xC458D60A: // sceClibStrncpy
     case 0xAC595E68: // sceClibStrnlen
     case 0xE9F973B1: // sceKernelGetProcessTimeLow
+    case 0xB110C123: // sceKernelGetProcessTimeWide
     case 0xF4EE4FA9: // sceKernelGetSystemTimeWide
     case 0x98703DBC: // sceNgsPatchGetInfo
     case 0x5551410D: // sceNgsVoiceGetInfo
