@@ -81,10 +81,10 @@ static bool save_noted(const std::string &path) {
 
 #ifdef __SWITCH__
 #include <mutex>
+#include <switch.h>
 #include <thread>
 #include <unordered_map>
 #endif
-
 
 #if defined(__aarch64__) && defined(__APPLE__)
 #define stat64 stat
@@ -727,22 +727,44 @@ static int unknown_device_error(const char *path) {
     return std::strchr(path, ':') ? SCE_ERROR_ERRNO_ENODEV : SCE_ERROR_ERRNO_ENOENT;
 }
 
-// The host checks of a guest path, false when the host can't hold the name
-static bool host_exists(const fs::path &path) {
+enum class HostEntry {
+    None,
+    File,
+    Directory,
+};
+
+// What the host has at a path, nothing when it can't hold the name
+static HostEntry host_entry(const fs::path &path) {
+#ifdef __SWITCH__
+    // One request to the file system, where a stat of a file takes five
+    FsFileSystem *file_system = nullptr;
+    char fs_path[FS_MAX_PATH];
+    FsDirEntryType type{};
+    if (fsdevTranslatePath(path.c_str(), &file_system, fs_path) < 0 || R_FAILED(fsFsGetEntryType(file_system, fs_path, &type)))
+        return HostEntry::None;
+    return type == FsDirEntryType_Dir ? HostEntry::Directory : HostEntry::File;
+#else
     std::error_code ignored;
-    return fs::exists(path, ignored);
+    const fs::file_status status = fs::status(path, ignored);
+    if (!fs::exists(status))
+        return HostEntry::None;
+    return fs::is_directory(status) ? HostEntry::Directory : HostEntry::File;
+#endif
+}
+
+static bool host_exists(const fs::path &path) {
+    return host_entry(path) != HostEntry::None;
 }
 
 static bool host_is_directory(const fs::path &path) {
-    std::error_code ignored;
-    return fs::is_directory(path, ignored);
+    return host_entry(path) == HostEntry::Directory;
 }
 
 // Tells if a path goes through a file on its way to the last name, which gives ENOTDIR
 static bool goes_through_file(const fs::path &path) {
     for (fs::path parent = path.parent_path(); !parent.empty() && parent != parent.parent_path(); parent = parent.parent_path()) {
-        if (host_exists(parent))
-            return !host_is_directory(parent);
+        if (const HostEntry entry = host_entry(parent); entry != HostEntry::None)
+            return entry == HostEntry::File;
     }
     return false;
 }
@@ -825,7 +847,7 @@ static bool remove_entry(const fs::path &host_path, std::error_code &error) {
 // Sets the read only attribute of a file and of its open descriptors together
 static int set_read_only_with_open_files(IOState &io, const fs::path &host_path, const bool read_only) {
 #ifdef __SWITCH__
-    // Entries stay writable, and an open holds io.fd_mutex while it calls this
+    // Entries stay writable
     return 0;
 #else
     // The write lock keeps a write from passing the check while the bit changes
@@ -974,8 +996,7 @@ static fs::path modded_path(const IOState &io, VitaIoDevice original_device, con
     if (start == std::string::npos)
         return {};
     const fs::path candidate = root / translated_path.substr(start);
-    std::error_code ec;
-    return fs::is_regular_file(candidate, ec) ? candidate : fs::path{};
+    return host_entry(candidate) == HostEntry::File ? candidate : fs::path{};
 }
 
 fs::path find_mod_file(const IOState &io, VitaIoDevice original_device, const std::string &translated_path, const fs::path &vita_fs_path) {
@@ -1042,26 +1063,34 @@ SceUID open_file(IOState &io, const char *path, const int flags, const SceMode m
         SAVE_NOTE("save: opening %s (flags 0x%X)", system_path.string().c_str(), static_cast<unsigned>(flags));
 #endif
 #ifdef __SWITCH__
-    // The table stays locked until the descriptor is in it, so a path gets one host file
-    const std::unique_lock<std::mutex> open_lock(io.fd_mutex);
+    // One open or close at a time, so a path has one host file. The table stays free for the reads meanwhile.
+    const std::lock_guard<std::mutex> open_lock(io.open_mutex);
     // Another open of a file held open shares its host file
-    const auto held_file = find_held_file(io, system_path);
+    std::shared_ptr<FileStats> held_file;
+    {
+        const std::lock_guard<std::mutex> lock(io.fd_mutex);
+        held_file = find_held_file(io, system_path);
+    }
     const bool held_open = held_file != nullptr;
 #else
     constexpr bool held_open = false;
 #endif
-    if (goes_through_file(system_path))
+    HostEntry entry = held_open ? HostEntry::File : host_entry(system_path);
+    // Only a name that isn't there can have a file on the way to it
+    if (entry == HostEntry::None && goes_through_file(system_path))
         return IO_ERROR(SCE_ERROR_ERRNO_ENOTDIR);
     // A name finds its entry whatever its letter case, so the checks below see that entry
-    if (io.case_isens_find_enabled && !host_exists(system_path)) {
-        if (auto other_case = find_other_case(io, device_for_icase, translated_path, system_path); !other_case.empty())
+    if (io.case_isens_find_enabled && entry == HostEntry::None) {
+        if (auto other_case = find_other_case(io, device_for_icase, translated_path, system_path); !other_case.empty()) {
             system_path = std::move(other_case);
+            entry = host_entry(system_path);
+        }
     }
-    if (host_is_directory(system_path)) {
+    if (entry == HostEntry::Directory) {
         LOG_ERROR("Cannot open directory: {}", system_path);
         return IO_ERROR(SCE_ERROR_ERRNO_EISDIR);
     }
-    if ((flags & (SCE_O_CREAT | SCE_O_EXCL)) == (SCE_O_CREAT | SCE_O_EXCL) && (held_open || host_exists(system_path)))
+    if ((flags & (SCE_O_CREAT | SCE_O_EXCL)) == (SCE_O_CREAT | SCE_O_EXCL) && entry != HostEntry::None)
         return IO_ERROR(SCE_ERROR_ERRNO_EEXIST);
 
     if ((flags & (SCE_O_APPEND | SCE_O_TRUNC)) == (SCE_O_APPEND | SCE_O_TRUNC))
@@ -1072,7 +1101,7 @@ SceUID open_file(IOState &io, const char *path, const int flags, const SceMode m
     const int parent_error = (flags & SCE_O_CREAT) ? check_parent_access(io, path, system_path) : 0;
     // An EXCL create always makes the file itself, so only one of two such opens wins
     const bool exclusive = (flags & (SCE_O_CREAT | SCE_O_EXCL)) == (SCE_O_CREAT | SCE_O_EXCL);
-    if (exclusive || (!held_open && !host_exists(system_path))) {
+    if (exclusive || entry == HostEntry::None) {
         if (!(flags & SCE_O_CREAT)) {
             LOG_MISSING_FILE("Missing file at {} (target path: {})", system_path, path);
             return IO_ERROR(SCE_ERROR_ERRNO_ENOENT);
@@ -1149,9 +1178,7 @@ SceUID open_file(IOState &io, const char *path, const int flags, const SceMode m
     }
     SceUID fd;
     {
-#ifndef __SWITCH__
         std::lock_guard lock(io.fd_mutex);
-#endif
         fd = io.next_fd++;
         // Read here, so a chstat that makes the entry read only either sees this file or comes first
         file->read_only = is_read_only(system_path);
@@ -1761,14 +1788,12 @@ static int find_host_entry(IOState &io, const char *file, const fs::path &vita_f
     if (auto modded = modded_path(io, device_for_icase, translated_path, vita_fs_path); !modded.empty())
         file_path = std::move(modded);
 
-    // A name the host can't hold isn't found
-    std::error_code exists_error;
     if (
 #ifdef __SWITCH__
         // Horizon may refuse to stat a file held open, which is there
         !is_held_open(io, file_path) &&
 #endif
-        !fs::exists(file_path, exists_error)) {
+        !host_exists(file_path)) {
         // A file used as a directory gives ENOTDIR once the case-insensitive lookup misses too
         const int missing_error = goes_through_file(file_path) ? SCE_ERROR_ERRNO_ENOTDIR : SCE_ERROR_ERRNO_ENOENT;
         if (io.case_isens_find_enabled) {
@@ -2058,6 +2083,10 @@ int sync_path(IOState &io, const char *path, const fs::path &vita_fs_path, const
 int close_file(IOState &io, const SceUID fd, const char *export_name) {
     LOG_TRACE_IF(log_file_op, "{}: Closing file fd: {}", export_name, log_hex(fd));
 
+#ifdef __SWITCH__
+    // An open of the same path waits until the host file is closed
+    const std::lock_guard<std::mutex> open_lock(io.open_mutex);
+#endif
     StdFiles::node_type file;
     bool tty = false;
     {
@@ -2242,7 +2271,7 @@ SceUID open_dir(IOState &io, const char *path, const fs::path &vita_fs_path, con
     const auto translated_path = translate_path(path, device, io.device_paths);
 
     const auto entry_path = device::construct_emulated_path(device, translated_path, vita_fs_path, io.redirect_stdio);
-    if (host_exists(entry_path) && !host_is_directory(entry_path))
+    if (host_entry(entry_path) == HostEntry::File)
         return IO_ERROR(SCE_ERROR_ERRNO_ENOTDIR);
     auto dir_path = entry_path / "";
     if (!host_exists(dir_path)) {

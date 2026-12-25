@@ -164,6 +164,11 @@ struct IOState {
     bool game_level = true;
     bool system_io = false;
 
+#ifdef __SWITCH__
+    // Held by an open and a close for as long as they last, taken before fd_mutex
+    std::mutex open_mutex;
+#endif
+    // Only for the tables of descriptors below
     mutable std::mutex fd_mutex;
     // A descriptor is a UID, so 0 is never one
     SceUID next_fd = 1;
