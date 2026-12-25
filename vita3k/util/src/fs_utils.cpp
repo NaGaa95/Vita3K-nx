@@ -180,6 +180,29 @@ bool copy_directory_contents(const fs::path &src_path, const fs::path &dst_path,
     }
 }
 
+bool move_directory_contents(const fs::path &src_path, const fs::path &dst_path) {
+    try {
+        // a folder must not change while it is read
+        std::vector<fs::path> files;
+        fs::create_directories(dst_path);
+        for (const auto &src : fs::recursive_directory_iterator(src_path)) {
+            const fs::path relative_path = src.path().lexically_relative(src_path);
+            if (src.is_directory())
+                fs::create_directories(dst_path / relative_path);
+            else
+                files.push_back(relative_path);
+        }
+        for (const fs::path &file : files) {
+            // the Switch does not rename over a file
+            fs::remove(dst_path / file);
+            fs::rename(src_path / file, dst_path / file);
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 // Gives write access to the entries of one type in a tree, never following a link
 static void add_write_access(const fs::path &path, const fs::file_type type) {
     std::error_code ignored;

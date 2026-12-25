@@ -68,12 +68,10 @@ static bool directory_exists_noexcept(const fs::path &path) {
 
 static int64_t get_path_write_time(const fs::path &path) {
     std::error_code error;
-    if (!fs::exists(path, error) || error)
-        return -1;
-
     const auto write_time = fs::last_write_time(path, error);
     if (error) {
-        LOG_WARN("Failed to read timestamp for '{}': {}", path, error.message());
+        if (error != std::errc::no_such_file_or_directory)
+            LOG_WARN("Failed to read timestamp for '{}': {}", path, error.message());
         return -1;
     }
     return static_cast<int64_t>(write_time.time_since_epoch().count());
@@ -86,12 +84,9 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
 
     std::vector<AppCacheSource> sources;
     const auto append_source = [&](const fs::path &title_path) {
-        if (title_path.empty() || !directory_exists_noexcept(title_path)
-            || title_path.filename() == "." || title_path.filename() == "..")
-            return;
-
         const auto title_id = title_path.filename().generic_string();
-        if (title_id.ends_with("_dec"))
+        // an install has its own folders there, with a dot
+        if (title_id.empty() || title_id.starts_with(".") || title_id.ends_with("_dec"))
             return;
         if (title_id == "NPXS10007" && find_title_license(emuenv.vita_fs_path, title_id).empty())
             return;
@@ -110,18 +105,18 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
         return {};
     }
     while (dirent *entry = readdir(directory)) {
-        const std::string name = entry->d_name;
-        if (name.empty() || name == "." || name == "..")
-            continue;
-        append_source(app_path / name);
+        if (entry->d_type == DT_DIR)
+            append_source(app_path / entry->d_name);
     }
     closedir(directory);
 #else
     std::error_code error;
     fs::directory_iterator entry(app_path, error);
     const fs::directory_iterator end;
-    for (; !error && entry != end; entry.increment(error))
-        append_source(entry->path());
+    for (; !error && entry != end; entry.increment(error)) {
+        if (directory_exists_noexcept(entry->path()))
+            append_source(entry->path());
+    }
     if (error) {
         LOG_WARN("Stopped scanning app directory '{}': {}", app_path, error.message());
     }
@@ -306,7 +301,7 @@ static SharedAppDataUsage find_shared_app_data(
     SharedAppDataUsage usage{};
     while (it != fs::directory_iterator{}) {
         const auto other_app_path{ it->path().filename().string() };
-        if (other_app_path != app_path && !other_app_path.ends_with("_dec")) {
+        if (other_app_path != app_path && !other_app_path.starts_with(".") && !other_app_path.ends_with("_dec")) {
             const bool is_app_directory = fs::is_directory(it->path(), err);
             if (err) {
                 LOG_WARN("Unable to inspect installed app '{}': {}", it->path(), err.message());

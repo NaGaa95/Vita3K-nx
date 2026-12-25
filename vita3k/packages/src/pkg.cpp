@@ -263,6 +263,10 @@ bool decrypt_install_nonpdrm(EmuEnvState &emuenv, const fs::path &drmlicpath, co
         remove_path_checked(title_id_dst, "failed NoNpDrm output");
         return false;
     }
+    if (!decrypted_sizes_match(title_id_src, title_id_dst)) {
+        remove_path_checked(title_id_dst, "truncated NoNpDrm output");
+        return false;
+    }
 
     if (!emuenv.app_info.app_category.contains("gp") && !copy_license(emuenv, drmlicpath)) {
         remove_path_checked(title_id_dst, "uncommitted NoNpDrm output");
@@ -297,6 +301,10 @@ bool decrypt_install_nonpdrm_from(EmuEnvState &emuenv, const fs::path &drmlicpat
 
     if (execute(zRIF, title_id_src, title_id_dst, f00d_enc_type, f00d_arg, pfs_progress) < 0) {
         remove_path_checked(title_id_dst, "failed NoNpDrm output");
+        return false;
+    }
+    if (!decrypted_sizes_match(title_id_src, title_id_dst)) {
+        remove_path_checked(title_id_dst, "truncated NoNpDrm output");
         return false;
     }
 
@@ -538,7 +546,7 @@ bool install_pkg(const fs::path &pkg_path, EmuEnvState &emuenv, std::string &p_z
     case PkgType::PKG_TYPE_VITA_PATCH:
         content_final_path = ux0_path / "patch" / emuenv.app_info.app_title_id;
         // Vita3K's existing semantics overlay an update into ux0/app rather than
-        // retaining ux0/patch. Build that overlay in a sibling transaction tree.
+        // retaining ux0/patch.
         install_final_path = ux0_path / "app" / emuenv.app_info.app_title_id;
         emuenv.app_info.app_title += " (Update)";
         break;
@@ -567,6 +575,17 @@ bool install_pkg(const fs::path &pkg_path, EmuEnvState &emuenv, std::string &p_z
         return false;
     if (!remove_path_checked(fs_utils::path_concat(path, "_dec"), "stale decrypted PKG staging directory"))
         return false;
+
+    // A full card or a damaged package ends this early
+    const struct Leftovers {
+        fs::path extracted;
+        fs::path decrypted;
+        ~Leftovers() {
+            std::error_code ignored;
+            fs_utils::remove_path(extracted, ignored);
+            fs_utils::remove_path(decrypted, ignored);
+        }
+    } leftovers{ path, fs_utils::path_concat(path, "_dec") };
 
     auto decrypt_aes_ctr = [&](uint64_t offset, unsigned char *data, size_t size) {
         if (size > static_cast<size_t>(INT_MAX))
@@ -744,33 +763,23 @@ bool install_pkg(const fs::path &pkg_path, EmuEnvState &emuenv, std::string &p_z
         return false;
     }
 
-    if (is_patch) {
-        bool app_exists = false;
-        if (!path_exists_checked(install_final_path, "base app", app_exists))
-            return false;
-        if (app_exists && !fs_utils::copy_directory_contents(install_final_path, commit_staged_path)) {
-            LOG_ERROR("Failed to stage base app '{}' for update", install_final_path);
-            return false;
-        }
-        if (!fs_utils::copy_directory_contents(title_id_src, commit_staged_path)) {
-            LOG_ERROR("Failed to overlay staged update '{}'", title_id_src);
-            return false;
-        }
-        if (!remove_path_checked(title_id_src, "decrypted patch staging directory"))
-            return false;
-    }
-
-    // Apps and patches require a durable license before their directory swap.
+    // Apps and patches require a durable license before their files are in place.
     if ((type == PkgType::PKG_TYPE_VITA_APP || is_patch) && !create_license(emuenv, zRIF))
         return false;
 
-    if (!commit_staged_replace(install_final_path, commit_staged_path, backup_path))
-        return false;
-
     if (is_patch) {
+        // A copy of the whole game for this would take minutes, and its size again on the card. A package that was cut
+        // off here can be installed again.
+        if (!fs_utils::move_directory_contents(title_id_src, install_final_path)) {
+            LOG_ERROR("Failed to put the files of the update in '{}'", install_final_path);
+            return false;
+        }
+        remove_path_checked(title_id_src, "decrypted patch staging directory");
         fs_utils::remove_path(content_final_path, fs_error);
         if (fs_error)
             LOG_WARN("Update installed, but failed to remove legacy patch directory '{}': {}", content_final_path, fs_error.message());
+    } else if (!commit_staged_replace(install_final_path, commit_staged_path, backup_path)) {
+        return false;
     }
 
     if (progress_callback)

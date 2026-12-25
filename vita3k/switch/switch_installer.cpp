@@ -753,18 +753,24 @@ static bool archive_only_patches(const fs::path &archive_path) {
 static bool replace_folder(const fs::path &source, const fs::path &destination);
 static bool folder_paths_overlap(const fs::path &source, const fs::path &destination);
 
-static bool copy_tree_with_progress(const fs::path &source, const fs::path &destination, InstallerUI &ui, bool merge = false) {
+static bool copy_tree_with_progress(const fs::path &source, const fs::path &destination, InstallerUI &ui) {
     std::error_code ec;
-    const fs::path staged = merge ? destination : destination.parent_path() / ("." + destination.filename().string() + ".copying");
+    const fs::path staged = destination.parent_path() / ("." + destination.filename().string() + ".copying");
     if (folder_paths_overlap(source, staged)) {
         LOG_ERROR("Installer: source overlaps the copy destination '{}': '{}'", staged.string(), source.string());
         return false;
     }
-    if (!merge) {
-        fs_utils::remove_path(staged, ec);
-        if (ec)
-            return false;
-    }
+    fs_utils::remove_path(staged, ec);
+    if (ec)
+        return false;
+    // Without them a full card stays full
+    const struct Leftovers {
+        const fs::path &path;
+        ~Leftovers() {
+            std::error_code ignored;
+            fs_utils::remove_path(path, ignored);
+        }
+    } leftovers{ staged };
     fs::create_directories(staged, ec);
     if (ec)
         return false;
@@ -825,7 +831,7 @@ static bool copy_tree_with_progress(const fs::path &source, const fs::path &dest
         LOG_ERROR("Installer: folder copy failed: {}", ec.message());
         return false;
     }
-    if (!merge && !replace_folder(staged, destination))
+    if (!replace_folder(staged, destination))
         return false;
     ui.progress(100);
     fsdevCommitDevice("sdmc");
@@ -972,7 +978,7 @@ static int install_folder(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &
                 }
                 if (ok && is_patch) {
                     ui.step("Applying update: " + label);
-                    ok = copy_tree_with_progress(destination, app_dir, ui, true);
+                    ok = fs_utils::move_directory_contents(destination, app_dir);
                     if (ok)
                         fs_utils::remove_path(destination);
                 }

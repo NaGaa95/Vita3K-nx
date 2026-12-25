@@ -2359,7 +2359,7 @@ SceUID read_dir(IOState &io, const SceUID fd, SceIoDirent *dent, const fs::path 
 bool copy_path(const fs::path &src_path, const fs::path &vita_fs_path, const std::string &app_title_id, const std::string &app_category) {
     if (app_category.contains("gp")) {
         const auto app_path{ vita_fs_path / "ux0/app" / app_title_id };
-        if (!fs_utils::copy_directory_contents(src_path, app_path))
+        if (!fs_utils::move_directory_contents(src_path, app_path))
             return false;
 
         std::error_code ec{};
