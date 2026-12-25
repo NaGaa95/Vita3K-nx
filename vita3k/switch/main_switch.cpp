@@ -125,9 +125,12 @@ void switch_write_shared_fonts() {
         PlFontData data = {};
         if (stat(path.c_str(), &st) == 0 || R_FAILED(plGetSharedFontByType(&data, font.type)) || !data.address)
             continue;
+        // FS takes no buffers in shared memory, and libnx then writes them 4 KiB at a time
+        const char *const shared = static_cast<const char *>(data.address);
+        const std::vector<char> bytes(shared, shared + data.size);
         const std::string part = path + ".part";
         FILE *f = std::fopen(part.c_str(), "wb");
-        const bool written = f && std::fwrite(data.address, 1, data.size, f) == data.size;
+        const bool written = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         if (f && std::fclose(f) != 0)
             continue;
         if (written && std::rename(part.c_str(), path.c_str()) == 0)
