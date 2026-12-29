@@ -21,6 +21,7 @@
 #include <config/state.h>
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <renderer/functions.h>
 #include <util/align.h>
 #include <util/log.h>
 
@@ -35,6 +36,15 @@
 namespace renderer::deko3d {
 
 static void record_draw_rect(DKContext &context) {
+    // The draw can reach past the viewport, in the guard band
+    const DkScissor &drawn = context.scissor_set;
+    if (drawn.width && drawn.height) {
+        context.draw_rect_x0 = std::min(context.draw_rect_x0, static_cast<int32_t>(drawn.x));
+        context.draw_rect_y0 = std::min(context.draw_rect_y0, static_cast<int32_t>(drawn.y));
+        context.draw_rect_x1 = std::max(context.draw_rect_x1, static_cast<int32_t>(drawn.x + drawn.width));
+        context.draw_rect_y1 = std::max(context.draw_rect_y1, static_cast<int32_t>(drawn.y + drawn.height));
+    }
+
     const float vx1f = context.viewport.x + context.viewport.width;
     const float vy1f = context.viewport.y + context.viewport.height;
     if (!std::isfinite(context.viewport.x) || !std::isfinite(context.viewport.y)
@@ -56,11 +66,6 @@ static void record_draw_rect(DKContext &context) {
 
     if (x1 <= x0 || y1 <= y0)
         return;
-
-    context.draw_rect_x0 = std::min(context.draw_rect_x0, x0);
-    context.draw_rect_y0 = std::min(context.draw_rect_y0, y0);
-    context.draw_rect_x1 = std::max(context.draw_rect_x1, x1);
-    context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
 
     const uint32_t max_pixels = context.state.surface_sync_max_pixels.load(std::memory_order_relaxed);
     const float scale = context.state.res_multiplier * context.state.res_multiplier;
@@ -345,7 +350,17 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     const bool is_line_draw = type == SCE_GXM_PRIMITIVE_LINES
         || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_LINE
         || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
-    flush_dynamic_state(context, is_line_draw);
+    // The surface is twice as large with MSAA and no downscale. The guest viewport is not halved for a surface of half the
+    // size of the render target (surface_downscale).
+    const bool has_msaa = context.render_target->multisample_mode;
+    const bool has_downscale = record.color_surface.downscale;
+    const float units_per_pixel = (has_msaa && !has_downscale) ? 2.0f : 1.0f;
+    const float viewport_scale = state.res_multiplier * context.surface_downscale;
+    const float screen_width = context.render_target->width / state.res_multiplier;
+    const float screen_height = context.render_target->height / state.res_multiplier;
+    static constexpr HostViewportLimits viewport_limits{ .max_size = { 16384.0f, 16384.0f }, .bounds = { -32768.0f, 32767.0f } };
+    const float guard_band = get_host_guard_band(record, units_per_pixel, viewport_scale, screen_width / context.surface_downscale, screen_height / context.surface_downscale, viewport_limits);
+    flush_dynamic_state(context, is_line_draw, guard_band, units_per_pixel);
 
 #ifndef __SWITCH2__
     if (!maskupdate)
@@ -362,8 +377,6 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         context.curr_frag_ublock.set_texture_count(frag_render_data->texture_count);
     }
 
-    const bool has_msaa = context.render_target->multisample_mode;
-    const bool has_downscale = record.color_surface.downscale;
     float pixel_scale = state.res_multiplier;
     if (has_msaa && !has_downscale)
         pixel_scale *= 2;
@@ -371,14 +384,24 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         pixel_scale /= 2;
 
     auto &vert_ublock = context.curr_vert_ublock.base_block;
-    vert_ublock.viewport_flip = record.viewport_flip;
+    // the viewport flips: the shader only shrinks to it, as it is larger by the guard band, and mirrors
+    vert_ublock.viewport_flip = { (record.viewport_flat ? 1.0f : record.viewport_flip[0]) / guard_band, 1.0f / guard_band, 1.0f, 1.0f };
     vert_ublock.viewport_flag = (record.viewport_flat) ? 0.0f : 1.0f;
     vert_ublock.z_offset = record.z_offset;
     vert_ublock.z_scale = record.z_scale;
     vert_ublock.point_scale = pixel_scale;
     vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(record) ? 1.0f : 0.0f;
-    vert_ublock.screen_width = context.render_target->width / state.res_multiplier;
-    vert_ublock.screen_height = context.render_target->height / state.res_multiplier;
+    vert_ublock.screen_width = screen_width;
+    vert_ublock.screen_height = screen_height;
+    // in the units of screen_width
+    vert_ublock.viewport_x_offset = record.viewport_xy[0] * context.surface_downscale;
+    vert_ublock.viewport_y_offset = record.viewport_xy[1] * context.surface_downscale;
+    vert_ublock.viewport_x_scale = record.viewport_xy[2] * context.surface_downscale;
+    vert_ublock.viewport_y_scale = record.viewport_xy[3] * context.surface_downscale;
+    vert_ublock.units_per_pixel = units_per_pixel * context.surface_downscale;
+    // the polygon mode is only for triangles
+    const bool draws_corners = record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT && type != SCE_GXM_PRIMITIVE_LINES && type != SCE_GXM_PRIMITIVE_POINTS;
+    vert_ublock.corner_size = draws_corners ? static_cast<float>(record.line_width) * viewport_scale : 0.0f;
 
     if (context.info_blocks_stale || context.curr_vert_ublock.changed || memcmp(&context.prev_vert_ublock, &vert_ublock, sizeof(vert_ublock)) != 0) {
         const uint32_t size = shader::RenderVertUniformBlockExtended::get_size(0, context.curr_vert_ublock.texture_count, true);

@@ -49,7 +49,7 @@ fs::path list_to_read(const fs::path &path);
 
 // A program is translated again for textures with another type or number of components, see shader::Hints.
 // Sets the hashes of the record to those of the shaders for the programs and textures of the next draw.
-void update_shader_hashes(Context &context, const MemState &mem);
+void update_shader_hashes(Context &context, const MemState &mem, const FeatureState &features);
 
 // Whether programs are translated differently for textures of these formats
 bool needs_other_shaders(SceGxmTextureFormat format, SceGxmTextureFormat other);

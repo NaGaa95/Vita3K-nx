@@ -25,6 +25,7 @@
 #include <gxm/types.h>
 #include <renderer/functions.h>
 #include <renderer/shaders.h>
+#include <shader/gxp_parser.h>
 #include <util/align.h>
 #include <vkutil/vkutil.h>
 
@@ -109,13 +110,8 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         return;
     }
 
-    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
-    if (hint != format) {
-        if (needs_other_shaders(hint, format))
-            context.refresh_pipeline = true;
-        hint = format;
-    }
-
+    renderer::texture::remove_unused_filters(texture);
+    SceGxmTextureFormat new_hint = format;
     std::optional<TextureLookupResult> lookup_result = std::nullopt;
     vk::Sampler sampler;
 
@@ -128,6 +124,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     if (already_bound) {
         lookup_result = TextureLookupResult{ bound.view, bound.layout, bound.format };
         sampler = bound.sampler;
+        new_hint = bound.hint;
     }
 
     SceGxmColorBaseFormat format_target_of_texture;
@@ -183,6 +180,8 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         context.state.surface_cache.note_texture_memory_read(texture);
         renderer::texture::finish_writes_to_texture(context.state, mem, texture);
         texture_cache.cache_and_bind_texture(texture, mem);
+        if (texture_cache.is_other_format_bound())
+            new_hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         auto &image = texture_cache.current_texture->texture;
         lookup_result = TextureLookupResult{
             image.view,
@@ -192,7 +191,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         sampler = texture_cache.get_retrieved_sampler();
         // the palette is checked each time
         if (!gxm::is_paletted_format(base_format))
-            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.get_binding(), image.view, sampler, image.layout, image.format };
+            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.get_binding(), image.view, sampler, image.layout, image.format, new_hint };
     }
 
     if (!is_vertex) {
@@ -203,6 +202,13 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         // the pipeline is specialized on the cast units
         if (cast_units != old_cast_units)
             context.refresh_pipeline = true;
+    }
+
+    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
+    if (hint != new_hint) {
+        if (needs_other_shaders(hint, new_hint))
+            context.refresh_pipeline = true;
+        hint = new_hint;
     }
 
     const vk::ImageLayout layout = vkutil::get_underlying_layout(lookup_result->layout);
@@ -353,15 +359,7 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
 
     // check for linear filtering on depth support
     const vk::FormatProperties depth_linear = state.physical_device.getFormatProperties(state.deep_stencil_use);
-    const vk::FormatProperties x8d24_support = state.physical_device.getFormatProperties(vk::Format::eX8D24UnormPack32);
     support_depth_linear_filtering = static_cast<bool>(depth_linear.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
-    support_x8d24 = static_cast<bool>(x8d24_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment);
-
-    // other format
-    const vk::FormatProperties e5rgb9_support = state.physical_device.getFormatProperties(vk::Format::eE5B9G9R9UfloatPack32);
-    const vk::FormatProperties a2rgb10_support = state.physical_device.getFormatProperties(vk::Format::eA2R10G10B10UnormPack32);
-    support_e5rgb9 = static_cast<bool>(e5rgb9_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
-    support_a2rgb10 = static_cast<bool>(a2rgb10_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
     // TODO: PVRTC is mapped to RGBA8, so keep software decoding until native PVRTC formats are mapped.
     support_pvrt = false;
@@ -445,7 +443,7 @@ static uint32_t get_image_memory_upper_bound(const SceGxmTexture &gxm_texture, c
 }
 
 void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
-    const SceGxmTextureFormat format = gxm::get_format(gxm_texture);
+    const SceGxmTextureFormat format = renderer::texture::get_upload_format(gxm::get_format(gxm_texture));
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
 
     const vk::ComponentMapping swizzle = texture::translate_swizzle(format);
@@ -475,7 +473,8 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
 
     current_texture->mip_count = mip_count;
     current_texture->is_cube = is_cube;
-    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, base_format);
+    // the stride is in texels of the guest format
+    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, gxm::get_base_format(gxm::get_format(gxm_texture)));
     if (mip_count > 1)
         // using mips, the overall memory needed will be 4/3 of the base memory
         // round up to 3/2

@@ -79,6 +79,7 @@ struct CastedTexture {
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    Swizzle swizzle = rgba_mapping;
     // one half of the texels, at the size of the surface
     bool is_word_copy = false;
     // view with the opposite gamma, BLANK_IMAGE_SLOT if there is none
@@ -119,6 +120,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     int32_t written_y1 = 0;
 
     SceGxmColorBaseFormat format;
+    // The format with the component order of the last scene, the image can have more components (get_image_format)
+    SceGxmColorFormat guest_format;
     Swizzle swizzle;
 
     Ptr<void> data;
@@ -186,15 +189,26 @@ struct SyncedSurface {
     Ptr<void> data;
     uint32_t total_bytes;
     uint32_t stride_bytes;
-    SceGxmColorBaseFormat format;
+    uint16_t width;
+    uint16_t height;
+    // with the component order it was copied with
+    SceGxmColorFormat format;
     DkImageFormat image_format;
-    Swizzle swizzle;
+};
+
+// What a copy of the image of a surface holds
+HostPixels get_host_pixels(SceGxmColorFormat format, DkImageFormat image_format);
+
+// The depth or the stencil of an image, with the component order of a texture
+struct DepthStencilView {
+    uint32_t slot;
+    DkDsSource source;
+    Swizzle mapping;
 };
 
 struct DepthSurfaceView {
     Image image;
-    uint32_t depth_slot = BLANK_IMAGE_SLOT;
-    uint32_t stencil_slot = BLANK_IMAGE_SLOT;
+    std::vector<DepthStencilView> views;
     // used so that we copy the depth stencil at most once per scene
     uint64_t scene_timestamp;
     uint32_t delta_col;
@@ -215,9 +229,8 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     bool depth_content_stored = true;
     Address last_scene_color_addr = 0;
 
-    // used when reading from this depth stencil in a shader with texture viewport enabled
-    uint32_t depth_slot = BLANK_IMAGE_SLOT;
-    uint32_t stencil_slot = BLANK_IMAGE_SLOT;
+    // used when reading from the whole surface in a shader
+    std::vector<DepthStencilView> views;
 
     // used when texture viewport is not enabled
     std::vector<DepthSurfaceView> read_surfaces;
@@ -316,6 +329,8 @@ private:
     // before the scene
     void clear_color_image(const Image &image);
     void clear_depth_stencil_image(const Image &image);
+    void set_stencil_address(DepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data);
+    uint32_t retrieve_depth_stencil_view(const Image &image, std::vector<DepthStencilView> &views, DkDsSource source, const Swizzle &mapping);
 
     // Shows what the game wrote itself to the memory of a surface: copies a part of it to the image, before the scene
     bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, DkScissor region);
@@ -331,7 +346,7 @@ private:
 #endif
 
     // On the completion thread, before it writes to the memory of a surface: empty if the surface was destroyed since
-    std::optional<SyncedSurface> begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation);
+    std::optional<SyncedSurface> begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation, SceGxmColorFormat format);
     // and once the memory has everything the surface had
     void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation, const SyncedSurface &surface);
 

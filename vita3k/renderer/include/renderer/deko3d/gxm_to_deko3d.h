@@ -51,7 +51,7 @@ DkStencilOp translate_stencil_op(SceGxmStencilOp stencil_op);
 DkIdxFormat translate_index_format(SceGxmIndexFormat format);
 
 namespace color {
-DkImageFormat translate_surface_format(SceGxmColorBaseFormat base_format);
+DkImageFormat translate_surface_format(SceGxmColorFormat format);
 Swizzle translate_swizzle(SceGxmColorFormat format);
 } // namespace color
 

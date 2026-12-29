@@ -18,6 +18,8 @@
 #include <renderer/vulkan/gxm_to_vulkan.h>
 
 #include <gxm/functions.h>
+#include <renderer/color_store.h>
+#include <renderer/functions.h>
 #include <util/log.h>
 
 namespace renderer::vulkan {
@@ -282,9 +284,14 @@ static constexpr vk::ComponentMapping swizzle_gba1 = { Swizzle::eG, Swizzle::eB,
 
 namespace color {
 
-static vk::ComponentMapping translate_swizzle1() {
-    // A one-channel surface always stores its sourced component in red.
-    return swizzle_r001;
+static vk::ComponentMapping translate_swizzle1(SceGxmColorSwizzle1Mode mode) {
+    switch (mode) {
+    case SCE_GXM_COLOR_SWIZZLE1_R:
+        return swizzle_r001;
+    default:
+        LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
+        return swizzle_identity;
+    }
 }
 
 static vk::ComponentMapping translate_swizzle2(SceGxmColorSwizzle2Mode mode) {
@@ -376,9 +383,24 @@ static vk::ComponentMapping translate_swizzle4_a1r5g5b5(SceGxmColorSwizzle4Mode 
 }
 
 vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
-    // U8_A surfaces are canonicalized to the host red channel by the shader recompiler.
-    if (format == SCE_GXM_COLOR_FORMAT_U8_A)
-        return swizzle_r001;
+    // The image has more components than the format, see get_image_format()
+    switch (format) {
+    case SCE_GXM_COLOR_FORMAT_U8_A:
+    case SCE_GXM_COLOR_FORMAT_S8_A:
+        return swizzle_000r;
+    case SCE_GXM_COLOR_FORMAT_U16_G:
+    case SCE_GXM_COLOR_FORMAT_S16_G:
+    case SCE_GXM_COLOR_FORMAT_F16_G:
+        return { Swizzle::eZero, Swizzle::eR, Swizzle::eZero, Swizzle::eOne };
+    case SCE_GXM_COLOR_FORMAT_U8U8_RA:
+    case SCE_GXM_COLOR_FORMAT_S8S8_RA:
+        return { Swizzle::eG, Swizzle::eZero, Swizzle::eZero, Swizzle::eR };
+    case SCE_GXM_COLOR_FORMAT_U8U8_AR:
+    case SCE_GXM_COLOR_FORMAT_S8S8_AR:
+        return { Swizzle::eR, Swizzle::eZero, Swizzle::eZero, Swizzle::eG };
+    default:
+        break;
+    }
 
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
     const uint32_t swizzle = format & SCE_GXM_COLOR_SWIZZLE_MASK;
@@ -389,7 +411,7 @@ vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_S16:
     case SCE_GXM_COLOR_BASE_FORMAT_F16:
     case SCE_GXM_COLOR_BASE_FORMAT_F32:
-        return translate_swizzle1();
+        return translate_swizzle1(static_cast<SceGxmColorSwizzle1Mode>(swizzle));
 
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8:
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8:
@@ -400,9 +422,12 @@ vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
         return translate_swizzle2(static_cast<SceGxmColorSwizzle2Mode>(swizzle));
 
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
-    case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
     case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
         return translate_swizzle3(static_cast<SceGxmColorSwizzle3Mode>(swizzle));
+
+    // Red is always in the lowest bits of the image
+    case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
+        return translate_swizzle3(SCE_GXM_COLOR_SWIZZLE3_BGR);
 
     case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
         return translate_swizzle3_bgr(static_cast<SceGxmColorSwizzle3Mode>(swizzle));
@@ -411,10 +436,12 @@ vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8S8S8:
     case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
     case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
-    // TODO: the swizzle for the following format is not fully supported
-    case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         return translate_swizzle4(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
+
+    // The alpha is always in the highest bits of the image
+    case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
+        return translate_swizzle4(with_high_alpha(static_cast<SceGxmColorSwizzle4Mode>(swizzle)));
 
     case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
         return translate_swizzle4_abgr(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
@@ -470,8 +497,6 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
         return vk::Format::eR5G6B5UnormPack16;
     case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
         return vk::Format::eB10G11R11UfloatPack32;
-    case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
-        return vk::Format::eR16G16B16A16Sfloat;
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
         // 24 bit packed RGB is not supported (on many GPUs), use rgba8 instead
         return vk::Format::eR8G8B8A8Unorm;
@@ -486,10 +511,10 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
         return vk::Format::eR4G4B4A4UnormPack16;
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
-        // TODO: only ABGR or ARGB swizzle is supported with this format
-        return vk::Format::eA2R10G10B10UnormPack32;
+        return vk::Format::eA2B10G10R10UnormPack32;
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
-        // This format is not supported on modern GPUs, give something bigger
+    case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
+        // Modern GPUs don't have the first one and can't draw to the second one, give something bigger
         return vk::Format::eR16G16B16A16Sfloat;
 
     default:
@@ -498,10 +523,22 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
     }
 }
 
-vk::Format translate_surface_format(SceGxmColorBaseFormat base_format, bool support_native_rgba4, bool use_shader_interlock) {
-    // Interlock uses a typed rgba8 storage image; SPIR-V has no rgba4 image format.
-    if (base_format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && (!support_native_rgba4 || use_shader_interlock))
-        return vk::Format::eR8G8B8A8Unorm;
+vk::Format translate_surface_format(SceGxmColorFormat format, bool support_native_rgba4, bool use_shader_interlock) {
+    const SceGxmColorBaseFormat base_format = get_image_format(format);
+    switch (base_format) {
+    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
+        if (!support_native_rgba4)
+            return vk::Format::eR8G8B8A8Unorm;
+        [[fallthrough]];
+    case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
+    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
+        // Interlock uses a typed storage image, and SPIR-V has no image format for these
+        if (use_shader_interlock)
+            return vk::Format::eR8G8B8A8Unorm;
+        break;
+    default:
+        break;
+    }
 
     return translate_format(base_format);
 }
@@ -625,6 +662,14 @@ static vk::ComponentMapping translate_swizzle4_abgr(SceGxmTextureSwizzle4Mode mo
         return swizzle_rgba;
     case SCE_GXM_TEXTURE_SWIZZLE4_BGRA:
         return swizzle_bgra;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1BGR:
+        return swizzle_abg1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1RGB:
+        return swizzle_gba1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_RGB1:
+        return swizzle_rgb1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_BGR1:
+        return swizzle_bgr1;
     default:
         LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
         return {};
@@ -685,34 +730,6 @@ static vk::ComponentMapping translate_swizzleyuv422(SceGxmTextureSwizzleYUV422Mo
     }
 }
 
-static vk::ComponentMapping translate_swizzle4_a1rgb(SceGxmTextureSwizzle4Mode mode) {
-    switch (mode) {
-    case SCE_GXM_TEXTURE_SWIZZLE4_ARGB:
-        return swizzle_rgba;
-    case SCE_GXM_TEXTURE_SWIZZLE4_ABGR:
-        return swizzle_bgra;
-    case SCE_GXM_TEXTURE_SWIZZLE4_1RGB:
-        return swizzle_rgb1;
-    case SCE_GXM_TEXTURE_SWIZZLE4_1BGR:
-        return swizzle_bgr1;
-    case SCE_GXM_TEXTURE_SWIZZLE4_RGBA:
-        LOG_WARN_ONCE("Unsupported texture format U5U5U5U1_RGBA, colors will be wrong");
-        return translate_swizzle4_abgr(mode);
-    case SCE_GXM_TEXTURE_SWIZZLE4_BGRA:
-        LOG_WARN_ONCE("Unsupported texture format U5U5U5U1_BGRA, colors will be wrong");
-        return translate_swizzle4_abgr(mode);
-    case SCE_GXM_TEXTURE_SWIZZLE4_RGB1:
-        LOG_WARN_ONCE("Unsupported texture format U5U5U5X1_RGB1, colors will be wrong");
-        return {};
-    case SCE_GXM_TEXTURE_SWIZZLE4_BGR1:
-        LOG_WARN_ONCE("Unsupported texture format U5U5U5X1_BGR1, colors will be wrong");
-        return {};
-    default:
-        LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
-        return {};
-    }
-}
-
 vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
     const uint32_t swizzle = format & SCE_GXM_TEXTURE_SWIZZLE_MASK;
@@ -749,10 +766,13 @@ vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
     // 3 components
     case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8:
-    case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
     case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
         return translate_swizzle3(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
+
+    // Red is always in the lowest bits of the image
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
+        return translate_swizzle3(SCE_GXM_TEXTURE_SWIZZLE3_BGR);
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
         return translate_swizzle3_bgr(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
@@ -770,13 +790,15 @@ vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP:
-    // TODO: the following is not fully supported
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC1:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC2:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC3:
         return translate_swizzle4(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
+
+    // The alpha is always in the highest bits of the image
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
+        return translate_swizzle4(renderer::texture::with_high_alpha(static_cast<SceGxmTextureSwizzle4Mode>(swizzle)));
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4:
         return translate_swizzle4_abgr(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
@@ -811,13 +833,12 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
         return vk::Format::eR16Snorm;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16:
         return vk::Format::eR16Sfloat;
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
-        return vk::Format::eR32Uint;
-    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
-        return vk::Format::eR32Sint;
     case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
+    // Shaders sample 32 bit integers as the floats with the same bits
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
         return vk::Format::eR32Sfloat;
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8:
@@ -831,7 +852,6 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16F16:
         return vk::Format::eR16G16Sfloat;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
-        return vk::Format::eR32G32Uint;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
         return vk::Format::eR32G32Sfloat;
 
@@ -877,8 +897,7 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
         // U5U5U5U1 variants are converted on upload, see translate_swizzle4_a1r5g5b5
         return vk::Format::eA1R5G5B5UnormPack16;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
-        // TODO: same as for the color format
-        return vk::Format::eA2R10G10B10UnormPack32;
+        return vk::Format::eA2B10G10R10UnormPack32;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
         // not supported by modern GPUs
         return vk::Format::eR16G16B16A16Sfloat;

@@ -100,6 +100,8 @@ struct VKState : public renderer::State {
     vk::PhysicalDeviceMemoryProperties physical_device_memory;
     std::vector<vk::QueueFamilyProperties> physical_device_queue_families;
     vk::Format deep_stencil_use;
+    // Whether images of this format can be scaled with a blit
+    bool can_scale_depth = false;
 
     vma::Allocator allocator;
 
@@ -191,7 +193,7 @@ struct VKState : public renderer::State {
     bool create(std::unique_ptr<renderer::State> &state, const Config &config);
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
     void cleanup() override;
-    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
+    void end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) override;
     bool wait_fence(uint64_t fence, bool wait) override;
     void store_transfer_source(MemState &mem, Address address, uint32_t size) override {
         surface_cache.store_transfer_source(address, size);

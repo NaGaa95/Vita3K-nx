@@ -45,19 +45,14 @@ void sync_clipping(VKContext &context) {
         // make the scissor the size of the framebuffer
         context.scissor = vk::Rect2D{ { 0, 0 }, { context.render_target->width, context.render_target->height } };
         break;
+    // a PS Vita draws only inside the region, whole tiles of it, whichever mode is not NONE
     case SCE_GXM_REGION_CLIP_ALL:
-        context.scissor = vk::Rect2D{};
-        break;
     case SCE_GXM_REGION_CLIP_OUTSIDE:
+    case SCE_GXM_REGION_CLIP_INSIDE:
         context.scissor = vk::Rect2D{
             { static_cast<int32_t>(scissor_x * res_multiplier), static_cast<int32_t>(scissor_y * res_multiplier) },
             { static_cast<uint32_t>(scissor_w * res_multiplier), static_cast<uint32_t>(scissor_h * res_multiplier) }
         };
-        break;
-    case SCE_GXM_REGION_CLIP_INSIDE:
-        // TODO: Implement SCE_GXM_REGION_CLIP_INSIDE
-        LOG_WARN("STUB SCE_GXM_REGION_CLIP_INSIDE");
-        context.scissor = vk::Rect2D{ { 0, 0 }, { context.render_target->width, context.render_target->height } };
         break;
     }
 
@@ -76,6 +71,7 @@ void sync_clipping(VKContext &context) {
         return;
 
     context.render_cmd.setScissor(0, context.scissor);
+    context.scissor_set = context.scissor;
 }
 
 void sync_stencil_func(VKContext &context, const bool is_back) {
@@ -171,13 +167,17 @@ void sync_point_line_width(VKContext &context, const bool is_front) {
     }
 }
 
-void sync_line_viewport_offset(VKContext &context, const bool is_line_draw) {
-    if (context.line_viewport_offset == is_line_draw)
+void sync_draw_viewport(VKContext &context, const bool is_line_draw, const float guard_band) {
+    if (context.line_viewport_offset == is_line_draw && context.viewport_growth == guard_band)
         return;
 
+    vk::Viewport vp = context.viewport;
+    vp.x -= vp.width * (guard_band - 1.0f) * 0.5f;
+    vp.y -= vp.height * (guard_band - 1.0f) * 0.5f;
+    vp.width *= guard_band;
+    vp.height *= guard_band;
     // Match SGX543's top-left line expansion ([p - w/2, p + w/2)) against Vulkan's
     // diamond-exit rule by shifting line draws -0.25 guest pixels in window space.
-    vk::Viewport vp = context.viewport;
     if (is_line_draw) {
         const float delta = -0.25f * context.state.res_multiplier * context.surface_downscale;
         vp.x += delta;
@@ -185,6 +185,7 @@ void sync_line_viewport_offset(VKContext &context, const bool is_line_draw) {
     }
     context.render_cmd.setViewport(0, vp);
     context.line_viewport_offset = is_line_draw;
+    context.viewport_growth = guard_band;
 }
 
 void sync_viewport_flat(VKContext &context) {
@@ -202,6 +203,7 @@ void sync_viewport_flat(VKContext &context) {
         return;
     context.render_cmd.setViewport(0, context.viewport);
     context.line_viewport_offset = false;
+    context.viewport_growth = 1.0f;
 }
 
 static void apply_viewport_real(VKContext &context) {
@@ -233,13 +235,11 @@ static void apply_viewport_real(VKContext &context) {
         return;
     context.render_cmd.setViewport(0, context.viewport);
     context.line_viewport_offset = false;
+    context.viewport_growth = 1.0f;
 }
 
 void sync_viewport_real(VKContext &context, const float xOffset, const float yOffset, const float zOffset,
     const float xScale, const float yScale, const float zScale) {
-    if (xScale < 0)
-        LOG_ERROR("Game is using a viewport with negative width!");
-
     context.viewport_is_flat = false;
     context.viewport_x_offset = xOffset;
     context.viewport_y_offset = yOffset;

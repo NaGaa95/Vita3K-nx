@@ -165,6 +165,7 @@ struct BufferSyncRequest {
     ColorSurfaceCacheInfo *cache_info = nullptr;
     uint32_t generation = 0;
     uint32_t sync_generation = 0;
+    SceGxmColorFormat format{};
     bool partial = false;
 };
 
@@ -174,6 +175,8 @@ struct PostSurfaceSyncRequest {
     uint32_t generation;
     // skips recording synced_hash if the surface was bound again since
     uint32_t sync_generation;
+    // the component order can be another one by then too
+    SceGxmColorFormat format;
     DkScissor rect;
     // in the format of its image
     const uint8_t *source;
@@ -221,6 +224,8 @@ struct DKContext : public renderer::Context {
         TextureCache::Binding binding;
         uint64_t palette_hash = 0;
         DkResHandle handle = 0;
+        // the format of the texture, for the shaders
+        SceGxmTextureFormat hint{};
     };
     std::array<BoundTexture, 512> bound_textures;
 
@@ -294,6 +299,10 @@ struct DKContext : public renderer::Context {
 
     // Scale applied to the preserved guest viewport and region clip per scene.
     float surface_downscale = 1.0f;
+    // How many times larger than viewport, around its center, the viewport of the last draw is (see get_host_guard_band)
+    float viewport_growth = 1.0f;
+    // scissor, or what the guard band leaves of it for the last draw (see get_guard_band_pixels)
+    DkScissor scissor_set{};
     bool viewport_is_flat = true;
     float viewport_x_offset = 0.0f;
     float viewport_y_offset = 0.0f;

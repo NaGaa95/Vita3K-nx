@@ -240,8 +240,11 @@ struct TrappedBuffer {
 // What a buffer access is for (Switch Double Buffer): vertex accesses keep no
 // per-address entry.
 enum class BufferUse {
-    Other,
+    Index,
     Vertex,
+    Uniform,
+    // A surface that is about to be copied there
+    Surface,
 };
 
 struct BufferTrapping {
@@ -285,7 +288,9 @@ struct BufferTrapping {
     VKState &state;
 
     BufferTrapping(VKState &state);
-    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = false, BufferUse use = BufferUse::Other);
+    // A clean trap reuses every byte and the cached maximum index. A write to
+    // just the first or last partial page must invalidate both.
+    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = true, BufferUse use = BufferUse::Index);
     void remove_range(Address start, Address end);
 };
 
@@ -319,6 +324,8 @@ struct PostSurfaceSyncRequest {
     uint32_t generation;
     // Raised on each render bind so an older readback cannot stamp its hash over a newer render.
     uint32_t sync_generation;
+    // the component order can be another one by then too
+    SceGxmColorFormat format;
     vk::Rect2D rect;
     // what it copied is a part that a surface-sync-max-pixels scene end picked
     bool partial;
@@ -420,6 +427,8 @@ struct VKContext : public renderer::Context {
         vk::Sampler sampler;
         vkutil::ImageLayout layout{};
         vk::Format format{};
+        // of the texture, for the shaders
+        SceGxmTextureFormat hint{};
     };
     std::array<BoundTexture, 512> bound_textures;
 
@@ -516,7 +525,11 @@ struct VKContext : public renderer::Context {
 
     VKRenderTarget *render_target = nullptr;
     vk::Viewport viewport;
+    // How many times larger than viewport, around its center, the viewport set is (see get_host_guard_band)
+    float viewport_growth = 1.0f;
     vk::Rect2D scissor;
+    // The scissor set, which is scissor or what the guard band leaves of it (see get_guard_band_pixels)
+    vk::Rect2D scissor_set;
 
 #ifdef __SWITCH__
     // GPU time per frame for the performance log: a start and an end timestamp

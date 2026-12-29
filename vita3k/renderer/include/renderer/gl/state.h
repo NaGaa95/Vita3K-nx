@@ -63,7 +63,7 @@ struct DownscaleTarget {
 };
 
 struct GLState : public renderer::State {
-    // OpenGL ES can't read most of the formats back, so guest memory never holds the pixels of a surface
+    // OpenGL ES can't read most of the formats back, so guest memory never holds the pixels of a surface and there is no surface sync
 #ifdef __ANDROID__
     static constexpr bool can_store_surfaces = false;
 #else
@@ -102,6 +102,9 @@ struct GLState : public renderer::State {
     void (*clear_depth_unclamped)(double) = nullptr;
 #endif
 
+    // the limits of the viewports of the context
+    HostViewportLimits viewport_limits;
+
     // Does the context have the texture unit the SPIR-V shaders read the mask from?
     bool support_mask_sampler = false;
     // AMD runs some SPIR-V programs wrong (see needs_fallback_glsl_on_amd), which are then built from GLSL
@@ -113,6 +116,10 @@ struct GLState : public renderer::State {
 
     std::vector<DownscaleTarget> downscale_targets;
     GLuint readback_framebuffer = 0;
+    GLuint samples_readback_framebuffer = 0;
+    // The samples of the last load, kept to not allocate them for each one
+    std::vector<uint8_t> loaded_samples;
+    std::vector<uint32_t> loaded_depth_stencil;
     GLuint upload_buffer = 0;
     std::vector<GLuint> free_visibility_queries;
 
@@ -199,13 +206,25 @@ struct GLState : public renderer::State {
     void precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) override;
     void preclose_action() override;
 
-    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
-    void store_surface(const ColorSurfaceDesc &surface) override;
+    void end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) override;
+    bool can_store_samples(bool) const override {
+        // Without protected memory every scene would store its samples, as nothing tells when the CPU reads them
+        return can_store_surfaces && can_protect_memory;
+    }
+    void set_surface_sync_state(bool disable) override {
+        disable_surface_sync = disable || !can_store_surfaces;
+    }
+    void load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface) override;
+    void store_surface(const SurfaceDesc &surface) override;
     bool wait_fence(uint64_t fence, bool wait) override;
     // Starts the copy of the texture that holds the surface to a readback buffer, nothing if its format can't be stored
-    std::optional<ColorStore> start_color_store(GLuint texture, const ColorSurfaceDesc &surface);
+    std::optional<SurfaceStore> start_color_store(GLuint texture, const SurfaceDesc &surface);
+    // The same for depth or stencil samples, nothing if no texture has them
+    std::optional<SurfaceStore> start_samples_store(const SurfaceDesc &surface);
+    // A buffer of at least size bytes, bound for the GPU to write to
+    std::unique_ptr<ReadbackBuffer> bind_readback_buffer(size_t size);
     // Copies the surface from guest memory to the texture that holds it, false if it can't
-    bool load_color_surface(MemState &mem, GLuint texture, const ColorSurfaceDesc &surface);
+    bool load_color_surface(MemState &mem, GLuint texture, const SurfaceDesc &surface);
     void write_visibility_results(MemState &mem, const std::vector<GLContext::VisibilityQuery> &queries);
     const DownscaleTarget &get_downscale_target(uint32_t width, uint32_t height, GLenum internal_format);
 };

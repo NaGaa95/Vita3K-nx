@@ -53,30 +53,51 @@ void track_surface(MemState &mem, const std::shared_ptr<SurfaceTracking> &tracki
 struct TextureSource {
     // The color surface whose image has them, 0 for none
     Address color = 0;
-    // Whether they can be in a depth stencil surface
-    bool depth_stencil = true;
+    // The depth surface whose image has them, 0 for none
+    Address depth = 0;
+    // The same for stencil. Only without surface sync, since guest memory has it otherwise.
+    Address stencil = 0;
+    // The sample of that depth or stencil at the start of the texture
+    uint32_t column = 0;
+    uint32_t row = 0;
 };
 
-// The parts of a surface that scenes drew to or transfers wrote to, each with its last scene
+// The parts of a surface that scenes drew to, each with its last scene
 class DrawnParts {
 public:
-    void add(const ColorSurfaceDesc &part, uint32_t scene);
-    // Something else wrote to all of this memory, so the parts in it are gone
-    void remove_covered(const ColorSurfaceDesc &memory);
+    void add(const SurfaceDesc &part, uint32_t scene);
     // The last scene that drew any pixel of texture, 0 for none
-    uint32_t last_scene(const ColorSurfaceDesc &texture) const;
-    // Whether every pixel of texture is in a part from this scene or a later one
-    bool contains_since(const ColorSurfaceDesc &texture, uint32_t scene) const;
+    uint32_t last_scene(const SurfaceDesc &texture) const;
+    // Whether one part has every pixel of texture and is from this scene or a later one
+    bool contains_since(const SurfaceDesc &texture, uint32_t scene) const;
     // Whether surface covers all that was drawn after this scene
-    bool covered_since(const ColorSurfaceDesc &surface, uint32_t scene) const;
+    bool covered_since(const SurfaceDesc &surface, uint32_t scene) const;
+    // Whether any part has depth or stencil samples of another format than surface
+    bool has_other_samples(const SurfaceDesc &surface) const;
 
 private:
     struct Part {
-        ColorSurfaceDesc desc;
+        SurfaceDesc desc;
         uint32_t scene;
     };
     // Mostly one, a scene that draws to all of an older part replaces it
     std::vector<Part> parts;
+};
+
+// Depth with stencil in the same words is depth
+enum class SamplesKind : uint8_t {
+    Depth,
+    Stencil,
+};
+
+// What the depth or stencil samples of a scene are when it starts
+enum class SamplesStart {
+    // The background values
+    Background,
+    // The ones the host image already has
+    Image,
+    // The ones in guest memory
+    Memory,
 };
 
 // Knows which surfaces guest memory has newer pixels of, since the CPU or a transfer wrote to them after their last
@@ -84,35 +105,59 @@ private:
 class SurfaceWrites {
 public:
     // Another scene starts. Its color surface, only the part it can draw to.
-    void next_scene(const std::optional<ColorSurfaceDesc> &color);
-    // The scene uses these depth and stencil samples, and stores them to guest memory or not
-    void use_samples(const std::optional<ColorSurfaceDesc> &depth, const std::optional<ColorSurfaceDesc> &stencil, bool stored);
+    void next_scene(const std::optional<SurfaceDesc> &color);
+    // The scene starts with the samples of loaded, which has none without a force load, and draws to the ones of drawn.
+    // store is for a force store, and in_memory whether guest memory gets the stored depth and the stored stencil.
+    SamplesStart begin_samples(const State &state, MemState &mem, const DepthStencilDesc &loaded, const DepthStencilDesc &drawn, bool store, std::array<bool, 2> in_memory);
+    // Whether the first draw of the current scene replaces the image with the samples in guest memory
+    bool loads_samples() const {
+        return scene_start == SamplesStart::Memory;
+    }
+    // Whether that can happen to a scene with only stencil, since something can still write to the memory before the first draw
+    bool can_load_stencil() const {
+        return scene_samples_in_memory[std::to_underlying(SamplesKind::Stencil)];
+    }
+    // Whether guest memory has or gets the samples at address, and not only their image. It never gets multisampled ones.
+    bool has_samples_in_memory(Address address, SamplesKind kind) const;
+    // Of the last scene that drew to the depth or stencil samples at address
+    SceGxmMultisampleMode get_multisample_mode(Address address, SamplesKind kind) const;
+    // The first draw of the scene, from which on it changes the images and the memory of its surfaces
+    void begin_draws(MemState &mem, SceGxmMultisampleMode multisample_mode);
+    // The scene ends. Without draws it changed nothing.
+    void end_samples(bool has_draws);
     // A scene starts to draw to an image, so the writes before it no longer count. Whether the image must be loaded from
     // guest memory first, which then has all its pixels. The image can be larger than the surface of the scene. is_new is
     // for one that nothing was drawn to. Does nothing for an image the scene already draws to.
-    bool begin_scene(State &state, MemState &mem, const ColorSurfaceDesc &image, bool is_new);
+    bool begin_scene(State &state, MemState &mem, const SurfaceDesc &image, bool is_new);
     // The image of the surface at address was loaded from guest memory
     void mark_loaded(Address address);
     // A transfer writes between begin and end. The image of the surface at filled gets the same pixels, 0 for none.
     void mark_written(Address begin, Address end, Address filled);
-    // A transfer writes every pixel of memory, so the older depth and stencil there no longer count
-    void overwrite_samples(const ColorSurfaceDesc &memory);
+    // The depth or stencil samples of the last scene that drew to them are stored
+    void mark_samples_stored(const SurfaceDesc &surface);
+    // The image of the depth or stencil samples at address lost them, before the current scene draws to it
+    void remove_samples(Address address, SamplesKind kind);
     // The image of the surface at address is gone
     void remove_image(Address address);
+    // Whether a scene on this color surface gets a new image that is loaded from memory. False for an image of another format,
+    // since a game can switch between two of them in each frame, which would be slow with a store for each.
+    bool loads_new_image(const SurfaceDesc &surface) const;
     // Which image has the pixels that a texture reads. With surface sync it must have the last ones drawn of all of them.
-    // Without it guest memory doesn't have the pixels of the scenes, so it is the closest surface that starts at or below
-    // the texture.
-    TextureSource find_source(const State &state, const ColorSurfaceDesc &texture) const;
+    // Without it guest memory doesn't have the pixels of the scenes, so it is the closest color surface that starts at or
+    // below the texture, and the last drawn depth or stencil of those that do.
+    TextureSource find_source(const State &state, const SceGxmTexture &gxm_texture) const;
     // The last scene, which drew to surface, is stored
-    void mark_stored(const ColorSurfaceDesc &surface);
+    void mark_stored(const SurfaceDesc &surface);
     // What tracks the CPU writes to the surface at address, null if nothing does
     std::shared_ptr<SurfaceTracking> get_tracking(Address address) const;
+    // The same for the depth or stencil samples at address
+    std::shared_ptr<SurfaceTracking> get_samples_tracking(const SurfaceDesc &surface) const;
 
     void clear();
 
 private:
     struct Surface {
-        ColorSurfaceDesc image;
+        SurfaceDesc image;
         // With the parts from before the image was made, which only guest memory has
         DrawnParts drawn;
         // The first scene that drew to the image
@@ -126,6 +171,8 @@ private:
         std::shared_ptr<SurfaceTracking> tracking;
         // By a transfer, or by the store of a surface that covers this one
         bool overwritten = false;
+        // By scenes on other surfaces, at least a part of it since its last scene
+        bool drawn_over = false;
         // Guest memory has all the pixels of the image
         bool stored = false;
         // It has all that was drawn up to this scene, 0 if nothing was stored
@@ -136,6 +183,8 @@ private:
         }
     };
 
+    // Something else than the scenes on the samples writes to the ones that share memory with surface
+    void mark_samples_written(const SurfaceDesc &surface);
     // Whether guest memory has what the scenes drew between begin and end, or something newer
     bool has_pixels(Address begin, Address end) const;
 
@@ -144,26 +193,57 @@ private:
     uint32_t largest = 0;
     // Adds what the current scene drew to its image. Until then its textures get what was there before it.
     void finish_image();
-    // The same for its depth and stencil samples
-    void finish_samples();
 
     // The image the current scene draws to, 0 for none
     Address scene_image = 0;
     // The part of its color surface the current scene can draw to
-    std::optional<ColorSurfaceDesc> scene_color;
+    std::optional<SurfaceDesc> scene_color;
     uint32_t scene = 0;
 
     struct Samples {
+        // Of the last scene that drew to them
+        SurfaceDesc surface{};
         // By scenes that stored them to guest memory or not
         DrawnParts used;
         DrawnParts stored;
-        // What transfers wrote over them, with the last scene before each transfer
-        DrawnParts transfers;
+        Address end = 0;
+        // The last scene before the last transfer to their memory, before their image lost them, or that stored another format
+        uint32_t written_scene = 0;
+        // The last scene that used them
+        uint32_t scene = 0;
+        SceGxmMultisampleMode multisample_mode = SCE_GXM_MULTISAMPLE_NONE;
+        // The part of the host image with the samples that guest memory has, or gets once something reads them
+        std::optional<SurfaceDesc> image;
+        // Null if the memory can't be protected
+        std::shared_ptr<SurfaceTracking> tracking;
+        // By a transfer or another surface
+        bool overwritten = false;
+        // Guest memory has or gets the ones of the last scene that stored them
+        bool in_memory = true;
+        // By the scenes that stored them, for the ones that the image still has
+        DrawnParts image_stored;
+
+        bool is_written() const {
+            return overwritten || (tracking && tracking->written);
+        }
     };
-    std::map<Address, Samples> samples;
-    // The depth and stencil samples the current scene uses, and whether it stores them
-    std::array<std::optional<ColorSurfaceDesc>, 2> scene_samples;
+    // Where the scene finds the samples it loads
+    SamplesStart find_samples(const MemState &mem, const DepthStencilDesc &loaded, const DepthStencilDesc &drawn, std::array<bool, 2> in_memory) const;
+    // Depth and stencil samples, which have different images
+    std::array<std::map<Address, Samples>, 2> samples;
+    // Of this kind, or of the kind of a surface
+    auto &samples_of(this auto &self, SamplesKind kind) {
+        return self.samples[std::to_underlying(kind)];
+    }
+    auto &samples_of(this auto &self, const SurfaceDesc &surface) {
+        return self.samples_of(surface.has_depth() ? SamplesKind::Depth : SamplesKind::Stencil);
+    }
+    // The depth and stencil samples the current scene uses and loads, what it starts with, and whether it stores them
+    DepthStencilDesc scene_samples;
+    DepthStencilDesc scene_loaded;
+    SamplesStart scene_start = SamplesStart::Background;
     bool scene_samples_stored = false;
+    std::array<bool, 2> scene_samples_in_memory{};
     uint32_t largest_samples = 0;
 };
 
@@ -171,11 +251,11 @@ private:
 class CpuReadWatch {
 public:
     // Whether the scene that just ended must store the surface. Watches its memory if not.
-    // With surface sync, every scene stores a surface the CPU has accessed. The first read waits until the last scene
-    // is stored. Without it, no read waits and the next few scenes after one are stored.
-    bool should_store(State &state, MemState &mem, const ColorSurfaceDesc &surface);
+    // With surface sync, every scene stores a surface the CPU has accessed. Only the first access waits, until the last
+    // scene is in guest memory. Without it, no access waits and the next few scenes after a read are stored.
+    bool should_store(State &state, MemState &mem, const SurfaceDesc &surface);
     // Watches for the next read of a surface that was stored
-    void watch(State &state, MemState &mem, const ColorSurfaceDesc &surface);
+    void watch(State &state, MemState &mem, const SurfaceDesc &surface);
 
     // Asks the render thread to store the surface at address if its last scene was not. The result is ready once the
     // stores of the surface are done.
@@ -188,12 +268,14 @@ public:
     std::vector<StoreRequest> take_requests();
 
     // The surface at address if its last scene was not stored and must be now, since the CPU reads it
-    std::optional<ColorSurfaceDesc> take_skipped(Address address);
+    std::optional<SurfaceDesc> take_skipped(Address address);
     // The same for the surfaces the CPU could no longer be seen to read once something else uses the memory between begin
     // and end: the ones there, and the ones whose protection ends with it
-    std::vector<ColorSurfaceDesc> take_skipped(MemState &mem, Address begin, Address end);
+    std::vector<SurfaceDesc> take_skipped(MemState &mem, Address begin, Address end);
     // The same for the surfaces that a scene on another one overwrites only in part
-    std::vector<ColorSurfaceDesc> take_overwritten(MemState &mem, const ColorSurfaceDesc &surface);
+    std::vector<SurfaceDesc> take_overwritten(MemState &mem, const SurfaceDesc &surface);
+    // The same for the depth or stencil samples at address, and the surfaces whose protection ends with theirs
+    std::vector<SurfaceDesc> take_samples(MemState &mem, Address address);
 
     void clear();
 
@@ -204,17 +286,19 @@ private:
         std::atomic<Address> end;
         // The pages are still protected
         std::atomic<bool> armed{ false };
+        // A read, or a write that waits for the surface to be stored
         std::atomic<bool> read{ false };
+        // A write that doesn't wait, so a store would undo it
         std::atomic<bool> written{ false };
         // A thread waits for the surface to be stored, its request may still be to come
         std::atomic<bool> waited_for{ false };
-        // The access was next to the surface, in one of its pages. A read there waits too, since the reads of the surface
-        // after it don't fault.
+        // The access was next to the surface, in one of its pages. It waits too, since the ones to the surface after
+        // it don't fault.
         std::atomic<bool> outside{ false };
     };
     struct Surface {
         std::shared_ptr<Access> access;
-        ColorSurfaceDesc desc;
+        SurfaceDesc desc;
         // Its last scene was not stored, with surface sync
         bool skipped = false;
         Address protect_end;
@@ -224,10 +308,10 @@ private:
         uint32_t stores = 0;
     };
 
-    Surface &get_surface(const ColorSurfaceDesc &surface);
+    Surface &get_surface(const SurfaceDesc &surface);
     // Takes the surface if its last scene was not stored and its memory still belongs to it
     static bool take_locked(MemState &mem, Surface &watched);
-    void take_range_locked(MemState &mem, Address begin, Address end, std::vector<ColorSurfaceDesc> &taken);
+    void take_range_locked(MemState &mem, Address begin, Address end, std::vector<SurfaceDesc> &taken);
     void watch_locked(State &state, MemState &mem, Surface &watched);
 
     // The stores can end on another thread than the one of the scenes
@@ -253,6 +337,12 @@ void finish_writes_to(State &state, MemState &mem, Address begin, Address end);
 
 // Stores the surfaces that a new scene on surface overwrites only in part and whose last scene was not stored. The cache may
 // replace them.
-void store_overwritten_surfaces(State &state, MemState &mem, const ColorSurfaceDesc &surface);
+void store_overwritten_surfaces(State &state, MemState &mem, const SurfaceDesc &surface);
+
+// Stores the depth or stencil samples at address if their last scene was not stored, before their image loses them
+void store_skipped_samples(State &state, MemState &mem, Address address);
+
+// The same when their image is about to lose them, so textures read them from memory from now on
+void release_samples(State &state, MemState &mem, Address address, SamplesKind kind);
 
 } // namespace renderer

@@ -20,6 +20,7 @@
 #include <renderer/commands.h>
 #include <renderer/types.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -73,6 +74,8 @@ uint64_t wait_gpu_event(uint64_t seen, std::chrono::milliseconds timeout);
 int wait_for_status(State &state, int *status, int signal, bool wake_on_equal);
 void reset_command_list(CommandList &command_list);
 void submit_command_list(State &state, renderer::Context *context, CommandList &command_list);
+// Waits until the vertices of all frames but the last one were read
+void wait_for_vertices(State &state);
 bool is_cmd_ready(MemState &mem, CommandList &command_list);
 void process_batch(State &state, MemState &mem, Config &config, CommandList &command_list);
 size_t process_batches(State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms = 500);
@@ -99,7 +102,9 @@ void set_uniform_buffer(State &state, Context *ctx, const bool is_vertex_uniform
 void set_visibility_buffer(State &state, Context *ctx, Ptr<uint32_t> visibility_address, uint32_t visibility_stride);
 void set_visibility_index(State &state, Context *ctx, bool enable, uint32_t index, bool is_increment);
 
-void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface);
+// The scene loads depth and stencil from load_surface if there is one, and draws to depth_stencil_surface
+void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface,
+    SceGxmDepthStencilSurface *load_surface, SceGxmValidRegion valid_region);
 void set_vertex_stream(State &state, Context *ctx, const std::size_t index, const std::size_t data_len, const Ptr<const void> stream);
 void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count, const std::int32_t base_vertex = 0);
 void transfer_copy(State &state, uint32_t colorKeyValue, uint32_t colorKeyMask, SceGxmTransferColorKeyMode colorKeyMode, const SceGxmTransferImage *images, SceGxmTransferType srcType, SceGxmTransferType destType);
@@ -114,22 +119,22 @@ bool is_renderer_thread();
 // Whether the calling thread can wait for the render thread to store a surface
 bool can_wait_for_renderer(const State &state);
 
-// While one exists on a thread, a CPU read of the memory of a color surface doesn't wait for the surface to
-// be synced, it only has it synced after the next scene. For a thread that reads guest memory while it holds
-// a lock the renderer thread needs, like the one of a notification wait, which would wait for the renderer.
-struct NoCpuReadSync {
-    NoCpuReadSync();
-    ~NoCpuReadSync();
-    NoCpuReadSync(const NoCpuReadSync &) = delete;
-    NoCpuReadSync &operator=(const NoCpuReadSync &) = delete;
+// While one exists on a thread, a CPU access to the memory of a surface doesn't wait for the surface to be
+// synced, it only has it synced after the next scene. For a thread that uses guest memory while it holds a
+// lock the renderer thread needs, like the one of a notification wait, which would wait for the renderer.
+struct NoCpuSync {
+    NoCpuSync();
+    ~NoCpuSync();
+    NoCpuSync(const NoCpuSync &) = delete;
+    NoCpuSync &operator=(const NoCpuSync &) = delete;
 };
 
 /**
- * Gets the color surface that starts at address up to date in guest memory, so a CPU read that is about
- * to happen sees what the GPU drew. Returns when it is done. Does nothing if there is no such surface
- * or surface sync is not available, and when called from a renderer thread.
+ * Copies what the last scene drew to the surface at address from the host image to guest memory, if that was
+ * left out before. Returns when it is done, so the CPU can read it or write over it. Does nothing if there is
+ * no such surface or surface sync is not available, and when called from a renderer thread.
  */
-void sync_surface_for_cpu_read(State &state, Address address);
+void sync_surface_for_cpu(State &state, Address address);
 
 bool create_context(State &state, std::unique_ptr<Context> &context);
 void destroy_context(State &state, std::unique_ptr<Context> &context);
@@ -215,6 +220,23 @@ struct VulkanDeviceInfo {
 
 VulkanDeviceInfo enumerate_vulkan_devices(const std::string &custom_driver_name = {});
 
+// A PS Vita draws what is up to half a viewport past each side of its viewport: its guard band reaches 1.5 w in clip
+// space, where a host clips at w. With a viewport, a draw is given one this many times as large around the same
+// center, and the vertex shader shrinks x and y by as much (see RenderVertUniformBlock::viewport_flip).
+constexpr float HOST_GUARD_BAND = 1.5f;
+
+// How many times larger the viewport of a draw is. A host may end its viewport at a whole pixel, which loses the last
+// row of a band that ends between two pixels: the viewport is larger by one more pixel, for the size of surface the band
+// was measured for (960x544). It never gets past the limits of the host, in pixels of a surface scale times the size of that of the
+// Vita. units_per_pixel is how many units of the viewport a pixel takes, 2 with MSAA and no downscale.
+float get_host_guard_band(const GxmRecordState &record, float units_per_pixel, float scale, float screen_width, float screen_height, const HostViewportLimits &limits);
+
+// The pixels of the guard band, for the scissor of a draw: the first column and row, then those after the last, in the
+// coordinates of the viewport given to the host. A Vita snaps the corners it makes at the band to a sixteenth of a
+// pixel and draws a pixel whose center is on the first edge, not one whose center is on the last. False without a
+// viewport, where there is no band.
+bool get_guard_band_pixels(const GxmRecordState &record, float units_per_pixel, float scale, std::array<int32_t, 4> &pixels);
+
 namespace texture {
 
 // Paletted textures.
@@ -275,19 +297,6 @@ void decompress_etc1_image(const uint32_t width, const uint32_t height, const ui
 void decompress_bc_image(uint32_t width, uint32_t height, const uint8_t *block_storage, uint32_t *image, const uint8_t format_id);
 
 /**
- * \brief Try to decompress texture to 16-bit RGB floating point color.
- *
- * \param fmt    Texture base format.
- * \param dest   Destination texture data. Size must be sufficient enough of align(width, 4) * height * 4 (bytes).
- * \param data   Source data to decompress.
- * \param width  Texture width.
- * \param height Texture height.
- *
- * \return Void.
- */
-void decompress_packed_float_e5m9m9m9(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height);
-
-/**
  * \brief Solves Z-order on all the blocks of a block compressed texture and stores the resulting pixels in 'dest'.
  *
  * Output results is in format RGBA, with each channel being 8 bits.
@@ -304,16 +313,26 @@ void resolve_z_order_compressed_image(uint32_t width, uint32_t height, const uin
 // Do not use a depth-stencil format as x8d24 is not supported on all GPUs for Vulkan
 void convert_x8u24_to_f32(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format);
 void convert_U8U3U3U2_to_U8U8U8U8(void *dest, const void *data, const uint32_t width, const uint32_t height);
-void convert_x8u24_to_u24x8(void *dest, const void *data, const uint32_t width, const uint32_t height);
 void convert_f32m_to_f32(void *dest, const void *data, const uint32_t width, const uint32_t height);
 void convert_u2f10f10f10_to_f16f16f16f16(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format);
 
-// U1U5U5U5 textures keep their 1-bit field in bit 15 (ABGR, ARGB, 1BGR, 1RGB) or in
-// bit 0 (U5U5U5U1_RGBA/BGRA, U5U5U5X1_RGB1/BGR1, for which this returns true).
-// Uploads rotate the texels so that each backend sees a single layout.
-bool is_u5u5u5u1(const SceGxmTextureFormat format);
-void convert_u5u5u5u1_to_u1u5u5u5(void *dest, const void *data, const uint32_t width, const uint32_t height);
-void convert_u1u5u5u5_to_u5u5u5u1(void *dest, const void *data, const uint32_t width, const uint32_t height);
+// The alpha of U1U5U5U5, U2U10U10U10 and U2F10F10F10 is in the highest bits (ABGR, ARGB, 1BGR, 1RGB) or in the lowest
+// ones (RGBA, BGRA, RGB1, BGR1, for which this returns true).
+// Uploads of the first two rotate the texels so that each backend sees a single layout.
+bool has_low_alpha(SceGxmTextureFormat format);
+// The order after the alpha of the lowest bits has moved to the highest ones. Another order stays as it is.
+SceGxmTextureSwizzle4Mode with_high_alpha(SceGxmTextureSwizzle4Mode order);
+void convert_f11f11f10_to_f10f11f11(void *dest, const void *data, uint32_t width, uint32_t height);
+void convert_u10u10u10u2_to_u2u10u10u10(void *dest, const void *data, uint32_t width, uint32_t height);
+
+// A Vita widens the 5 and 6 bit fields of U5U6U5 and U1U5U5U5 textures to 8 bits by repeating their high
+// bits, where a GPU divides, which gives 230 instead of 231 for 28 of 31. So these are uploaded as U8U8U8U8,
+// with the swizzle of get_upload_format: the fields of a texel, from the least significant one, become the
+// bytes of the U8U8U8U8 texel. An alpha in the lowest bit moves to the last byte, the one sRGB does not decode.
+bool is_expanded_to_u8u8u8u8(const SceGxmTextureBaseFormat base_format);
+// the format a texture is uploaded and sampled as
+SceGxmTextureFormat get_upload_format(const SceGxmTextureFormat format);
+void convert_to_u8u8u8u8(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format);
 
 uint16_t get_upload_mip(const uint16_t true_mip, const uint16_t width, const uint16_t height);
 // whether more than one mip level gets uploaded for this texture
@@ -331,6 +350,8 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, 
 // hash texture used for texture replacement such that byte in the stride are not hashed
 // this prevent texture duplication in case there are random bytes in the stride
 uint64_t hash_texture_nostride(const SceGxmTexture &texture, const MemState &mem);
+// Sampling a texture with components of more than 16 bits always takes the closest texel
+void remove_unused_filters(SceGxmTexture &texture);
 bool convert_base_texture_format_to_base_color_format(SceGxmTextureBaseFormat format, SceGxmColorBaseFormat &color_format);
 
 } // namespace texture

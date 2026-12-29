@@ -6,6 +6,7 @@
 
 #include <dialog/state.h>
 #include <emuenv/state.h>
+#include <ime/functions.h>
 #include <ime/keyboard.h>
 #include <ime/state.h>
 #include <ime/types.h>
@@ -17,7 +18,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -84,15 +84,14 @@ void replace_ime_text(Ime &ime, std::u16string text, uint32_t max_length) {
 
 void finish_dialog(EmuEnvState &emuenv, const std::u16string &text) {
     std::lock_guard<std::recursive_mutex> dialog_lock(emuenv.common_dialog.mutex);
+    // The game can have aborted it while the keyboard was up
+    if (!is_ime_dialog_active(emuenv))
+        return;
     std::lock_guard<std::mutex> ime_lock(emuenv.ime.mutex);
 
     replace_ime_text(emuenv.ime, text, emuenv.common_dialog.ime.max_length);
-    const size_t copy_len = std::min(emuenv.ime.str.size(),
-        static_cast<size_t>(emuenv.common_dialog.ime.max_length));
-    if (emuenv.common_dialog.ime.result) {
-        std::memcpy(emuenv.common_dialog.ime.result, emuenv.ime.str.data(), copy_len * sizeof(uint16_t));
-        emuenv.common_dialog.ime.result[copy_len] = 0;
-    }
+    // The game's thread copies it to the game's buffer (update_ime_dialog)
+    emuenv.common_dialog.ime.entered_text = emuenv.ime.str;
     const std::string utf8 = string_utils::utf16_to_utf8(emuenv.ime.str);
     std::snprintf(emuenv.common_dialog.ime.text, sizeof(emuenv.common_dialog.ime.text), "%s", utf8.c_str());
     emuenv.common_dialog.ime.status = SCE_IME_DIALOG_BUTTON_ENTER;
@@ -102,6 +101,8 @@ void finish_dialog(EmuEnvState &emuenv, const std::u16string &text) {
 
 void cancel_dialog(EmuEnvState &emuenv) {
     std::lock_guard<std::recursive_mutex> dialog_lock(emuenv.common_dialog.mutex);
+    if (!is_ime_dialog_active(emuenv))
+        return;
     emuenv.common_dialog.ime.status = SCE_IME_DIALOG_BUTTON_CLOSE;
     emuenv.common_dialog.status = SCE_COMMON_DIALOG_STATUS_FINISHED;
     emuenv.common_dialog.result = SCE_COMMON_DIALOG_RESULT_USER_CANCELED;

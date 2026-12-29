@@ -26,7 +26,7 @@
 #include <util/align.h>
 
 #include <algorithm>
-
+#include <tuple>
 #include <utility>
 
 namespace renderer {
@@ -59,16 +59,12 @@ void track_surface(MemState &mem, const std::shared_ptr<SurfaceTracking> &tracki
         return true; }, resolve);
 }
 
-void DrawnParts::add(const ColorSurfaceDesc &part, uint32_t scene) {
-    remove_covered(part);
+void DrawnParts::add(const SurfaceDesc &part, uint32_t scene) {
+    std::erase_if(parts, [&part](const Part &older) { return part.covers(older.desc); });
     parts.push_back({ part, scene });
 }
 
-void DrawnParts::remove_covered(const ColorSurfaceDesc &memory) {
-    std::erase_if(parts, [&memory](const Part &part) { return memory.covers(part.desc); });
-}
-
-uint32_t DrawnParts::last_scene(const ColorSurfaceDesc &texture) const {
+uint32_t DrawnParts::last_scene(const SurfaceDesc &texture) const {
     uint32_t last = 0;
     for (const Part &part : parts) {
         if (part.scene > last && part.desc.overlaps(texture))
@@ -77,28 +73,16 @@ uint32_t DrawnParts::last_scene(const ColorSurfaceDesc &texture) const {
     return last;
 }
 
-bool DrawnParts::contains_since(const ColorSurfaceDesc &texture, uint32_t scene) const {
-    const auto is_covered = [&](const ColorSurfaceDesc &surface) {
-        return std::ranges::any_of(parts, [&](const Part &part) { return part.scene >= scene && part.desc.covers(surface); });
-    };
-    if (is_covered(texture))
-        return true;
-    if (parts.size() < 2 || texture.layout != layout::Type::Linear)
-        return false;
-
-    // Transfers can write the rows of a surface in several steps
-    ColorSurfaceDesc row = texture;
-    row.height = 1;
-    for (uint32_t y = 0; y < texture.height; y++) {
-        if (!is_covered(row))
-            return false;
-        row.address += texture.stride * (gxm::bits_per_pixel(gxm::get_base_format(texture.format)) / 8);
-    }
-    return true;
+bool DrawnParts::contains_since(const SurfaceDesc &texture, uint32_t scene) const {
+    return std::ranges::any_of(parts, [&](const Part &part) { return part.scene >= scene && part.desc.covers(texture); });
 }
 
-bool DrawnParts::covered_since(const ColorSurfaceDesc &surface, uint32_t scene) const {
+bool DrawnParts::covered_since(const SurfaceDesc &surface, uint32_t scene) const {
     return std::ranges::all_of(parts, [&](const Part &part) { return part.scene <= scene || surface.covers(part.desc); });
+}
+
+bool DrawnParts::has_other_samples(const SurfaceDesc &surface) const {
+    return std::ranges::any_of(parts, [&](const Part &part) { return part.desc.samples != surface.samples; });
 }
 
 bool SurfaceWrites::has_pixels(Address begin, Address end) const {
@@ -109,25 +93,29 @@ bool SurfaceWrites::has_pixels(Address begin, Address end) const {
     return true;
 }
 
-void SurfaceWrites::next_scene(const std::optional<ColorSurfaceDesc> &color) {
+void SurfaceWrites::next_scene(const std::optional<SurfaceDesc> &color) {
     finish_image();
-    finish_samples();
     scene_color = color;
+    scene_start = SamplesStart::Background;
     scene++;
 }
 
-void SurfaceWrites::finish_samples() {
-    for (std::optional<ColorSurfaceDesc> &surface : scene_samples) {
-        if (!surface)
+void SurfaceWrites::end_samples(bool has_draws) {
+    for (const std::optional<SurfaceDesc> &surface : scene_samples) {
+        if (!surface || !has_draws)
             continue;
-        Samples &tracked = samples[surface->address];
+        Samples &tracked = samples_of(*surface)[surface->address];
         tracked.used.add(*surface, scene);
-        if (scene_samples_stored)
+        if (scene_samples_stored && tracked.in_memory) {
+            // The image can have the older samples of another format, only memory has the last ones for sure
+            if (tracked.stored.has_other_samples(*surface))
+                tracked.written_scene = scene;
             tracked.stored.add(*surface, scene);
-        tracked.transfers.remove_covered(*surface);
+        }
+        tracked.end = std::max(tracked.end, surface->end());
         largest_samples = std::max(largest_samples, surface->end() - surface->address);
-        surface.reset();
     }
+    scene_samples = {};
 }
 
 void SurfaceWrites::finish_image() {
@@ -138,20 +126,155 @@ void SurfaceWrites::finish_image() {
     scene_image = 0;
 }
 
-void SurfaceWrites::use_samples(const std::optional<ColorSurfaceDesc> &depth, const std::optional<ColorSurfaceDesc> &stencil, bool stored) {
-    scene_samples = { depth, stencil };
-    scene_samples_stored = stored;
+void SurfaceWrites::mark_samples_written(const SurfaceDesc &surface) {
+    const Address first = surface.address - std::min(surface.address, largest_samples);
+    for (auto &kind : samples) {
+        for (auto it = kind.lower_bound(first); it != kind.end() && it->first < surface.end(); ++it) {
+            Samples &other = it->second;
+            const bool same = it->first == surface.address && surface.samples && &kind == &samples_of(surface);
+            // Without them in memory the image is the only one that has its samples
+            if (other.in_memory && other.image && !same && other.image->overlaps(surface))
+                other.overwritten = true;
+        }
+    }
 }
 
-void SurfaceWrites::overwrite_samples(const ColorSurfaceDesc &memory) {
-    // The last scene ended before the transfer
-    finish_samples();
-    for (auto it = samples.lower_bound(memory.address - std::min(memory.address, largest_samples)); it != samples.end() && it->first < memory.end(); ++it) {
-        Samples &tracked = it->second;
-        tracked.used.remove_covered(memory);
-        tracked.stored.remove_covered(memory);
-        if (tracked.used.last_scene(memory))
-            tracked.transfers.add(memory, scene);
+SamplesStart SurfaceWrites::find_samples(const MemState &mem, const DepthStencilDesc &loaded, const DepthStencilDesc &drawn, std::array<bool, 2> in_memory) const {
+    if (!loaded[0] && !loaded[1])
+        return SamplesStart::Background;
+
+    bool in_image = loaded == drawn;
+    bool image_stored = false;
+    bool all_in_memory = true;
+    std::optional<uint32_t> last_scene;
+    for (size_t i = 0; i < loaded.size(); i++) {
+        const std::optional<SurfaceDesc> &surface = loaded[i];
+        if (!surface)
+            continue;
+        all_in_memory &= in_memory[i];
+        const auto &kind = samples_of(*surface);
+        const auto it = kind.find(surface->address);
+        if (it == kind.end()) {
+            in_image = false;
+            continue;
+        }
+        const Samples &last = it->second;
+        all_in_memory &= last.in_memory;
+        image_stored |= last.image_stored.last_scene(*surface) != 0;
+        in_image &= last.image && last.image->has_pixels_of(*surface) && last.image->samples == surface->samples && !last.is_written();
+        // Depth and stencil that different scenes used last can be in different images
+        in_image &= last_scene.value_or(last.scene) == last.scene;
+        last_scene = last.scene;
+    }
+    if (!all_in_memory)
+        return image_stored && loaded == drawn ? SamplesStart::Image : SamplesStart::Background;
+    if (in_image)
+        return SamplesStart::Image;
+
+    for (const std::optional<SurfaceDesc> &surface : loaded) {
+        if (!surface)
+            continue;
+        const uint32_t size = surface->end() - surface->address;
+        if (!is_valid_addr_len(mem, surface->address, size) || host_run_len(mem, surface->address, size) != size)
+            return SamplesStart::Background;
+    }
+    return SamplesStart::Memory;
+}
+
+SamplesStart SurfaceWrites::begin_samples(const State &state, MemState &mem, const DepthStencilDesc &loaded, const DepthStencilDesc &drawn, bool store, std::array<bool, 2> in_memory) {
+    scene_samples = drawn;
+    scene_loaded = loaded;
+    scene_start = find_samples(mem, loaded, drawn, in_memory);
+    scene_samples_stored = store;
+    scene_samples_in_memory = in_memory;
+    for (size_t i = 0; i < drawn.size(); i++) {
+        const std::optional<SurfaceDesc> &surface = drawn[i];
+        if (!surface || !store || !in_memory[i] || !state.can_protect_memory)
+            continue;
+        // What the CPU writes counts from here on, also without draws
+        Samples &tracked = samples_of(*surface)[surface->address];
+        if (!tracked.tracking) {
+            tracked.tracking = std::make_shared<SurfaceTracking>();
+            tracked.tracking->begin = surface->address;
+            tracked.tracking->size = surface->end() - surface->address;
+            track_surface(mem, tracked.tracking);
+        }
+    }
+    return scene_start;
+}
+
+bool SurfaceWrites::has_samples_in_memory(Address address, SamplesKind kind) const {
+    const auto &tracked = samples_of(kind);
+    const auto it = tracked.find(address);
+    return it == tracked.end() || it->second.in_memory;
+}
+
+SceGxmMultisampleMode SurfaceWrites::get_multisample_mode(Address address, SamplesKind kind) const {
+    const auto &tracked = samples_of(kind);
+    const auto it = tracked.find(address);
+    return it == tracked.end() ? SCE_GXM_MULTISAMPLE_NONE : it->second.multisample_mode;
+}
+
+void SurfaceWrites::begin_draws(MemState &mem, SceGxmMultisampleMode multisample_mode) {
+    // The memory can have changed since the scene started
+    if (scene_start == SamplesStart::Image)
+        scene_start = find_samples(mem, scene_loaded, scene_samples, scene_samples_in_memory);
+    if (scene_color) {
+        mark_samples_written(*scene_color);
+        // The images of other surfaces don't get what it draws to their memory
+        for (auto it = surfaces.lower_bound(scene_color->address - std::min(scene_color->address, largest)); it != surfaces.end() && it->first < scene_color->end(); ++it) {
+            if (it->first != scene_color->address && it->second.image.overlaps(*scene_color))
+                it->second.drawn_over = true;
+        }
+    }
+    for (size_t i = 0; i < scene_samples.size(); i++) {
+        const std::optional<SurfaceDesc> &surface = scene_samples[i];
+        if (!surface)
+            continue;
+        const uint32_t size = surface->end() - surface->address;
+        largest_samples = std::max(largest_samples, size);
+        Samples &tracked = samples_of(*surface)[surface->address];
+        tracked.surface = *surface;
+        tracked.scene = scene;
+        tracked.multisample_mode = multisample_mode;
+        // The image doesn't have what was written to the memory before this scene
+        if (tracked.is_written())
+            tracked.written_scene = scene - 1;
+        if (scene_start != SamplesStart::Image)
+            tracked.image_stored = {};
+        if (!scene_samples_stored) {
+            // The scene changes the image, but not the memory
+            tracked.image.reset();
+            continue;
+        }
+
+        mark_samples_written(*surface);
+        tracked.image_stored.add(*surface, scene);
+        tracked.in_memory = scene_samples_in_memory[i];
+        tracked.overwritten = false;
+        // A smaller scene leaves the rest of the image as it is
+        if (scene_start != SamplesStart::Image || !tracked.image)
+            tracked.image = *surface;
+        if (!tracked.tracking)
+            continue;
+        const uint32_t image_size = tracked.image->end() - surface->address;
+        const bool resized = tracked.tracking->size.exchange(image_size) != image_size;
+        if (tracked.tracking->written.exchange(false) || !tracked.tracking->tracked || resized)
+            track_surface(mem, tracked.tracking);
+    }
+}
+
+void SurfaceWrites::remove_samples(Address address, SamplesKind kind) {
+    auto &tracked = samples_of(kind);
+    const auto it = tracked.find(address);
+    if (it == tracked.end())
+        return;
+    Samples &removed = it->second;
+    removed.written_scene = scene - 1;
+    // The current scene has its samples in the new image
+    if (removed.scene != scene) {
+        removed.image.reset();
+        removed.image_stored = {};
     }
 }
 
@@ -160,16 +283,77 @@ void SurfaceWrites::remove_image(Address address) {
         it->second.has_image = false;
 }
 
-TextureSource SurfaceWrites::find_source(const State &state, const ColorSurfaceDesc &texture) const {
+bool SurfaceWrites::loads_new_image(const SurfaceDesc &surface) const {
+    const auto it = surfaces.find(surface.address);
+    if (it == surfaces.end() || !it->second.has_image)
+        return true;
+    const SurfaceDesc &image = it->second.image;
+    return image.base_format() == surface.base_format() && !image.has_pixels_of(surface);
+}
+
+// The samples that a texture of this format can read from an image, no value for none
+static std::optional<SamplesKind> get_samples_kind(SceGxmTextureBaseFormat format) {
+    switch (format) {
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U16:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
+        return SamplesKind::Depth;
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U8:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_S8:
+        return SamplesKind::Stencil;
+    default:
+        return std::nullopt;
+    }
+}
+
+// Reads the texture from the image of this depth or stencil, if its texels are at the places of the samples
+static void set_samples(TextureSource &source, const SurfaceDesc &surface, const SurfaceDesc &texture) {
+    const auto start = surface.find_start(texture);
+    if (!start || texture.format != surface.format)
+        return;
+    (surface.has_depth() ? source.depth : source.stencil) = surface.address;
+    std::tie(source.column, source.row) = *start;
+}
+
+TextureSource SurfaceWrites::find_source(const State &state, const SceGxmTexture &gxm_texture) const {
+    const SurfaceDesc texture = describe_texture(gxm_texture);
+    const std::optional<SamplesKind> kind = get_samples_kind(gxm::get_base_format(gxm::get_format(gxm_texture)));
+    TextureSource source;
     if (state.disable_surface_sync) {
         for (auto it = surfaces.upper_bound(texture.address); it != surfaces.begin();) {
             const auto &[address, surface] = *--it;
             if (texture.address - address >= largest)
                 break;
-            if (surface.has_image)
-                return { (texture.address < surface.end && !surface.is_written()) ? address : 0 };
+            if (surface.has_image) {
+                // The image has to have all the rows, but for the ones that Persona 4 doesn't use of a texture that starts with it
+                const auto start = surface.image.find_start(texture);
+                if (start && !surface.is_written() && (address == texture.address || start->second + texture.height <= surface.image.height))
+                    source.color = address;
+                break;
+            }
         }
-        return {};
+        if (!kind)
+            return source;
+
+        const SurfaceDesc *last = nullptr;
+        uint32_t last_scene = 0;
+        const auto &tracked = samples_of(*kind);
+        const Address first = texture.address - std::min(texture.address, largest_samples);
+        for (auto it = tracked.lower_bound(first); it != tracked.end() && it->first <= texture.address; ++it) {
+            // The image doesn't have the ones from before it was replaced
+            if (const uint32_t used = it->second.used.last_scene(texture); used > std::max(last_scene, it->second.written_scene)) {
+                last = &it->second.surface;
+                last_scene = used;
+            }
+        }
+        // Nothing drew them before the current scene, which can sample its own surface
+        const std::optional<SurfaceDesc> &current = scene_samples[std::to_underlying(*kind)];
+        if (!last && current && current->address <= texture.address && current->overlaps(texture))
+            last = &*current;
+        if (last)
+            set_samples(source, *last, texture);
+        return source;
     }
 
     const Address end = texture.end();
@@ -192,40 +376,70 @@ TextureSource SurfaceWrites::find_source(const State &state, const ColorSurfaceD
         newest = &surfaces.at(scene_image);
 
     // Persona 4 samples a texture from the start of a surface that has fewer rows, and only uses those
-    ColorSurfaceDesc used = texture;
+    SurfaceDesc used = texture;
     if (newest && other_scene == 0 && newest->image.address == texture.address) {
         used.width = std::min(used.width, newest->image.width);
         used.height = std::min(used.height, newest->image.height);
     }
 
-    // Games sample depth that no scene stores too, which only the depth stencil image has
-    bool depth_stencil = false;
-    for (auto it = samples.lower_bound(texture.address - std::min(texture.address, largest_samples)); it != samples.end() && it->first < end; ++it) {
-        const Samples &tracked = it->second;
-        const uint32_t last_used = tracked.used.last_scene(texture);
-        if (tracked.transfers.contains_since(texture, last_used))
+    // The depth whose image the renderer looks at, the closest one that starts at or below the texture. Stencil is only
+    // read from memory.
+    const auto &[depths, stencils] = samples;
+    const Address first = texture.address - std::min(texture.address, largest_samples);
+    const Samples *closest = nullptr;
+    // The last scenes that stored any of the pixels to those, and to other ones
+    uint32_t closest_stored = 0;
+    uint32_t other_stored = 0;
+    for (auto it = stencils.lower_bound(first); it != stencils.end() && it->first < end; ++it)
+        other_stored = std::max(other_stored, it->second.stored.last_scene(texture));
+    for (auto it = depths.lower_bound(first); it != depths.end() && it->first < end; ++it) {
+        if (!it->second.used.last_scene(texture))
             continue;
-        const uint32_t stored = tracked.stored.last_scene(texture);
-        // The last pixels are depth or stencil, so no color image has them
-        if (stored > newest_scene)
-            return {};
-        other_scene = std::max(other_scene, stored);
-        depth_stencil |= last_used > newest_scene;
+        const uint32_t stored = it->second.stored.last_scene(texture);
+        if (it->first > texture.address) {
+            other_stored = std::max(other_stored, stored);
+            continue;
+        }
+        other_stored = std::max(other_stored, closest_stored);
+        closest_stored = stored;
+        closest = &it->second;
     }
-    if (!newest) {
-        // Nothing drew them before the current scene here either
-        for (const std::optional<ColorSurfaceDesc> &surface : scene_samples)
-            depth_stencil |= surface && surface->overlaps(texture);
-        return { 0, depth_stencil };
+    // Their image doesn't have what a transfer or the scenes of other samples or of color wrote, and can lose its own, until
+    // later scenes draw over all of it.
+    // Games sample depth that no scene stores too, which only the image has.
+    const uint32_t replaced = closest ? std::max({ closest->written_scene, other_stored, closest_stored ? newest_scene : 0 }) : 0;
+    const uint32_t samples_stored = std::max(closest_stored, other_stored);
+    // A scene that doesn't store its samples leaves the stored ones in memory, and then the image doesn't have them
+    const bool only_in_memory = closest && closest->in_memory && samples_stored && !(closest->image && closest->image->covers(texture));
+    // Until the first draw the image doesn't have what the scene loads from memory, and never the one of another surface
+    const bool in_scene = scene_samples[0] && scene_samples[0]->overlaps(texture);
+    const bool loaded_from_memory = loads_samples() && (in_scene || (scene_loaded[0] && scene_loaded[0]->overlaps(texture)));
+    const bool in_depth_image = closest && !loaded_from_memory && !closest->is_written() && !only_in_memory && closest->used.last_scene(texture) > newest_scene
+        && (!replaced || closest->used.contains_since(texture, replaced + 1));
+    if (kind == SamplesKind::Depth) {
+        if (in_depth_image)
+            set_samples(source, closest->surface, texture);
+        else if (!newest && !samples_stored && in_scene && !loaded_from_memory)
+            // Nothing drew them before the current scene here either
+            set_samples(source, *scene_samples[0], texture);
     }
+    // All of them are stored after the last color, but guest memory never gets them
+    const bool stored_in_image = in_depth_image && closest->image_stored.contains_since(texture, newest_scene + 1);
+    // The last pixels are depth or stencil, so no color image has them
+    if (!newest || samples_stored > newest_scene || stored_in_image)
+        return source;
+    other_scene = std::max(other_scene, samples_stored);
 
     // Guest memory has the pixels of all the surfaces, the image doesn't have the ones drawn to another surface since
     const bool in_image = newest->has_image && !newest->is_written() && newest->image.contains(used)
         && (newest->loaded_scene >= other_scene || newest->drawn.contains_since(used, std::max(other_scene, newest->image_scene)));
-    return { in_image ? newest->image.address : 0, depth_stencil };
+    // Only guest memory has the bits where such a texture reads them
+    if (in_image && !has_components_at_other_bits(newest->image.format, gxm::get_format(gxm_texture)))
+        source.color = newest->image.address;
+    return source;
 }
 
-bool SurfaceWrites::begin_scene(State &state, MemState &mem, const ColorSurfaceDesc &image, bool is_new) {
+bool SurfaceWrites::begin_scene(State &state, MemState &mem, const SurfaceDesc &image, bool is_new) {
     if (image.address == scene_image && !is_new)
         return false;
     if (image.address != scene_image)
@@ -237,8 +451,11 @@ bool SurfaceWrites::begin_scene(State &state, MemState &mem, const ColorSurfaceD
     // Without the pixels of the last scene in guest memory, a write can't be told from the older ones around it
     bool load = is_new && has_pixels(image.address, end);
     Surface &tracked = surfaces[image.address];
-    if (!is_new)
-        load = tracked.stored && (tracked.is_written() || !tracked.image.has_pixels_of(image));
+    if (!is_new) {
+        // Without surface sync memory doesn't get what the other scenes drew
+        const bool has_other_pixels = tracked.is_written() || (tracked.drawn_over && !state.disable_surface_sync);
+        load = tracked.stored && (has_other_pixels || !tracked.image.has_pixels_of(image));
+    }
     // A surface can be larger than the memory the game has for it, or in blocks that are apart on the host
     if (load)
         load = is_valid_addr_len(mem, image.address, size) && host_run_len(mem, image.address, size) == size;
@@ -247,6 +464,7 @@ bool SurfaceWrites::begin_scene(State &state, MemState &mem, const ColorSurfaceD
 
     tracked.stored = false;
     tracked.overwritten = false;
+    tracked.drawn_over = false;
     // An image that got more rows or columns doesn't have what is in memory there
     if (is_new || !tracked.image.has_pixels_of(image))
         tracked.loaded_scene = 0;
@@ -279,9 +497,33 @@ void SurfaceWrites::mark_written(Address begin, Address end, Address filled) {
         if (begin < it->second.end && it->first != filled)
             it->second.overwritten = true;
     }
+    for (auto &kind : samples) {
+        for (auto it = kind.lower_bound(begin - std::min(begin, largest_samples)); it != kind.end() && it->first < end; ++it) {
+            Samples &tracked = it->second;
+            if (begin < tracked.end)
+                tracked.written_scene = scene;
+            if (tracked.image && begin < tracked.image->end())
+                tracked.overwritten = true;
+        }
+    }
 }
 
-void SurfaceWrites::mark_stored(const ColorSurfaceDesc &surface) {
+void SurfaceWrites::mark_samples_stored(const SurfaceDesc &surface) {
+    // The color surfaces in the same memory are older
+    for (auto it = surfaces.lower_bound(surface.address - std::min(surface.address, largest)); it != surfaces.end() && it->first < surface.end(); ++it) {
+        Surface &color = it->second;
+        if (surface.address >= color.end)
+            continue;
+        color.overwritten = true;
+        if (surface.address <= it->first && color.end <= surface.end()) {
+            // Nothing of the image is left, so its next scene starts from the samples
+            color.stored = true;
+            color.stored_scene = scene;
+        }
+    }
+}
+
+void SurfaceWrites::mark_stored(const SurfaceDesc &surface) {
     for (auto it = surfaces.lower_bound(surface.address); it != surfaces.end() && it->first < surface.end(); ++it) {
         Surface &other = it->second;
         const bool covered = surface.covers(other.image);
@@ -301,13 +543,20 @@ std::shared_ptr<SurfaceTracking> SurfaceWrites::get_tracking(Address address) co
     return it == surfaces.end() ? nullptr : it->second.tracking;
 }
 
+std::shared_ptr<SurfaceTracking> SurfaceWrites::get_samples_tracking(const SurfaceDesc &surface) const {
+    const auto &kind = samples_of(surface);
+    const auto it = kind.find(surface.address);
+    return it == kind.end() ? nullptr : it->second.tracking;
+}
+
 void SurfaceWrites::clear() {
     surfaces.clear();
-    samples.clear();
+    for (auto &kind : samples)
+        kind.clear();
     largest = largest_samples = 0;
     scene_image = 0;
     scene_color.reset();
-    scene_samples = {};
+    scene_samples = scene_loaded = {};
 }
 
 // How many scenes store a surface after the CPU read it
@@ -315,7 +564,7 @@ static constexpr uint32_t STORES_AFTER_READ = 8;
 // Memory that was freed and allocated again is no longer protected, so protect it again after this many scenes
 static constexpr uint32_t SCENES_BEFORE_REARM = 3600;
 
-CpuReadWatch::Surface &CpuReadWatch::get_surface(const ColorSurfaceDesc &surface) {
+CpuReadWatch::Surface &CpuReadWatch::get_surface(const SurfaceDesc &surface) {
     Surface &watched = surfaces[surface.address];
     if (!watched.access) {
         watched.access = std::make_shared<Access>();
@@ -338,30 +587,31 @@ void CpuReadWatch::watch_locked(State &state, MemState &mem, Surface &watched) {
     if (watched.access->armed && watched.protect_end >= protect_end && is_protecting_reads(mem, protect_begin) && ++watched.scenes < SCENES_BEFORE_REARM)
         return;
 
-    // A write never waits, the thread may hold a lock the renderer needs. The setting can change before the access.
-    const ProtectResolveCallback resolve = [&state, begin, access = watched.access](Address, bool write) {
-        if (!write && access->waited_for)
-            sync_surface_for_cpu_read(state, begin);
+    // What the scene drew is still only in the host image. Copy it to guest memory before the CPU uses that memory.
+    const ProtectResolveCallback copy_to_guest = [&state, begin, access = watched.access](Address, bool) {
+        if (access->waited_for)
+            sync_surface_for_cpu(state, begin);
     };
 
     watched.scenes = 0;
     watched.protect_end = protect_end;
     watched.access->armed = true;
     add_protect(mem, protect_begin, protect_end - protect_begin, MemPerm::None, [&state, access = watched.access](Address addr, bool write) {
+        const bool waits = !state.disable_surface_sync && can_wait_for_renderer(state);
         if (addr < access->begin || addr >= access->end)
             access->outside = true;
-        else if (write)
-            access->written = true;
-        else
+        else if (!write || waits)
             access->read = true;
-        if (!write && !state.disable_surface_sync && can_wait_for_renderer(state))
+        else if (!is_renderer_thread())
+            access->written = true;
+        if (waits)
             access->waited_for = true;
         // Last, take_skipped() looks at the others once this is false
         access->armed = false;
-        return true; }, resolve);
+        return true; }, copy_to_guest);
 }
 
-bool CpuReadWatch::should_store(State &state, MemState &mem, const ColorSurfaceDesc &surface) {
+bool CpuReadWatch::should_store(State &state, MemState &mem, const SurfaceDesc &surface) {
     // Nothing tells which surfaces the CPU uses
     if (!state.can_protect_memory)
         return !state.disable_surface_sync;
@@ -410,7 +660,7 @@ bool CpuReadWatch::should_store(State &state, MemState &mem, const ColorSurfaceD
     return false;
 }
 
-void CpuReadWatch::watch(State &state, MemState &mem, const ColorSurfaceDesc &surface) {
+void CpuReadWatch::watch(State &state, MemState &mem, const SurfaceDesc &surface) {
     const std::lock_guard<std::mutex> lock(mutex);
     Surface &watched = get_surface(surface);
     watched.desc = surface;
@@ -430,7 +680,7 @@ std::vector<CpuReadWatch::StoreRequest> CpuReadWatch::take_requests() {
     return std::exchange(requests, {});
 }
 
-std::optional<ColorSurfaceDesc> CpuReadWatch::take_skipped(Address address) {
+std::optional<SurfaceDesc> CpuReadWatch::take_skipped(Address address) {
     const std::lock_guard<std::mutex> lock(mutex);
     const auto it = surfaces.find(address);
     if (it == surfaces.end())
@@ -457,7 +707,7 @@ bool CpuReadWatch::take_locked(MemState &mem, Surface &watched) {
     return true;
 }
 
-void CpuReadWatch::take_range_locked(MemState &mem, Address begin, Address end, std::vector<ColorSurfaceDesc> &taken) {
+void CpuReadWatch::take_range_locked(MemState &mem, Address begin, Address end, std::vector<SurfaceDesc> &taken) {
     if (std::ranges::none_of(surfaces, [](const auto &entry) { return entry.second.skipped; }))
         return;
     const auto [first, last] = get_protected_range(mem, begin, end);
@@ -469,16 +719,16 @@ void CpuReadWatch::take_range_locked(MemState &mem, Address begin, Address end, 
     }
 }
 
-std::vector<ColorSurfaceDesc> CpuReadWatch::take_skipped(MemState &mem, Address begin, Address end) {
+std::vector<SurfaceDesc> CpuReadWatch::take_skipped(MemState &mem, Address begin, Address end) {
     const std::lock_guard<std::mutex> lock(mutex);
-    std::vector<ColorSurfaceDesc> taken;
+    std::vector<SurfaceDesc> taken;
     take_range_locked(mem, begin, end, taken);
     return taken;
 }
 
-std::vector<ColorSurfaceDesc> CpuReadWatch::take_overwritten(MemState &mem, const ColorSurfaceDesc &surface) {
+std::vector<SurfaceDesc> CpuReadWatch::take_overwritten(MemState &mem, const SurfaceDesc &surface) {
     const std::lock_guard<std::mutex> lock(mutex);
-    std::vector<ColorSurfaceDesc> taken;
+    std::vector<SurfaceDesc> taken;
     for (auto &[address, watched] : surfaces) {
         if (address >= surface.end())
             break;
@@ -495,6 +745,17 @@ std::vector<ColorSurfaceDesc> CpuReadWatch::take_overwritten(MemState &mem, cons
     return taken;
 }
 
+std::vector<SurfaceDesc> CpuReadWatch::take_samples(MemState &mem, Address address) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto it = surfaces.find(address);
+    if (it == surfaces.end() || !it->second.desc.samples || !take_locked(mem, it->second))
+        return {};
+    std::vector<SurfaceDesc> taken{ it->second.desc };
+    // Their store ends the protection of others
+    take_range_locked(mem, address, it->second.desc.end(), taken);
+    return taken;
+}
+
 void CpuReadWatch::clear() {
     const std::lock_guard<std::mutex> lock(mutex);
     surfaces.clear();
@@ -503,7 +764,7 @@ void CpuReadWatch::clear() {
 
 void run_cpu_reads(State &state) {
     for (const CpuReadWatch::StoreRequest &request : state.cpu_read_watch.take_requests()) {
-        if (const std::optional<ColorSurfaceDesc> surface = state.cpu_read_watch.take_skipped(request.address))
+        if (const std::optional<SurfaceDesc> surface = state.cpu_read_watch.take_skipped(request.address))
             state.store_surface(*surface);
 
         if (state.completions.overlaps(request.address, request.address + 1)) {
@@ -524,7 +785,7 @@ std::pair<Address, Address> store_skipped_surfaces(State &state, MemState &mem, 
     // The memory of a surface with a pending read is no longer protected
     run_cpu_reads(state);
     // All of them are taken before the first store, which can end the protection of the others
-    for (const ColorSurfaceDesc &surface : state.cpu_read_watch.take_skipped(mem, begin, end)) {
+    for (const SurfaceDesc &surface : state.cpu_read_watch.take_skipped(mem, begin, end)) {
         state.store_surface(surface);
         begin = std::min(begin, surface.address);
         end = std::max(end, surface.end());
@@ -555,14 +816,29 @@ void finish_writes_to(State &state, MemState &mem, Address begin, Address end) {
     state.get_texture_cache()->invalidate_hashes();
 }
 
-void store_overwritten_surfaces(State &state, MemState &mem, const ColorSurfaceDesc &surface) {
+void store_overwritten_surfaces(State &state, MemState &mem, const SurfaceDesc &surface) {
     if (!state.can_protect_memory)
         return;
 
     // The memory of a surface with a pending read is no longer protected
     run_cpu_reads(state);
-    for (const ColorSurfaceDesc &overwritten : state.cpu_read_watch.take_overwritten(mem, surface))
+    for (const SurfaceDesc &overwritten : state.cpu_read_watch.take_overwritten(mem, surface))
         state.store_surface(overwritten);
+}
+
+void store_skipped_samples(State &state, MemState &mem, Address address) {
+    if (!state.can_protect_memory)
+        return;
+
+    // The memory of samples with a pending read is no longer protected
+    run_cpu_reads(state);
+    for (const SurfaceDesc &surface : state.cpu_read_watch.take_samples(mem, address))
+        state.store_surface(surface);
+}
+
+void release_samples(State &state, MemState &mem, Address address, SamplesKind kind) {
+    store_skipped_samples(state, mem, address);
+    state.surface_writes.remove_samples(address, kind);
 }
 
 } // namespace renderer

@@ -84,6 +84,7 @@ struct CastedTexture {
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    vk::ComponentMapping swizzle;
     uint32_t mip_levels = 1;
     vk::ImageView mip_view = nullptr;
 };
@@ -124,6 +125,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     int32_t written_y1 = 0;
 
     SceGxmColorBaseFormat format;
+    // The format with the component order of the last scene, the image can have more components (get_image_format)
+    SceGxmColorFormat guest_format;
     vk::ComponentMapping swizzle;
 
     Ptr<void> data;
@@ -222,10 +225,16 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     std::optional<BufferSyncRequest> get_synced_range();
 };
 
+// The depth or the stencil of an image, with the component order of a texture
+struct DepthStencilView {
+    vk::ImageView view;
+    vk::ImageAspectFlags aspect;
+    vk::ComponentMapping mapping;
+};
+
 struct DepthSurfaceView {
-    vkutil::Image depth_view;
-    // only contains an image view with the stencil aspect
-    vkutil::Image stencil_view;
+    vkutil::Image image;
+    std::vector<DepthStencilView> views;
     // used so that we copy the depth stencil at most once per scene
     uint64_t scene_timestamp;
     uint32_t delta_col;
@@ -247,8 +256,7 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     Address last_scene_color_addr = 0;
 
     // used when reading from this depth stencil in a shader with texture viewport enabled
-    vk::ImageView depth_view = nullptr;
-    vk::ImageView stencil_view = nullptr;
+    std::vector<DepthStencilView> views;
 
     // used when texture viewport is not enabled
     std::vector<DepthSurfaceView> read_surfaces;
@@ -385,6 +393,8 @@ private:
     uint32_t get_surface_mip_levels(vk::Format format, uint32_t width, uint32_t height);
     void generate_mipmaps(vkutil::Image &image, uint32_t mip_levels);
     vk::ImageView retrieve_alternate_view(ColorSurfaceCacheInfo &info, vk::Format format, vk::ComponentMapping mapping, uint32_t levels, bool sampled_only);
+    vk::ImageView retrieve_depth_stencil_view(vk::Image image, std::vector<DepthStencilView> &views, vk::ImageAspectFlags aspect, vk::ComponentMapping mapping);
+    void set_stencil_address(DepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data);
 
 public:
     void note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1);

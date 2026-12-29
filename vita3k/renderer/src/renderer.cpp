@@ -448,8 +448,13 @@ void set_side_fragment_program_enable(State &state, Context *ctx, const bool is_
     renderer::add_state_set_command(ctx, renderer::GXMState::FragmentProgramEnable, is_front, mode);
 }
 
-void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface) {
-    renderer::add_command(ctx, renderer::CommandOpcode::SetContext, nullptr, target, color_surface, depth_stencil_surface);
+void set_context(State &state, Context *ctx, RenderTarget *target, SceGxmColorSurface *color_surface, SceGxmDepthStencilSurface *depth_stencil_surface,
+    SceGxmDepthStencilSurface *load_surface, SceGxmValidRegion valid_region) {
+    for (SceGxmDepthStencilSurface *surface : { depth_stencil_surface, load_surface }) {
+        if (surface)
+            surface->drop_unused_data();
+    }
+    renderer::add_command(ctx, renderer::CommandOpcode::SetContext, nullptr, target, color_surface, depth_stencil_surface, load_surface, valid_region);
 }
 
 void set_vertex_stream(State &state, Context *ctx, const std::size_t index, const std::size_t data_len, const Ptr<const void> stream) {
@@ -486,21 +491,21 @@ bool is_renderer_thread() {
     return renderer_thread;
 }
 
-static thread_local int cpu_read_sync_suppressed = 0;
+static thread_local int cpu_sync_suppressed = 0;
 
-NoCpuReadSync::NoCpuReadSync() {
-    ++cpu_read_sync_suppressed;
+NoCpuSync::NoCpuSync() {
+    ++cpu_sync_suppressed;
 }
 
-NoCpuReadSync::~NoCpuReadSync() {
-    --cpu_read_sync_suppressed;
+NoCpuSync::~NoCpuSync() {
+    --cpu_sync_suppressed;
 }
 
 bool can_wait_for_renderer(const State &state) {
-    return !is_renderer_thread() && cpu_read_sync_suppressed == 0 && !state.render_abort.load(std::memory_order_relaxed);
+    return !is_renderer_thread() && cpu_sync_suppressed == 0 && !state.render_abort.load(std::memory_order_relaxed);
 }
 
-void sync_surface_for_cpu_read(State &state, Address address) {
+void sync_surface_for_cpu(State &state, Address address) {
     if (!can_wait_for_renderer(state))
         return;
 

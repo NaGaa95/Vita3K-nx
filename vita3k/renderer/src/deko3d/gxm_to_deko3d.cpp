@@ -18,6 +18,8 @@
 #include <renderer/deko3d/gxm_to_deko3d.h>
 
 #include <gxm/functions.h>
+#include <renderer/color_store.h>
+#include <renderer/functions.h>
 #include <util/log.h>
 
 namespace renderer::deko3d {
@@ -312,15 +314,8 @@ static constexpr Swizzle swizzle_gba1 = { G, B, A, S1 };
 
 // U4U4U4U4 is R4G4B4A4 in the Vulkan renderer, with R in the high bits. RGBA4_Unorm has it in the low ones.
 static constexpr Swizzle channels_r4g4b4a4_to_rgba4 = { A, B, G, R };
-// U2U10U10U10 is A2R10G10B10, with B in the low bits. RGB10A2_Unorm has R there.
-static constexpr Swizzle channels_a2r10g10b10_to_rgb10a2 = { B, G, R, A };
 
 namespace color {
-
-static Swizzle translate_swizzle1() {
-    // A one-channel surface always stores its sourced component in red.
-    return swizzle_r001;
-}
 
 static Swizzle translate_swizzle2(SceGxmColorSwizzle2Mode mode) {
     switch (mode) {
@@ -411,9 +406,24 @@ static Swizzle translate_swizzle4_a1r5g5b5(SceGxmColorSwizzle4Mode mode) {
 }
 
 Swizzle translate_swizzle(SceGxmColorFormat format) {
-    // U8_A surfaces are canonicalized to the host red channel by the shader recompiler.
-    if (format == SCE_GXM_COLOR_FORMAT_U8_A)
-        return swizzle_r001;
+    // The image has more components than the format, see get_image_format()
+    switch (format) {
+    case SCE_GXM_COLOR_FORMAT_U8_A:
+    case SCE_GXM_COLOR_FORMAT_S8_A:
+        return swizzle_000r;
+    case SCE_GXM_COLOR_FORMAT_U16_G:
+    case SCE_GXM_COLOR_FORMAT_S16_G:
+    case SCE_GXM_COLOR_FORMAT_F16_G:
+        return { S0, R, S0, S1 };
+    case SCE_GXM_COLOR_FORMAT_U8U8_RA:
+    case SCE_GXM_COLOR_FORMAT_S8S8_RA:
+        return { G, S0, S0, R };
+    case SCE_GXM_COLOR_FORMAT_U8U8_AR:
+    case SCE_GXM_COLOR_FORMAT_S8S8_AR:
+        return { R, S0, S0, G };
+    default:
+        break;
+    }
 
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
     const uint32_t swizzle = format & SCE_GXM_COLOR_SWIZZLE_MASK;
@@ -424,7 +434,7 @@ Swizzle translate_swizzle(SceGxmColorFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_S16:
     case SCE_GXM_COLOR_BASE_FORMAT_F16:
     case SCE_GXM_COLOR_BASE_FORMAT_F32:
-        return translate_swizzle1();
+        return swizzle_r001;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8:
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8:
@@ -435,9 +445,12 @@ Swizzle translate_swizzle(SceGxmColorFormat format) {
         return translate_swizzle2(static_cast<SceGxmColorSwizzle2Mode>(swizzle));
 
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
-    case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
     case SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9:
         return translate_swizzle3(static_cast<SceGxmColorSwizzle3Mode>(swizzle));
+
+    // Red is always in the lowest bits of the image
+    case SCE_GXM_COLOR_BASE_FORMAT_F11F11F10:
+        return translate_swizzle3(SCE_GXM_COLOR_SWIZZLE3_BGR);
 
     case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
         return translate_swizzle3_bgr(static_cast<SceGxmColorSwizzle3Mode>(swizzle));
@@ -445,13 +458,13 @@ Swizzle translate_swizzle(SceGxmColorFormat format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8:
     case SCE_GXM_COLOR_BASE_FORMAT_S8S8S8S8:
     case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
-    // TODO: the swizzle for the following format is not fully supported
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         return translate_swizzle4(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
 
-    // in the channels of the texture format, for color_to_texture_swizzle
+    // The alpha is always in the highest bits of the image
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
-        return remap_channels(translate_swizzle4(static_cast<SceGxmColorSwizzle4Mode>(swizzle)), channels_a2r10g10b10_to_rgb10a2);
+        return translate_swizzle4(with_high_alpha(static_cast<SceGxmColorSwizzle4Mode>(swizzle)));
 
     // the surface is RGBA8, it is packed to memory in the order of RGBA4_Unorm
     case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
@@ -466,7 +479,8 @@ Swizzle translate_swizzle(SceGxmColorFormat format) {
     }
 }
 
-DkImageFormat translate_surface_format(SceGxmColorBaseFormat base_format) {
+DkImageFormat translate_surface_format(SceGxmColorFormat format) {
+    const SceGxmColorBaseFormat base_format = get_image_format(format);
     switch (base_format) {
     // classic unpacked formats
     case SCE_GXM_COLOR_BASE_FORMAT_U8:
@@ -513,6 +527,8 @@ DkImageFormat translate_surface_format(SceGxmColorBaseFormat base_format) {
     case SCE_GXM_COLOR_BASE_FORMAT_U8U8U8:
         // 24 bit packed RGB is not renderable, use rgba8 instead
         return DkImageFormat_RGBA8_Unorm;
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U3U3U2:
+        return DkImageFormat_RGBA8_Unorm;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
         // A in bit 15 and R in bits 10-14, like A1R5G5B5
@@ -521,7 +537,6 @@ DkImageFormat translate_surface_format(SceGxmColorBaseFormat base_format) {
         // RGBA4_Unorm is not renderable
         return DkImageFormat_RGBA8_Unorm;
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
-        // There is no A2R10G10B10, R and B are stored the other way around
         return DkImageFormat_RGB10A2_Unorm;
     case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         // This format is not supported on modern GPUs, give something bigger
@@ -652,6 +667,14 @@ static Swizzle translate_swizzle4_abgr(SceGxmTextureSwizzle4Mode mode) {
         return swizzle_rgba;
     case SCE_GXM_TEXTURE_SWIZZLE4_BGRA:
         return swizzle_bgra;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1BGR:
+        return swizzle_abg1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1RGB:
+        return swizzle_gba1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_RGB1:
+        return swizzle_rgb1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_BGR1:
+        return swizzle_bgr1;
     default:
         LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
         return swizzle_identity;
@@ -748,10 +771,13 @@ Swizzle translate_swizzle(SceGxmTextureFormat format) {
     // 3 components
     case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8:
-    case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
     case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
         return translate_swizzle3(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
+
+    // Red is always in the lowest bits of the image
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
+        return translate_swizzle3(SCE_GXM_TEXTURE_SWIZZLE3_BGR);
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
         return translate_swizzle3_bgr(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
@@ -769,16 +795,15 @@ Swizzle translate_swizzle(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP:
-    // TODO: the following is not fully supported
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC1:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC2:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC3:
         return translate_swizzle4(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
 
-    // uploaded with the bytes of A2R10G10B10, read through RGB10A2_Unorm
+    // The alpha is always in the highest bits of the image
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
-        return remap_channels(translate_swizzle4(static_cast<SceGxmTextureSwizzle4Mode>(swizzle)), channels_a2r10g10b10_to_rgb10a2);
+        return translate_swizzle4(renderer::texture::with_high_alpha(static_cast<SceGxmTextureSwizzle4Mode>(swizzle)));
 
     // uploaded with the bytes of R4G4B4A4, read through RGBA4_Unorm
     case SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4:
@@ -814,13 +839,12 @@ DkImageFormat translate_format(SceGxmTextureBaseFormat base_format) {
         return DkImageFormat_R16_Snorm;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16:
         return DkImageFormat_R16_Float;
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
-        return DkImageFormat_R32_Uint;
-    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
-        return DkImageFormat_R32_Sint;
     case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
+    // Shaders sample 32 bit integers as the floats with the same bits
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
         return DkImageFormat_R32_Float;
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8:
@@ -834,7 +858,6 @@ DkImageFormat translate_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_F16F16:
         return DkImageFormat_RG16_Float;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
-        return DkImageFormat_RG32_Uint;
     case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
         return DkImageFormat_RG32_Float;
 
@@ -882,7 +905,6 @@ DkImageFormat translate_format(SceGxmTextureBaseFormat base_format) {
         // U5U5U5U1 variants are converted on upload, see translate_swizzle4_a1r5g5b5
         return DkImageFormat_BGR5A1_Unorm;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
-        // R and B in the reverse order of A2R10G10B10, see translate_swizzle
         return DkImageFormat_RGB10A2_Unorm;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
         // not supported by modern GPUs

@@ -168,7 +168,7 @@ struct DKState : public renderer::State {
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
     void set_app(const char *title_id, const char *self_name) override;
     void cleanup() override;
-    void end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) override;
+    void end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) override;
     bool wait_fence(uint64_t fence, bool wait) override;
     void store_transfer_source(MemState &mem, Address address, uint32_t size) override {
         surface_cache.store_transfer_source(address, size);

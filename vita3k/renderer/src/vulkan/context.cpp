@@ -23,6 +23,7 @@
 
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <renderer/color_store.h>
 #include <renderer/functions.h>
 #include <shader/spirv_recompiler.h>
 
@@ -110,7 +111,7 @@ static void read_gpu_timers(VKContext &context, uint32_t slot) {
 }
 #endif
 
-void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+void VKState::end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) {
     VKContext &context = static_cast<VKContext &>(scene_context);
     if (context.is_recording)
         context.stop_recording();
@@ -229,9 +230,9 @@ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const Fe
 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     // set these values for the pipeline cache
-    context.record.color_base_format = gxm::get_base_format(color_surface_fin->colorFormat);
+    context.record.color_base_format = get_image_format(color_surface_fin->colorFormat);
     context.record.is_gamma_corrected = static_cast<bool>(color_surface_fin->gamma);
-    vk::Format vk_format = color::translate_surface_format(context.record.color_base_format,
+    vk::Format vk_format = color::translate_surface_format(color_surface_fin->colorFormat,
         context.state.support_native_rgba4_surface, features.support_shader_interlock);
 
     if (color_surface_fin->gamma && vk_format == vk::Format::eR8G8B8A8Unorm) {
@@ -424,7 +425,9 @@ void VKContext::start_recording(bool first_in_scene) {
     // set all the dynamic state here
     render_cmd.setViewport(0, viewport);
     line_viewport_offset = false;
+    viewport_growth = 1.0f;
     render_cmd.setScissor(0, scissor);
+    scissor_set = scissor;
     sync_depth_bias(*this);
     sync_point_line_width(*this, true);
     sync_stencil_func(*this, false);
@@ -516,9 +519,14 @@ void VKContext::start_render_pass(bool create_descriptor_set, bool maskupdate) {
             .extent = { render_target->macroblock_width, render_target->macroblock_height }
         };
     } else {
+        // a smaller scene leaves the rest of its images as it is
+        const auto [drawn_width, drawn_height] = get_drawn_size();
+        const float scale = state.res_multiplier * surface_downscale;
         curr_renderpass_info.renderArea = vk::Rect2D{
             .offset = { 0, 0 },
-            .extent = { render_target->width, render_target->height }
+            .extent = {
+                std::min<uint32_t>(render_target->width, static_cast<uint32_t>(std::ceil(drawn_width * scale))),
+                std::min<uint32_t>(render_target->height, static_cast<uint32_t>(std::ceil(drawn_height * scale))) }
         };
     }
 
@@ -867,8 +875,9 @@ void VKContext::stop_recording(bool submit) {
     // a mask update pass cannot clear the depth stencil
     if (is_first_scene_draw && initial_depth_stencil_clear && in_maskupdate_pass)
         stop_render_pass();
-    if (is_first_scene_draw && initial_depth_stencil_clear && !in_renderpass) {
-        // a scene without draws has no macroblock selected, clear the whole target
+    // Without draws the scene leaves the depth stencil as it was
+    if (scene_has_draws && is_first_scene_draw && initial_depth_stencil_clear && !in_renderpass) {
+        // no macroblock may be selected, clear the whole target then
         const bool previous_ignore_macroblock = ignore_macroblock;
         if (last_macroblock_x == static_cast<uint16_t>(~0))
             ignore_macroblock = true;

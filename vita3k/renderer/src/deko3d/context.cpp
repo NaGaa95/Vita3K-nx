@@ -20,6 +20,7 @@
 
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <renderer/color_store.h>
 #include <renderer/functions.h>
 #include <shader/spirv_recompiler.h>
 #include <util/log.h>
@@ -27,6 +28,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace renderer::deko3d {
 
@@ -81,7 +83,7 @@ void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const Fe
 
     SceGxmColorSurface *color_surface_fin = &context.record.color_surface;
     // set these values for the pipeline cache
-    context.record.color_base_format = gxm::get_base_format(color_surface_fin->colorFormat);
+    context.record.color_base_format = get_image_format(color_surface_fin->colorFormat);
     context.record.is_gamma_corrected = static_cast<bool>(color_surface_fin->gamma);
 
     if (color_surface_fin->data.address() == 0) {
@@ -229,7 +231,12 @@ void DKContext::start_render_pass(bool maskupdate) {
 
     if (!maskupdate) {
         // clear what is not loaded before the first draw of the scene, or of each macroblock if it has them
-        DkScissor area{ 0, 0, render_target->width, render_target->height };
+        // a smaller scene leaves the rest of its images as it is
+        const auto [drawn_width, drawn_height] = get_drawn_size();
+        const float scale = state.res_multiplier * surface_downscale;
+        DkScissor area{ 0, 0,
+            std::min<uint32_t>(render_target->width, static_cast<uint32_t>(std::ceil(drawn_width * scale))),
+            std::min<uint32_t>(render_target->height, static_cast<uint32_t>(std::ceil(drawn_height * scale))) };
         bool clear = is_first_scene_draw;
         if (state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock) {
             const uint16_t macroblock_bit = 1U << (last_macroblock_x + 4 * last_macroblock_y);
@@ -324,7 +331,7 @@ static void resolve_visibility(const MemState &mem, const std::vector<Visibility
     }
 }
 
-void DKState::end_scene(renderer::Context &scene_context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) {
+void DKState::end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) {
     DKContext &context = static_cast<DKContext &>(scene_context);
     if (context.is_recording)
         context.stop_recording();

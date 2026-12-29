@@ -891,6 +891,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             .depthClamp = features.support_clip_distance ? VK_TRUE : VK_FALSE,
             .fillModeNonSolid = physical_device_features.fillModeNonSolid,
             .wideLines = physical_device_features.wideLines,
+            .largePoints = physical_device_features.largePoints,
             .samplerAnisotropy = physical_device_features.samplerAnisotropy,
             .occlusionQueryPrecise = physical_device_features.occlusionQueryPrecise,
             .fragmentStoresAndAtomics = physical_device_features.fragmentStoresAndAtomics,
@@ -926,6 +927,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { vk::KHRImageFormatListExtensionName, &surface_cache.support_image_format_specifier },
             // allows sRGB views to exclude storage usage inherited from UNORM images
             { vk::KHRMaintenance2ExtensionName, &support_image_view_usage },
+            // textures that are mirrored once and then clamped
+            { vk::KHRSamplerMirrorClampToEdgeExtensionName, &temp_bool },
             { vk::KHRExternalMemoryExtensionName, &temp_bool },
             { vk::KHRDeviceGroupExtensionName, &temp_bool },
             // can host memory directly be used for gxm memory
@@ -2545,7 +2548,7 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
             LOG_WARN_ONCE("Buffer at address {} ({} bytes) runs past its mapped block, copying the {} bytes that are mapped", log_hex(addr), size, available);
             size = available;
 #ifdef __SWITCH__
-            if (cover_everything && !always_trap)
+            if (use == BufferUse::Uniform)
                 size = std::min(size, SWITCH_MAX_OVERSIZED_UNIFORM_BUFFER);
 #endif
         }
@@ -2630,9 +2633,9 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
 
     // Draws and state changes do not let the guest write in between, so one check per
     // generation is enough, as for the textures. A surface about to be copied into
-    // this buffer (both flags) is always checked, or an old CPU write could be
-    // uploaded over it later.
-    const bool reuse_checks = !(always_trap && cover_everything);
+    // this buffer is always checked, or an old CPU write could be uploaded over it
+    // later.
+    const bool reuse_checks = use != BufferUse::Surface;
     const uint32_t generation = static_cast<uint32_t>(state.texture_cache.hash_generation);
     const bool range_checked = reuse_checks && mapping.checked_generation == generation
         && first_block >= mapping.checked_begin && end_block <= mapping.checked_end;
@@ -2782,7 +2785,7 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
 
     uint8_t *const mapped_location = static_cast<uint8_t *>(gpu_buffer.mapped_data) + mapping.buffer_offset + request_offset;
     // Uniform buffers, surfaces and vertex streams have nothing to remember.
-    if (cover_everything || use == BufferUse::Vertex) {
+    if (use != BufferUse::Index) {
         temp_buffer.size = size;
         temp_buffer.extra = ~0U;
         temp_buffer.mapped_location = mapped_location;

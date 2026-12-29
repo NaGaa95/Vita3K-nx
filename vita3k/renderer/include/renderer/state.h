@@ -172,8 +172,7 @@ struct State {
     std::condition_variable notification_ready;
     std::mutex notification_mutex;
 
-    // Monotonic display-queue frame counter used to bound how far sceGxmEndScene
-    // notifications can outrun the GPU wait thread.
+    // How many frames the game ended, of how many the render thread ran the commands and of how many the GPU is done
     std::atomic<uint64_t> submitted_display_frames{ 0 };
     std::atomic<uint64_t> consumed_display_frames{ 0 };
     std::atomic<uint64_t> completed_display_frames{ 0 };
@@ -216,7 +215,8 @@ struct State {
         std::unique_lock<std::mutex> lock(display_frame_mutex);
         while (completed_display_frames.load(std::memory_order_acquire) < target_frame
             && !render_abort.load(std::memory_order_relaxed)
-            && !device_lost.load(std::memory_order_acquire)) {
+            && !device_lost.load(std::memory_order_acquire)
+            && !command_buffer_queue.is_aborted()) {
             display_frame_done.wait_for(lock, std::chrono::milliseconds(5));
         }
     }
@@ -393,7 +393,7 @@ struct State {
     virtual void set_anisotropic_filtering(int anisotropic_filtering) = 0;
     virtual int get_max_2d_texture_width() = 0;
     virtual void set_async_compilation(bool enable) {}
-    void set_surface_sync_state(bool disable) {
+    virtual void set_surface_sync_state(bool disable) {
         disable_surface_sync = disable;
     }
     void set_surface_sync_max_pixels(int pixels) {
@@ -422,9 +422,15 @@ struct State {
     // Ends the scene of context on the GPU and queues what the guest sees of it, but for its notifications: the results
     // of its visibility tests, and the pixels of surface if store is true. With watch_reads, the CPU reads of the surface
     // are watched once its pages hold them.
-    virtual void end_scene(Context &context, MemState &mem, const ColorSurfaceDesc &surface, bool store, bool watch_reads) = 0;
-    // Queues the store of the last pixels drawn to surface, outside of its scene. Only for the backends with tracks_surfaces.
-    virtual void store_surface(const ColorSurfaceDesc &surface) {}
+    virtual void end_scene(Context &context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) = 0;
+    // Whether depth and stencil samples can be stored to guest memory and loaded from it. Only for the backends with
+    // tracks_surfaces, like the two after it.
+    virtual bool can_store_samples(bool depth) const { return false; }
+    // Copies depth and stencil samples from guest memory to the image of surface, before the first draw of the scene. The ones
+    // that loaded doesn't have become the background values.
+    virtual void load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface) {}
+    // Queues the store of the last pixels or samples drawn to surface, outside of its scene
+    virtual void store_surface(const SurfaceDesc &surface) {}
     // Whether the GPU is done with the fence, which is then not used again. Waits a while for it if wait is true.
     virtual bool wait_fence(uint64_t fence, bool wait) = 0;
     // For the backends without tracks_surfaces: a transfer is about to read from address, so what scenes left on the GPU of

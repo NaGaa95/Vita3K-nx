@@ -203,10 +203,6 @@ public:
     bool support_pvrt = false;
     // ETC1/ETC2 support
     bool support_etc = false;
-    // other color format
-    bool support_x8d24 = false;
-    bool support_e5rgb9 = false;
-    bool support_a2rgb10 = false;
 
     bool init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id, const size_t sampler_cache_size = 0);
     void set_replacement_state(bool import_textures, bool export_textures, bool export_as_png);
@@ -244,6 +240,8 @@ public:
     virtual void import_configure_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, bool is_srgb, uint16_t nb_components, uint16_t mipcount, bool swap_rb) = 0;
     void import_upload_texture();
     void import_done();
+    // whether the image bound last is a replacement in another format than the texture
+    bool is_other_format_bound() const;
 
     virtual ~TextureCache();
 };

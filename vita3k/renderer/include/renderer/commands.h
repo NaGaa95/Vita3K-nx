@@ -95,7 +95,7 @@ enum CommandErrorCode {
     CommandErrorArgumentsTooLarge = -2
 };
 
-constexpr std::size_t MAX_COMMAND_DATA_SIZE = 0x20;
+constexpr std::size_t MAX_COMMAND_DATA_SIZE = 0x28;
 
 struct Command {
     enum {

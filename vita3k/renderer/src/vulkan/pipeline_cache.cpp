@@ -90,22 +90,18 @@ struct PipelineVertexProgram {
 };
 
 // A shader's translation depends on its GXP and, for some draws, on more: a fragment
-// program's colour target when it has one channel or two F32 channels (where the colour
-// is read from, and F16 results kept at F32), and a vertex program's attributes when its
+// program's colour target when it has two F32 channels (F16 results are kept at F32), and
+// a vertex program's attributes when its
 // GXP declares none (stripped symbols) or the GPU lacks scaled or RGB attribute formats.
 // Those draws get their own key, so a module translated for one target or attribute
 // layout is not reused for another. Every other draw keeps the hash of its program and
 // textures (update_shader_hashes).
 static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const shader::Hints &hints) {
-    const int one_channel = gxm::one_channel_source_component(hints.color_format);
-    const bool f32f32 = gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
-    if (one_channel <= 0 && !f32f32)
+    if (gxm::get_base_format(hints.color_format) != SCE_GXM_COLOR_BASE_FORMAT_F32F32)
         return hash;
-    std::array<uint8_t, sizeof(Sha256Hash) + 3> keyed{};
+    std::array<uint8_t, sizeof(Sha256Hash) + 1> keyed{};
     std::copy(hash.begin(), hash.end(), keyed.begin());
     keyed[sizeof(Sha256Hash)] = 'C';
-    keyed[sizeof(Sha256Hash) + 1] = static_cast<uint8_t>(std::max(one_channel, 0));
-    keyed[sizeof(Sha256Hash) + 2] = f32f32 ? 1 : 0;
     return sha256(keyed.data(), keyed.size());
 }
 
@@ -1001,7 +997,8 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool depth
         .storeOp = store_op,
         .stencilLoadOp = stencil_load ? vk::AttachmentLoadOp::eLoad : vk::AttachmentLoadOp::eClear,
         .stencilStoreOp = store_op,
-        .initialLayout = (depth_load || stencil_load) ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eUndefined,
+        // an undefined layout would also discard the samples outside of the render area
+        .initialLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
         .finalLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal
     };
 
@@ -1032,6 +1029,9 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool depth
     if (state.features.support_shader_interlock) {
         // Interlock writes must precede both attachment access and subsequent interlock draws.
         dependencies[1].srcAccessMask |= vk::AccessFlagBits::eShaderWrite;
+        // which includes the load of the attachment, and the interlock writes of the previous pass
+        dependencies[0].srcStageMask |= vk::PipelineStageFlagBits::eFragmentShader;
+        dependencies[0].srcAccessMask |= vk::AccessFlagBits::eShaderWrite;
         if (no_color) {
             dependencies[0].dstStageMask |= vk::PipelineStageFlagBits::eFragmentShader;
             dependencies[0].dstAccessMask |= vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
@@ -1180,7 +1180,6 @@ static std::shared_ptr<const VertexInputLayout> make_vertex_input_layout(const P
                 format = translate_attribute_format(attribute_format, component_count, info.is_integer, info.is_signed);
             }
         }
-
 
         const uint32_t component_size = gxm::attribute_format_size(attribute_format);
         const uint32_t size = (array_size - 1) * array_element_size + component_count * component_size;
@@ -1505,7 +1504,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 }
 
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem) {
-    update_shader_hashes(context, mem);
+    update_shader_hashes(context, mem, state.features);
 
     const GxmRecordState &record = context.record;
     // get the hash of the current context
@@ -1592,7 +1591,6 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     const bool use_shader_interlock = !maskupdate && !is_fragment_disabled && !context.shader_hints.masked_framebuffer_fetch && state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
     const vk::RenderPass render_pass = maskupdate ? retrieve_mask_render_pass() : (use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass);
     // update the shader hints
-    context.shader_hints.color_format = record.color_surface.colorFormat;
     context.shader_hints.output_register_format = fragment_program.output_register_format;
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
 

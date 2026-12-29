@@ -133,12 +133,11 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
 }
 
 // A shader's translation depends on its GXP and, for some draws, on more: a fragment
-// program's colour target when it has one channel or two F32 channels (where the colour
-// is read from, and F16 results kept at F32), and a vertex program's attributes when its
-// GXP declares none (stripped symbols). Those draws get their own key. The hash is
+// program's colour target when it has two F32 channels (F16 results are kept at F32), and
+// a vertex program's attributes when its GXP declares none (stripped symbols). Those draws get their own key. The hash is
 // the one of the program and its textures (update_shader_hashes).
 static bool is_translated_for_target(const shader::Hints &hints) {
-    return gxm::one_channel_source_component(hints.color_format) > 0 || gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
+    return gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
 }
 
 static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints &hints) {
@@ -148,11 +147,8 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgra
     if (!is_translated_for_target(hints) && !indexes_uniforms && !storage_buffers)
         return hash;
     std::vector<uint8_t> keyed(hash.begin(), hash.end());
-    if (is_translated_for_target(hints)) {
+    if (is_translated_for_target(hints))
         keyed.push_back('C');
-        keyed.push_back(static_cast<uint8_t>(std::max(gxm::one_channel_source_component(hints.color_format), 0)));
-        keyed.push_back(gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32 ? 1 : 0);
-    }
     if (indexes_uniforms)
         keyed.push_back('I');
     if (storage_buffers)
@@ -872,15 +868,15 @@ bool ShaderCache::load_prepared_shader(Shader &shader, const SceGxmProgram &prog
         return false;
     if (!(entry->info & PREPARED_ANY_OUTPUT) && shader::get_native_output_type(program, hints.output_register_format) != program.get_fragment_output_type())
         return false;
-    if (!(entry->info & PREPARED_ANY_TEXTURE)) {
-        const auto textures_used = gxp::get_textures_used(program);
-        for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
-            const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[i] : hints.vertex_textures[i];
-            if (textures_used[i]
-                && (shader::get_texture_component_type(format) != shader::get_texture_component_type(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)
-                    || shader::get_texture_component_count(format) != shader::get_texture_component_count(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)))
-                return false;
-        }
+    const bool any_texture = (entry->info & PREPARED_ANY_TEXTURE) != 0;
+    const auto textures_used = gxp::get_textures_used(program);
+    for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+        if (!textures_used[i])
+            continue;
+        const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[i] : hints.vertex_textures[i];
+        // it was not translated for the formats that are sampled in another way
+        if (any_texture ? program.is_fragment() && shader::has_low_byte_halves(format) : needs_other_shaders(format, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR))
+            return false;
     }
 
     std::vector<uint8_t> dksh;
@@ -1315,7 +1311,7 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
 }
 
 const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimitiveType type, bool consider_for_async, MemState &mem) {
-    update_shader_hashes(context, mem);
+    update_shader_hashes(context, mem, state.features);
 
     const GxmRecordState &record = context.record;
     uint64_t key = hash_pipeline_record(record);
@@ -1366,7 +1362,6 @@ const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimiti
         return &pipeline;
 
     // update the shader hints
-    context.shader_hints.color_format = record.color_surface.colorFormat;
     context.shader_hints.output_register_format = fragment_program.output_register_format;
     context.shader_hints.attributes = &vertex_gxm.attributes;
 

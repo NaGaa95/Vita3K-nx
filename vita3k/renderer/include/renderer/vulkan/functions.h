@@ -48,7 +48,8 @@ void sync_depth_bias(VKContext &context);
 void sync_depth_data(VKContext &context);
 void sync_stencil_data(VKContext &context, const MemState &mem);
 void sync_point_line_width(VKContext &context, const bool is_front);
-void sync_line_viewport_offset(VKContext &context, const bool is_line_draw);
+// Sets the viewport of a draw: larger by the guard band (see get_host_guard_band), and shifted for lines
+void sync_draw_viewport(VKContext &context, const bool is_line_draw, const float guard_band);
 void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config);
 void sync_viewport_flat(VKContext &context);
 void sync_viewport_real(VKContext &context, const float xOffset, const float yOffset, const float zOffset,

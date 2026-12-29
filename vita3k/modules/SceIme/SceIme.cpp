@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <mutex>
+#include <string>
+#include <utility>
 
 #include <util/lock_and_find.h>
 
@@ -52,6 +54,8 @@ static void call_event_handler(EmuEnvState &emuenv, SceUID thread_id, Ptr<void> 
 
 EXPORT(SceInt32, sceImeClose) {
     TRACY_FUNC(sceImeClose);
+    // The game can free its buffer after this, so no other thread may still copy the text to it
+    const std::lock_guard buffer_lock(emuenv.ime.buffer_mutex);
     std::unique_lock lock(emuenv.ime.mutex);
     if (!emuenv.ime.state)
         return RET_ERROR(SCE_IME_ERROR_NOT_OPENED);
@@ -72,6 +76,17 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     std::unique_lock lock(emuenv.ime.mutex);
     if (emuenv.ime.state)
         return RET_ERROR(SCE_IME_ERROR_ALREADY_OPENED);
+
+    // Without the lock, a read of guest memory can wait for the render thread, which takes it
+    lock.unlock();
+    const SceImeParam new_param = *param;
+    const auto initial_text = new_param.initialText.cast<char16_t>().get(emuenv.mem);
+    std::u16string text = initial_text ? initial_text : u"";
+
+    lock.lock();
+    // Another thread can have opened it meanwhile
+    if (emuenv.ime.state)
+        return RET_ERROR(SCE_IME_ERROR_ALREADY_OPENED);
     if (charge_part(*emuenv.kernel.obj_store.get<SysmemState>(), PhyMemPart::Game, OPEN_CHARGE))
         return RET_ERROR(SCE_IME_ERROR_CONNECTION_FAILED);
     emuenv.ime.caps_level = 0;
@@ -79,7 +94,7 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
     emuenv.ime.edit_text = {};
     emuenv.ime.enter_label.clear();
     emuenv.ime.str.clear();
-    emuenv.ime.param = *param;
+    emuenv.ime.param = new_param;
 
     switch (emuenv.ime.param.enterLabel) {
     case SCE_IME_ENTER_LABEL_DEFAULT:
@@ -99,7 +114,7 @@ EXPORT(SceInt32, sceImeOpen, SceImeParam *param) {
 
     // The edited text goes to the app's buffer
     emuenv.ime.edit_text.str = emuenv.ime.param.inputTextBuffer;
-    emuenv.ime.str = emuenv.ime.param.initialText ? reinterpret_cast<char16_t *>(emuenv.ime.param.initialText.get(emuenv.mem)) : u"";
+    emuenv.ime.str = std::move(text);
     if (!emuenv.ime.str.empty())
         emuenv.ime.caretIndex = emuenv.ime.edit_text.caretIndex = emuenv.ime.edit_text.preeditIndex = static_cast<SceUInt32>(emuenv.ime.str.length());
     else
@@ -190,17 +205,15 @@ EXPORT(SceInt32, sceImeUpdate) {
     for (;;) {
         SceImeEvent event{};
         {
-            std::lock_guard lock(emuenv.ime.mutex);
-            if (emuenv.ime.events.empty())
+            const std::lock_guard buffer_lock(emuenv.ime.buffer_mutex);
+            std::unique_lock lock(emuenv.ime.mutex);
+            if (!emuenv.ime.state || emuenv.ime.events.empty())
                 break;
             event.id = emuenv.ime.events.front();
             emuenv.ime.events.pop_front();
             // The game's own buffer holds its text (at most maxTextLength characters).
-            if (SceWChar16 *const game_text = emuenv.ime.edit_text.str.get(emuenv.mem)) {
-                const size_t count = std::min<size_t>(emuenv.ime.str.length(), emuenv.ime.param.maxTextLength);
-                memcpy(game_text, emuenv.ime.str.c_str(), count * sizeof(SceWChar16));
-                game_text[count] = 0;
-            }
+            const std::u16string text = emuenv.ime.str.substr(0, emuenv.ime.param.maxTextLength);
+            SceWChar16 *const buffer = emuenv.ime.edit_text.str.get(emuenv.mem);
             // The param is a union, so each event fills only its own field
             if (event.id == SCE_IME_EVENT_OPEN)
                 event.param.rect = KEYBOARD_RECT;
@@ -208,6 +221,9 @@ EXPORT(SceInt32, sceImeUpdate) {
                 event.param.caretIndex = emuenv.ime.caretIndex;
             else
                 event.param.text = emuenv.ime.edit_text;
+            lock.unlock();
+            // Without that lock, a write to guest memory can wait for the render thread too
+            std::ranges::copy_n(text.c_str(), text.size() + 1, buffer);
         }
         call_event_handler(emuenv, thread_id, emuenv.ime.param.arg, event);
     }

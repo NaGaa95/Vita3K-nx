@@ -264,6 +264,17 @@ std::atomic<uint64_t> g_submit_wait_us{ 0 };
 std::atomic<uint32_t> g_max_queued{ 0 };
 #endif
 
+void wait_for_vertices(State &state) {
+    const uint64_t submitted = state.submitted_display_frames.load(std::memory_order_relaxed);
+    if (submitted < 2)
+        return;
+    // With memory mapping the GPU reads the vertices itself, otherwise the draws already copied them
+    if (state.features.enable_memory_mapping)
+        state.wait_for_display_frame(submitted - 1);
+    else
+        state.wait_for_consumed_display_frame(submitted - 1);
+}
+
 void submit_command_list(State &state, renderer::Context *context, CommandList &command_list) {
 #ifdef __SWITCH__
     if (context)

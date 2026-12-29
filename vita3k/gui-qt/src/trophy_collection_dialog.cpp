@@ -94,6 +94,22 @@ public:
     }
 };
 
+// Sorts by the column in the restored header state. A state saved before the table could be sorted has no sort
+// indicator and gets the default sort. Call it once no column resizes to its contents: showing the indicator
+// would resize those columns while the table is still empty.
+void restore_sort(QTableView *table, int default_col) {
+    auto *hdr = table->horizontalHeader();
+    const bool had_sort = hdr->isSortIndicatorShown();
+    const int col = hdr->sortIndicatorSection();
+    const Qt::SortOrder order = hdr->sortIndicatorOrder();
+    hdr->setSortIndicatorShown(true);
+    // Column 0 is the icon, which has no order
+    if (had_sort && col > 0 && col < hdr->count())
+        table->sortByColumn(col, order);
+    else
+        table->sortByColumn(default_col, Qt::AscendingOrder);
+}
+
 } // namespace
 
 bool TrophyFilterProxy::filterAcceptsRow(int src_row, const QModelIndex &) const {
@@ -122,6 +138,47 @@ bool TrophyFilterProxy::filterAcceptsRow(int src_row, const QModelIndex &) const
     }
 }
 
+bool TrophyFilterProxy::lessThan(const QModelIndex &left, const QModelIndex &right) const {
+    switch (left.column()) {
+    case TrophyCollectionDialog::TC_Name:
+    case TrophyCollectionDialog::TC_Detail:
+        return QString::localeAwareCompare(left.data().toString(), right.data().toString()) < 0;
+    case TrophyCollectionDialog::TC_Grade: // From platinum to bronze
+    case TrophyCollectionDialog::TC_Id:
+        return left.data(RoleRawValue).toInt() < right.data(RoleRawValue).toInt();
+    case TrophyCollectionDialog::TC_Status: {
+        const auto is_earned = [](const QModelIndex &idx) {
+            return idx.siblingAtColumn(TrophyCollectionDialog::TC_Icon).data(RoleEarned).toBool();
+        };
+        return is_earned(left) && !is_earned(right);
+    }
+    case TrophyCollectionDialog::TC_Time:
+        return left.data(RoleTimestamp).toULongLong() < right.data(RoleTimestamp).toULongLong();
+    default:
+        return false;
+    }
+}
+
+bool AppSortProxy::lessThan(const QModelIndex &left, const QModelIndex &right) const {
+    const int col = left.column();
+
+    if (col == TrophyCollectionDialog::AC_Name) {
+        const QString a = left.data(Qt::DisplayRole).toString();
+        const QString b = right.data(Qt::DisplayRole).toString();
+        return QString::localeAwareCompare(a, b) < 0;
+    }
+
+    if (col == TrophyCollectionDialog::AC_Progress || col == TrophyCollectionDialog::AC_Trophies) {
+        return left.data(RoleRawValue).toInt() < right.data(RoleRawValue).toInt();
+    }
+
+    if (col == TrophyCollectionDialog::AC_Icon) {
+        return false;
+    }
+
+    return QSortFilterProxyModel::lessThan(left, right);
+}
+
 TrophyCollectionDialog::TrophyCollectionDialog(EmuEnvState &emuenv,
     std::shared_ptr<GuiSettings> gui_settings)
     : QDialog(nullptr, Qt::Window)
@@ -140,9 +197,18 @@ TrophyCollectionDialog::TrophyCollectionDialog(EmuEnvState &emuenv,
     m_app_model = new QStandardItemModel(0, AC_Count, this);
     m_app_model->setHorizontalHeaderLabels({ tr("Icon"), tr("App"), tr("Progress"), tr("Trophies") });
 
+    m_app_proxy = new AppSortProxy(this);
+    m_app_proxy->setSourceModel(m_app_model);
+    connect(m_app_proxy, &QAbstractItemModel::layoutChanged, this, [this] {
+        for (int i = 0; i < m_app_model->rowCount(); ++i)
+            update_app_row_height(i);
+    });
+
     m_app_table = new QTableView(this);
     m_app_table->setObjectName(QStringLiteral("trophy_app_table"));
-    m_app_table->setModel(m_app_model);
+    m_app_table->setModel(m_app_proxy);
+    m_app_table->setSortingEnabled(true);
+    m_app_table->sortByColumn(AC_Name, Qt::AscendingOrder);
     m_app_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_app_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_app_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -155,6 +221,7 @@ TrophyCollectionDialog::TrophyCollectionDialog(EmuEnvState &emuenv,
     m_app_table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     m_app_table->verticalHeader()->setDefaultSectionSize(default_app_row_height());
     m_app_table->horizontalHeader()->setHighlightSections(false);
+    m_app_table->horizontalHeader()->setSortIndicatorShown(true);
     m_app_table->horizontalHeader()->setStretchLastSection(false);
     m_app_table->horizontalHeader()->setSectionResizeMode(AC_Icon, QHeaderView::Fixed);
     m_app_table->horizontalHeader()->setSectionResizeMode(AC_Name, QHeaderView::Stretch);
@@ -174,6 +241,8 @@ TrophyCollectionDialog::TrophyCollectionDialog(EmuEnvState &emuenv,
     m_trophy_table = new QTableView(this);
     m_trophy_table->setObjectName(QStringLiteral("trophy_table"));
     m_trophy_table->setModel(m_trophy_proxy);
+    m_trophy_table->setSortingEnabled(true);
+    m_trophy_table->sortByColumn(TC_Id, Qt::AscendingOrder);
     m_trophy_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_trophy_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_trophy_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -267,7 +336,7 @@ TrophyCollectionDialog::TrophyCollectionDialog(EmuEnvState &emuenv,
         this, [this](const QModelIndex &idx) {
             if (!idx.isValid())
                 return;
-            m_selected_app_idx = m_app_model->item(idx.row(), AC_Name)
+            m_selected_app_idx = m_app_model->item(m_app_proxy->mapToSource(idx).row(), AC_Name)
                                      ->data(RoleRawValue)
                                      .toInt();
             on_app_selection_changed(m_selected_app_idx);
@@ -515,7 +584,9 @@ void TrophyCollectionDialog::update_app_row_height(int row) {
         }
     }
 
-    m_app_table->setRowHeight(row, row_height);
+    const QModelIndex proxy_idx = m_app_proxy->mapFromSource(m_app_model->index(row, AC_Icon));
+    if (proxy_idx.isValid())
+        m_app_table->setRowHeight(proxy_idx.row(), row_height);
 }
 
 void TrophyCollectionDialog::adjust_app_icon_column() {
@@ -724,7 +795,7 @@ void TrophyCollectionDialog::show_app_context_menu(const QPoint &pos) {
     if (!idx.isValid())
         return;
 
-    const int db_idx = m_app_model->item(idx.row(), AC_Name)->data(RoleRawValue).toInt();
+    const int db_idx = m_app_model->item(m_app_proxy->mapToSource(idx).row(), AC_Name)->data(RoleRawValue).toInt();
     if (db_idx < 0 || db_idx >= static_cast<int>(m_db.size()))
         return;
 
@@ -755,7 +826,7 @@ void TrophyCollectionDialog::jump_to_trophy(const QString &np_com_id, int trophy
     for (int i = 0; i < static_cast<int>(m_db.size()); ++i) {
         if (QString::fromStdString(m_db[i]->np_com_id) != np_com_id)
             continue;
-        m_app_table->selectRow(i);
+        m_app_table->selectRow(m_app_proxy->mapFromSource(m_app_model->index(i, 0)).row());
         m_selected_app_idx = i;
         on_app_selection_changed(i);
         m_stacked->setCurrentIndex(1);
@@ -788,7 +859,7 @@ void TrophyCollectionDialog::refresh_app(const QString &np_com_id) {
         populate_app_table();
 
         if (m_selected_app_idx == i) {
-            m_app_table->selectRow(i);
+            m_app_table->selectRow(m_app_proxy->mapFromSource(m_app_model->index(i, 0)).row());
             populate_trophy_table(i);
             if (trophy_view)
                 m_stacked->setCurrentIndex(1);
@@ -835,6 +906,7 @@ void TrophyCollectionDialog::restore_persistent_state() {
     if (!app_header_state.isEmpty()) {
         m_app_table->horizontalHeader()->restoreState(app_header_state);
         enable_app_column_resizing();
+        restore_sort(m_app_table, AC_Name);
         m_has_saved_app_header_state = true;
     }
 
@@ -842,6 +914,7 @@ void TrophyCollectionDialog::restore_persistent_state() {
     if (!trophy_header_state.isEmpty()) {
         m_trophy_table->horizontalHeader()->restoreState(trophy_header_state);
         enable_trophy_column_resizing();
+        restore_sort(m_trophy_table, TC_Id);
         m_has_saved_trophy_header_state = true;
     }
 }

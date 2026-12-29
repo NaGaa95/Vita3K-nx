@@ -67,25 +67,29 @@ void ReadbackBufferPool::clear() {
     free_bytes = 0;
 }
 
-static void run_color_store(State &state, MemState &mem, ColorStore &store) {
-    const ColorSurfaceDesc &surface = store.surface;
-    const uint8_t *pixels = store.mapped;
+static void run_color_store(State &state, MemState &mem, SurfaceStore &store) {
+    const SurfaceDesc &surface = store.surface;
+    const uint8_t *pixels = nullptr;
     if (store.buffer) {
-        pixels = store.buffer->map(static_cast<size_t>(store.row_bytes) * surface.height);
+        pixels = store.buffer->map(surface.samples ? host_samples_size(surface) : static_cast<size_t>(store.row_bytes) * surface.height);
         if (!pixels)
             LOG_ERROR("Could not read back a surface, the guest surface at {} is left unchanged", log_hex(surface.address));
     }
 
     if (pixels) {
-        store_color_surface(surface, Ptr<uint8_t>(surface.address).get(mem), store.pixels, pixels, store.row_bytes,
-            { 0, 0, surface.drawn_width ? surface.drawn_width : surface.width, surface.drawn_height ? surface.drawn_height : surface.height });
+        uint8_t *guest = Ptr<uint8_t>(surface.address).get(mem);
+        if (surface.samples)
+            store_depth_stencil(surface, guest, pixels);
+        else
+            store_color_surface(surface, guest, store.pixels, pixels, store.row_bytes,
+                { 0, 0, surface.drawn_width ? surface.drawn_width : surface.width, surface.drawn_height ? surface.drawn_height : surface.height });
         // The next CPU access must be seen before the guest knows the pixels are there
         if (store.tracking)
             track_surface(mem, store.tracking);
     }
 
     // The GPU wrote to guest memory itself, which doesn't end the protection
-    if (!store.buffer && !store.mapped && store.tracking && !store.tracking->tracked)
+    if (!store.buffer && store.tracking && !store.tracking->tracked)
         track_surface(mem, store.tracking);
 
     if (store.buffer)
@@ -96,7 +100,7 @@ static void run_color_store(State &state, MemState &mem, ColorStore &store) {
 
 void CompletionQueue::push(CompletionWork &&work) {
     Write write{};
-    if (const auto *store = std::get_if<ColorStore>(&work))
+    if (const auto *store = std::get_if<SurfaceStore>(&work))
         write = { store->surface.address, store->surface.end() };
     else if (const auto *host_work = std::get_if<HostWork>(&work))
         write = { host_work->begin, host_work->end, 0, host_work->is_transfer };
@@ -155,7 +159,7 @@ bool CompletionQueue::has_notification(Address address) {
 bool CompletionQueue::cpu_uses(Address begin, Address end) {
     const std::lock_guard<std::mutex> lock(mutex);
     return std::ranges::any_of(queue, [&](const CompletionWork &work) {
-        if (const auto *store = std::get_if<ColorStore>(&work))
+        if (const auto *store = std::get_if<SurfaceStore>(&work))
             return store->buffer && store->surface.address < end && begin < store->surface.end();
         if (const auto *host_work = std::get_if<HostWork>(&work))
             return host_work->is_transfer || (host_work->begin < end && begin < host_work->end);
@@ -177,7 +181,7 @@ bool CompletionQueue::run_front(State &state, MemState &mem, bool wait, bool ski
                                      [&](GpuWait &gpu) {
                                          return state.wait_fence(gpu.fence, wait);
                                      },
-                                     [&](ColorStore &store) {
+                                     [&](SurfaceStore &store) {
                                          run_color_store(state, mem, store);
                                          return true;
                                      },
@@ -217,7 +221,7 @@ bool CompletionQueue::run_front(State &state, MemState &mem, bool wait, bool ski
     }
     if (wake)
         popped.notify_all();
-    if (auto *store = std::get_if<ColorStore>(&finished); store && store->buffer)
+    if (auto *store = std::get_if<SurfaceStore>(&finished); store && store->buffer)
         state.readback_buffers.give(std::move(store->buffer));
     return true;
 }

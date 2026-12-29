@@ -252,7 +252,7 @@ VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &p
     auto one_time_command = state.create_one_time_command();
     const vk::CommandBuffer cmd_buffer = one_time_command.buffer;
     // depth stencil
-    depthstencil.transition_to_discard(cmd_buffer, vkutil::ImageLayout::DepthStencilAttachment, vkutil::ds_subresource_range);
+    depthstencil.transition_to_discard(cmd_buffer, vkutil::ImageLayout::DepthStencilReadOnly, vkutil::ds_subresource_range);
     state.submit_one_time_command(std::move(one_time_command));
 
     constexpr uint16_t SCE_GXM_MAX_SCENES_PER_RENDERTARGET = 8;
@@ -376,7 +376,6 @@ bool create(std::unique_ptr<VertexProgram> &vp, VKState &state, const SceGxmProg
     for (uint32_t location = 0; location < std::size(locations); ++location)
         if (outputs & locations[location])
             vp->varying_location_mask |= 1U << location;
-
 
     vp->buffer_store = (program.program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE) != 0;
     vp->uniform_read_sizes = shader::usse::get_uniform_read_sizes(program);

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <gxm/types.h>
 #include <shader/usse_types.h>
 
 #include <map>
@@ -43,6 +44,7 @@ struct SamplerInfo {
     DataType component_type;
     uint8_t component_count;
     bool is_cube;
+    SceGxmTextureFormat format;
 };
 using SamplerMap = std::map<uint32_t, SamplerInfo>;
 
@@ -162,6 +164,7 @@ struct NonDependentTextureQueryCallInfo {
     uint8_t component_count;
     // Maximum writable components; zero uses component_count.
     uint8_t store_component_count = 0;
+    SceGxmTextureFormat format;
 };
 
 using NonDependentTextureQueryCallInfos = std::vector<NonDependentTextureQueryCallInfo>;

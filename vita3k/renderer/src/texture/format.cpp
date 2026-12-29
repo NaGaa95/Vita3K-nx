@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include <gxm/functions.h>
@@ -31,6 +32,27 @@
 #include <util/log.h>
 
 namespace renderer::texture {
+
+void remove_unused_filters(SceGxmTexture &texture) {
+    switch (gxm::get_base_format(gxm::get_format(texture))) {
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
+        texture.mag_filter = SCE_GXM_TEXTURE_FILTER_POINT;
+        // A linear strided texture has a part of its stride there
+        if (texture.texture_type() != SCE_GXM_TEXTURE_LINEAR_STRIDED) {
+            texture.min_filter = SCE_GXM_TEXTURE_FILTER_POINT;
+            texture.mip_filter = SCE_GXM_TEXTURE_MIP_FILTER_DISABLED;
+        }
+        break;
+    default:
+        break;
+    }
+}
 
 bool convert_base_texture_format_to_base_color_format(SceGxmTextureBaseFormat format, SceGxmColorBaseFormat &color_format) {
     static const std::map<std::uint32_t, std::uint32_t> TEXTURE_TO_COLOR_FORMAT_MAPPING = {
@@ -254,32 +276,6 @@ uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest, 
     return 0;
 }
 
-void decompress_packed_float_e5m9m9m9(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height) {
-    const uint32_t *in = static_cast<const uint32_t *>(data);
-    uint16_t *out = static_cast<uint16_t *>(dest);
-
-    for (uint32_t in_offset = 0, out_offset = 0; in_offset < width * height; ++in_offset) {
-        const uint32_t packed = in[in_offset];
-        const uint16_t exponent = static_cast<uint16_t>(packed >> 17);
-
-        out[out_offset++] = exponent | ((packed & (0x1FF << 18)) >> 17);
-        out[out_offset++] = exponent | ((packed & (0x1FF << 9)) >> 8);
-        out[out_offset++] = exponent | ((packed & 0x1FF) << 1);
-    }
-}
-
-void convert_x8u24_to_u24x8(void *dest, const void *data, const uint32_t width, const uint32_t height) {
-    auto dst = static_cast<uint32_t *>(dest);
-    auto src = static_cast<const uint32_t *>(data);
-
-    for (uint32_t row = 0; row < height; ++row) {
-        for (uint32_t col = 0; col < width; ++col) {
-            uint32_t src_value = src[row * width + col];
-            dst[row * width + col] = (src_value << 8) | (src_value >> 24);
-        }
-    }
-}
-
 void convert_x8u24_to_f32(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format) {
     const SceGxmTextureSwizzle2ModeAlt swizzle = static_cast<SceGxmTextureSwizzle2ModeAlt>(format & SCE_GXM_TEXTURE_SWIZZLE_MASK);
     // is the depth in the upper or lower 24 bits of the data?
@@ -316,37 +312,98 @@ void convert_U8U3U3U2_to_U8U8U8U8(void *dest, const void *data, const uint32_t w
     }
 }
 
-bool is_u5u5u5u1(const SceGxmTextureFormat format) {
-    if (gxm::get_base_format(format) != SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5)
-        return false;
-
-    switch (format & SCE_GXM_TEXTURE_SWIZZLE_MASK) {
+SceGxmTextureSwizzle4Mode with_high_alpha(SceGxmTextureSwizzle4Mode order) {
+    switch (order) {
     case SCE_GXM_TEXTURE_SWIZZLE4_RGBA:
+        return SCE_GXM_TEXTURE_SWIZZLE4_ARGB;
     case SCE_GXM_TEXTURE_SWIZZLE4_BGRA:
+        return SCE_GXM_TEXTURE_SWIZZLE4_ABGR;
     case SCE_GXM_TEXTURE_SWIZZLE4_RGB1:
+        return SCE_GXM_TEXTURE_SWIZZLE4_1RGB;
     case SCE_GXM_TEXTURE_SWIZZLE4_BGR1:
-        return true;
+        return SCE_GXM_TEXTURE_SWIZZLE4_1BGR;
+    default:
+        return order;
+    }
+}
+
+bool has_low_alpha(SceGxmTextureFormat format) {
+    switch (gxm::get_base_format(format)) {
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10: {
+        const auto order = static_cast<SceGxmTextureSwizzle4Mode>(format & SCE_GXM_TEXTURE_SWIZZLE_MASK);
+        return with_high_alpha(order) != order;
+    }
     default:
         return false;
     }
 }
 
-void convert_u5u5u5u1_to_u1u5u5u5(void *dest, const void *data, const uint32_t width, const uint32_t height) {
-    auto dst = static_cast<uint16_t *>(dest);
-    auto src = static_cast<const uint16_t *>(data);
-
-    // move the 1-bit field from bit 0 to bit 15, the 5-bit fields keep their order
-    for (uint32_t i = 0; i < width * height; ++i)
-        dst[i] = static_cast<uint16_t>((src[i] >> 1) | (src[i] << 15));
+bool is_expanded_to_u8u8u8u8(const SceGxmTextureBaseFormat base_format) {
+    return base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5 || base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5;
 }
 
-void convert_u1u5u5u5_to_u5u5u5u1(void *dest, const void *data, const uint32_t width, const uint32_t height) {
-    auto dst = static_cast<uint16_t *>(dest);
-    auto src = static_cast<const uint16_t *>(data);
+SceGxmTextureFormat get_upload_format(const SceGxmTextureFormat format) {
+    const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
+    if (!is_expanded_to_u8u8u8u8(base_format))
+        return format;
 
-    // move the 1-bit field from bit 15 to bit 0, the 5-bit fields keep their order
-    for (uint32_t i = 0; i < width * height; ++i)
-        dst[i] = static_cast<uint16_t>((src[i] << 1) | (src[i] >> 15));
+    uint32_t swizzle = format & SCE_GXM_TEXTURE_SWIZZLE_MASK;
+    // a U8U8U8U8 texel whose alpha is 1 has the same order of fields
+    if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5)
+        swizzle = (swizzle == SCE_GXM_TEXTURE_SWIZZLE3_RGB) ? SCE_GXM_TEXTURE_SWIZZLE4_1RGB : SCE_GXM_TEXTURE_SWIZZLE4_1BGR;
+    else
+        swizzle = with_high_alpha(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
+    return static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | swizzle);
+}
+
+// The fields of the 16 bit texels, from the least significant one, are the bytes of the result. A Vita widens a field to
+// 8 bits by repeating its high bits in the low bits. These loops are simple enough for the compiler to use SIMD.
+static uint32_t widen_u5(uint32_t field) {
+    return field << 3 | field >> 2;
+}
+
+static uint32_t widen_u6(uint32_t field) {
+    return field << 2 | field >> 4;
+}
+
+static uint32_t widen_u1u5u5u5(uint32_t texel) {
+    return widen_u5(texel & 0x1F) | widen_u5(texel >> 5 & 0x1F) << 8 | widen_u5(texel >> 10 & 0x1F) << 16 | (texel >> 15 & 1) * 0xFF000000U;
+}
+
+void convert_to_u8u8u8u8(void *dest, const void *data, const uint32_t width, const uint32_t height, const SceGxmTextureFormat format) {
+    auto *const dst = static_cast<uint32_t *>(dest);
+    const auto *const src = static_cast<const uint16_t *>(data);
+    const uint32_t count = width * height;
+
+    if (gxm::get_base_format(format) == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t texel = src[i];
+            // the swizzle of these formats replaces the last byte
+            dst[i] = widen_u5(texel & 0x1F) | widen_u6(texel >> 5 & 0x3F) << 8 | widen_u5(texel >> 11) << 16 | 0xFF000000U;
+        }
+    } else if (has_low_alpha(format)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t texel = src[i];
+            dst[i] = widen_u1u5u5u5(texel >> 1 | texel << 15);
+        }
+    } else {
+        for (uint32_t i = 0; i < count; ++i)
+            dst[i] = widen_u1u5u5u5(src[i]);
+    }
+}
+
+void convert_f11f11f10_to_f10f11f11(void *dest, const void *data, uint32_t width, uint32_t height) {
+    const std::span texels(static_cast<const uint32_t *>(data), width * height);
+    std::ranges::transform(texels, static_cast<uint32_t *>(dest), [](uint32_t texel) {
+        return (texel >> 21) | (((texel >> 10) & 0x7FF) << 11) | ((texel & 0x3FF) << 22);
+    });
+}
+
+void convert_u10u10u10u2_to_u2u10u10u10(void *dest, const void *data, uint32_t width, uint32_t height) {
+    const std::span texels(static_cast<const uint32_t *>(data), width * height);
+    std::ranges::transform(texels, static_cast<uint32_t *>(dest), [](uint32_t texel) { return std::rotr(texel, 2); });
 }
 
 void convert_f32m_to_f32(void *dest, const void *data, const uint32_t width, const uint32_t height) {
@@ -378,10 +435,7 @@ void convert_u2f10f10f10_to_f16f16f16f16(void *dest, const void *data, const uin
     auto src = static_cast<const uint32_t *>(data);
 
     // are the 2 alpha bits in the upper or lower bits of the pixel ?
-    bool is_alpha_upper = (format == SCE_GXM_TEXTURE_FORMAT_U2F10F10F10_ABGR
-        || format == SCE_GXM_TEXTURE_FORMAT_U2F10F10F10_ARGB
-        || format == SCE_GXM_TEXTURE_FORMAT_X2F10F10F10_1BGR
-        || format == SCE_GXM_TEXTURE_FORMAT_X2F10F10F10_1RGB);
+    const bool is_alpha_upper = !has_low_alpha(format);
 
     // f16 values for u2 channel
     constexpr uint16_t u2_to_f16[4] = { 0, 0x3555, 0x3955, 0x3c00 }; /*{0,1/3,2/3,1}*/

@@ -518,9 +518,8 @@ bool Atrac9Module::process(KernelState &kern, const MemState &mem, const SceUID 
     }
     // Samples count as generated when they play, not when a superframe is
     // decoded ahead of them (games time their subtitles by it).
-    // From Vita3K-Plus (nckstwrt).
-    state->samples_generated_since_key_on += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
-    state->samples_generated_total += samples_to_be_passed * SCE_NGS_MAX_SYSTEM_CHANNELS;
+    state->samples_generated_since_key_on += samples_to_be_passed * params->channels;
+    state->samples_generated_total += samples_to_be_passed * params->channels;
 
     return is_finished;
 }

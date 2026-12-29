@@ -44,7 +44,8 @@ void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *
 void sync_clipping(DKContext &context);
 void refresh_viewport_and_clipping(DKContext &context);
 // records what changed of the viewport, scissor, stencil, depth bias and line width
-void flush_dynamic_state(DKContext &context, bool is_line_draw);
+// guard_band and units_per_pixel: see get_host_guard_band
+void flush_dynamic_state(DKContext &context, bool is_line_draw, float guard_band, float units_per_pixel);
 void sync_stencil_func(DKContext &context, const bool is_back);
 void sync_depth_bias(DKContext &context);
 void sync_point_line_width(DKContext &context, const bool is_front);

@@ -585,7 +585,8 @@ static bool save_app_times(EmuEnvState &emuenv) {
     const auto time_path{ get_app_times_path(emuenv) };
     fs::path temporary{ time_path };
     {
-        auto mode = std::ios::binary | std::ios::trunc;
+        // Without trunc: libstdc++ can't open a file with binary, trunc and noreplace together
+        auto mode = std::ios::binary;
 #ifdef __SWITCH__
         // There is only one instance, and std::random_device is not usable on Horizon
         temporary += ".tmp";

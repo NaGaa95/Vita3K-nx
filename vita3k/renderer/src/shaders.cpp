@@ -21,6 +21,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <renderer/color_store.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
 #include <shader/gxp_parser.h>
@@ -59,14 +60,17 @@
 
 namespace renderer {
 
-// The keys of all base formats (bits 24 to 28 and 31) and swizzles (bits 12 to 14)
+// The keys of all base formats (bits 24 to 28 and 31) and swizzles (bits 12 to 14), then the ones of replaced textures (bit 0)
 static const auto TEXTURE_KEYS = []() {
     const auto make_key = [](SceGxmTextureFormat format) -> uint8_t {
+        // how a sample becomes its low byte depends on the sign and the swizzle, which say the type and count too
+        if (shader::has_low_byte_halves(format))
+            return static_cast<uint8_t>(0x80 | (gxm::get_base_format(format) == SCE_GXM_TEXTURE_BASE_FORMAT_S16 ? 8 : 0) | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK) >> 12);
         return static_cast<uint8_t>(shader::get_texture_component_type(format)) << 3 | shader::get_texture_component_count(format);
     };
-    std::array<uint8_t, 512> keys;
+    std::array<uint8_t, 1024> keys;
     for (uint32_t i = 0; i < keys.size(); i++) {
-        const auto format = static_cast<SceGxmTextureFormat>((i >> 8) << 31 | (i >> 3 & 0x1F) << 24 | (i & 7) << 12);
+        const auto format = static_cast<SceGxmTextureFormat>((i >> 8 & 1) << 31 | (i >> 3 & 0x1F) << 24 | (i & 7) << 12 | (i >> 9 ? shader::REPLACED_TEXTURE : 0));
         keys[i] = make_key(format) ^ make_key(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
     }
     return keys;
@@ -76,7 +80,7 @@ static const auto TEXTURE_KEYS = []() {
 // Every lookup of a pipeline needs it for each texture.
 static uint8_t get_texture_key(SceGxmTextureFormat format) {
     const uint32_t bits = format;
-    return TEXTURE_KEYS[(bits >> 31) << 8 | (bits >> 24 & 0x1F) << 3 | (bits >> 12 & 7)];
+    return TEXTURE_KEYS[(bits & shader::REPLACED_TEXTURE) << 9 | (bits >> 31) << 8 | (bits >> 24 & 0x1F) << 3 | (bits >> 12 & 7)];
 }
 
 // The hash of the shader translated from a program for its textures. Each texture changes a byte of its own.
@@ -89,11 +93,23 @@ static Sha256Hash get_shader_hash(const Sha256Hash &program_hash, const SceGxmTe
     return hash;
 }
 
-void update_shader_hashes(Context &context, const MemState &mem) {
+// The shader of a program that reads its surface declares the format of the image. The key of U8U8U8U8 is 0.
+static uint8_t get_surface_key(const SceGxmProgram &program, SceGxmColorFormat format) {
+    if (!program.is_frag_color_used())
+        return 0;
+    const uint32_t base_format = gxm::get_base_format(format);
+    return static_cast<uint8_t>((base_format >> 28) | ((base_format >> 23) & 3) << 4);
+}
+
+void update_shader_hashes(Context &context, const MemState &mem, const FeatureState &features) {
     const ShaderProgram &vertex = *context.record.vertex_program.get(mem)->renderer_data;
-    const ShaderProgram &fragment = *context.record.fragment_program.get(mem)->renderer_data;
+    const SceGxmFragmentProgram &fragment_program = *context.record.fragment_program.get(mem);
+    const ShaderProgram &fragment = *fragment_program.renderer_data;
+    context.shader_hints.color_format = static_cast<SceGxmColorFormat>(get_image_format(context.record.color_surface.colorFormat));
     context.record.vertex_program_hash = get_shader_hash(vertex.hash, context.shader_hints.vertex_textures, vertex.textures_used);
     context.record.fragment_program_hash = get_shader_hash(fragment.hash, context.shader_hints.fragment_textures, fragment.textures_used);
+    if (features.should_use_shader_interlock() && !features.support_unknown_format)
+        context.record.fragment_program_hash[SCE_GXM_MAX_TEXTURE_UNITS + 1] ^= get_surface_key(*fragment_program.program.get(mem), context.shader_hints.color_format);
 }
 
 bool needs_other_shaders(SceGxmTextureFormat format, SceGxmTextureFormat other) {
@@ -102,7 +118,7 @@ bool needs_other_shaders(SceGxmTextureFormat format, SceGxmTextureFormat other) 
 
 Sha256Hash get_depth_variant_hash(const Sha256Hash &hash, bool replacement) {
     Sha256Hash variant = hash;
-    // get_shader_hash changes the bytes before this one
+    // The textures change the bytes before this one, and the format of the surface the next one
     variant[SCE_GXM_MAX_TEXTURE_UNITS] ^= replacement ? 1 : 0;
     return variant;
 }

@@ -901,7 +901,6 @@ SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmR
     // of compile it again.
 
     // update the hints
-    context.shader_hints.color_format = state.color_surface.colorFormat;
     context.shader_hints.output_register_format = fragment_program_gxm.renderer_data->output_register_format;
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
 

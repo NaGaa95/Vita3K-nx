@@ -22,6 +22,7 @@
 #include <util/log.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -50,19 +51,14 @@ void sync_clipping(DKContext &context) {
     case SCE_GXM_REGION_CLIP_NONE:
         // make the scissor the size of the framebuffer
         break;
+    // a PS Vita draws only inside the region, whole tiles of it, whichever mode is not NONE
     case SCE_GXM_REGION_CLIP_ALL:
-        width = 0;
-        height = 0;
-        break;
     case SCE_GXM_REGION_CLIP_OUTSIDE:
+    case SCE_GXM_REGION_CLIP_INSIDE:
         x = static_cast<int32_t>(scissor_x * res_multiplier);
         y = static_cast<int32_t>(scissor_y * res_multiplier);
         width = static_cast<uint32_t>(scissor_w * res_multiplier);
         height = static_cast<uint32_t>(scissor_h * res_multiplier);
-        break;
-    case SCE_GXM_REGION_CLIP_INSIDE:
-        // TODO: Implement SCE_GXM_REGION_CLIP_INSIDE
-        LOG_WARN("STUB SCE_GXM_REGION_CLIP_INSIDE");
         break;
     }
 
@@ -127,9 +123,6 @@ static void apply_viewport_real(DKContext &context) {
 
 void sync_viewport_real(DKContext &context, const float xOffset, const float yOffset, const float zOffset,
     const float xScale, const float yScale, const float zScale) {
-    if (xScale < 0)
-        LOG_ERROR("Game is using a viewport with negative width!");
-
     context.viewport_is_flat = false;
     context.viewport_x_offset = xOffset;
     context.viewport_y_offset = yOffset;
@@ -154,13 +147,19 @@ void refresh_viewport_and_clipping(DKContext &context) {
 constexpr uint32_t METHOD_VIEWPORT_TRANSLATE_XY = (1U << 29) | (2U << 16) | 0x283U;
 #endif
 
-void flush_dynamic_state(DKContext &context, const bool is_line_draw) {
+void flush_dynamic_state(DKContext &context, const bool is_line_draw, const float guard_band, const float units_per_pixel) {
     const DkCmdBuf cmd = context.state.cmd;
     const GxmRecordState &record = context.record;
     const float raster_scale = context.state.res_multiplier * context.surface_downscale;
 
-    if (context.viewport_dirty) {
-        dkCmdBufSetViewports(cmd, 0, &context.viewport, 1);
+    if (context.viewport_dirty || context.viewport_growth != guard_band) {
+        DkViewport viewport = context.viewport;
+        viewport.x -= viewport.width * (guard_band - 1.0f) * 0.5f;
+        viewport.y -= viewport.height * (guard_band - 1.0f) * 0.5f;
+        viewport.width *= guard_band;
+        viewport.height *= guard_band;
+        context.viewport_growth = guard_band;
+        dkCmdBufSetViewports(cmd, 0, &viewport, 1);
         const DkViewportSwizzle swizzle{ DkSwizzle_PositiveX, context.viewport_flip_y ? DkSwizzle_NegativeY : DkSwizzle_PositiveY, DkSwizzle_PositiveZ, DkSwizzle_PositiveW };
         dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
         context.viewport_dirty = false;
@@ -186,8 +185,18 @@ void flush_dynamic_state(DKContext &context, const bool is_line_draw) {
     }
 #endif
 
-    if (context.scissor_dirty) {
-        dkCmdBufSetScissors(cmd, 0, &context.scissor, 1);
+    // the viewport may reach past the guard band, the scissor ends the draw at its pixels
+    DkScissor scissor = context.scissor;
+    if (std::array<int32_t, 4> band; get_guard_band_pixels(record, units_per_pixel, raster_scale, band)) {
+        const int64_t left = std::max<int64_t>(scissor.x, band[0]);
+        const int64_t top = std::max<int64_t>(scissor.y, band[1]);
+        const int64_t right = std::max(std::min<int64_t>(int64_t(scissor.x) + scissor.width, band[2]), left);
+        const int64_t bottom = std::max(std::min<int64_t>(int64_t(scissor.y) + scissor.height, band[3]), top);
+        scissor = { static_cast<uint32_t>(left), static_cast<uint32_t>(top), static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top) };
+    }
+    if (context.scissor_dirty || memcmp(&scissor, &context.scissor_set, sizeof(scissor)) != 0) {
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        context.scissor_set = scissor;
         context.scissor_dirty = false;
     }
 

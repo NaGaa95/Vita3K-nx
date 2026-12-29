@@ -36,9 +36,6 @@
 // Code heavily influenced by PPSSSPP's SceDisplay.cpp
 
 static constexpr int NATIVE_VBLANK_RATE = 60;
-// never below the native rate, the touch panel and the motion sensor are sampled on vblanks and must keep their 60 Hz
-static constexpr int MIN_VBLANK_RATE = NATIVE_VBLANK_RATE;
-static constexpr int MAX_VBLANK_RATE = 240;
 // The bit of the first display head in its vblank event
 static constexpr SceUInt32 VBLANK_EVENT_BIT = 0x1;
 
@@ -61,8 +58,12 @@ static bool game_video_playing(const DisplayState &display) {
 
 static int current_vblank_rate(const DisplayState &display) {
     const int setting = display.vblank_rate.load();
-    const int rate = std::clamp(setting > 0 ? setting : display.host_refresh_rate.load(), MIN_VBLANK_RATE, MAX_VBLANK_RATE);
+    const int rate = std::clamp(setting > 0 ? setting : display.host_refresh_rate.load(), DisplayState::MIN_VBLANK_RATE, DisplayState::MAX_VBLANK_RATE);
     return rate > NATIVE_VBLANK_RATE && game_video_playing(display) ? NATIVE_VBLANK_RATE : rate;
+}
+
+static int64_t steady_time_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 static void vblank_sync_thread(EmuEnvState &emuenv) {
@@ -76,6 +77,8 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
     double vcount_60hz = 0;
     double paused_redraw_credit = 0;
     int logged_rate = NATIVE_VBLANK_RATE;
+    int last_rate = 0;
+    int64_t last_vblank_index = 0;
 
     const cheat::JitInvalidate invalidate_jit = [&emuenv](uint32_t address, size_t size) {
         emuenv.kernel.invalidate_jit_cache(address, size);
@@ -91,9 +94,19 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                 LOG_WARN("Emulated vblank rate: {} Hz (setting: {}, host: {} Hz)", rate, display.vblank_rate.load(), display.host_refresh_rate.load());
             logged_rate = rate;
         }
+        // the host cannot sleep for less than about 1 ms, so at the highest rates several vblanks pass in one sleep
+        // they are counted together, otherwise the 60 Hz time below would fall behind
+        // a longer stall than a native vblank is skipped rather than caught up
+        const int64_t vblank_index = steady_time_ns() / vblank_period_ns(display, rate);
+        const uint64_t passed_vblanks = (rate == last_rate)
+            ? std::clamp<int64_t>(vblank_index - last_vblank_index, 1, rate / NATIVE_VBLANK_RATE)
+            : 1;
+        last_rate = rate;
+        last_vblank_index = vblank_index;
+
         // the touch panel, the motion sensor and the cheats keep their 60 Hz whatever the vblank rate,
         // so the history they keep, their filters and their delays behave as they do on the console
-        vcount_60hz += static_cast<double>(NATIVE_VBLANK_RATE) / rate;
+        vcount_60hz += static_cast<double>(NATIVE_VBLANK_RATE * passed_vblanks) / rate;
         const uint64_t next_vcount = static_cast<uint64_t>(vcount_60hz);
         const bool native_vblank = next_vcount != display.vcount_60hz;
         {
@@ -106,7 +119,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
             bool has_frame = false;
             {
                 const std::lock_guard<std::mutex> guard_info(display.display_info_mutex);
-                ++display.vblank_count;
+                display.vblank_count += passed_vblanks;
                 display.vcount_60hz = next_vcount;
 
                 has_frame = static_cast<bool>(display.next_rendered_frame.base);
@@ -117,7 +130,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                     // this is necessary so that the command buffer processing doesn't get starved
                     // with vsync enabled and a screen with a refresh rate of 60Hz or less
                     // the credit grows by 30 every second whatever the vblank rate, so the average stays at 30 fps
-                    paused_redraw_credit += 30.0 / rate;
+                    paused_redraw_credit += 30.0 * passed_vblanks / rate;
                     if (paused_redraw_credit >= 1.0) {
                         paused_redraw_credit -= 1.0;
                         emuenv.renderer->should_display = true;
@@ -155,7 +168,7 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
                     event->pulse(VBLANK_EVENT_BIT);
             }
         }
-        const auto time = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const int64_t time = steady_time_ns();
         const int64_t period = vblank_period_ns(display, rate);
         std::this_thread::sleep_for(std::chrono::nanoseconds(period - time % period));
     }
