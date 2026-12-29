@@ -1126,7 +1126,7 @@ static bool confirmBox(const char *title, const std::vector<std::string> &lines,
 static bool confirmBoxStatic(const char *title,std::initializer_list<const char*> lines,const char *danger=nullptr);
 static bool promptText(const char *header, const char *initial, char *out, size_t outSize);
 static bool promptTextAdvanced(const char *header,const char *initial,char *out,size_t outSize,
-                               bool password,bool allowEmpty);
+                               bool password,bool allowEmpty,const char *subText=nullptr,const char *guideText=nullptr);
 
 // What popups are drawn over: the page that opened them, without its hints.
 static std::function<void()> g_page;
@@ -2435,13 +2435,15 @@ static void drawClassicBackground(){
 
 // The console's keyboard. False when it was cancelled.
 static bool promptTextAdvanced(const char *header, const char *initial, char *out,
-                               size_t outSize, bool password, bool allowEmpty) {
+                               size_t outSize, bool password, bool allowEmpty, const char *subText, const char *guideText) {
   SwkbdConfig kbd;
   out[0] = 0;
   if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
   if(password) swkbdConfigMakePresetPassword(&kbd);
   else swkbdConfigMakePresetDefault(&kbd);
   if (header) swkbdConfigSetHeaderText(&kbd, tr(header));
+  if (subText) swkbdConfigSetSubText(&kbd, tr(subText));
+  if (guideText) swkbdConfigSetGuideText(&kbd, tr(guideText));
   if (initial && *initial) swkbdConfigSetInitialText(&kbd, initial);
   swkbdConfigSetStringLenMax(&kbd, (u32)(outSize - 1));
   // (a character takes up to three bytes, and swkbdShow ends the text behind a buffer it doesn't fit in)
@@ -3859,118 +3861,136 @@ static std::string nextSmbId(){
   return {};
 }
 
-static bool validSmbSubpath(const std::string &path){
-  if(path.find(':')!=std::string::npos||path.find('\\')!=std::string::npos)return false;
-  size_t start=0;
-  while(start<=path.size()){
-    const size_t slash=path.find('/',start);
-    const std::string part=path.substr(start,slash==std::string::npos?std::string::npos:slash-start);
-    if(part=="."||part=="..")return false;
-    if(slash==std::string::npos)break;
-    start=slash+1;
-  }
-  return true;
-}
-
-static bool editSmbShare(Vita3KLauncher::Storage::SmbShare &share,bool creating){
-  using Vita3KLauncher::Storage::SmbShare;
-  SmbShare edited=share;
-  if(creating){edited.id=nextSmbId();edited.auto_mount=true;}
-  constexpr int saveRow=8,rowCount=9;
+static bool editSmbShare(Vita3KLauncher::Storage::SmbShare &share,bool creating) {
+  const SettingsPage open;
+  Vita3KLauncher::Storage::SmbShare edited=share;
+  if(creating) edited.id=nextSmbId();
+  constexpr int fieldCount=7,saveRow=7,totalRows=8;
   int sel=0;
-  auto clean=[&](){
-    edited.name=trim(edited.name);edited.server=trim(edited.server);
-    edited.share=trim(edited.share);edited.path=trim(edited.path);
-    edited.user=trim(edited.user);edited.domain=trim(edited.domain);
-    if(edited.server.rfind("smb://",0)==0)edited.server.erase(0,6);
-    while(!edited.server.empty()&&edited.server.back()=='/')edited.server.pop_back();
-    std::replace(edited.share.begin(),edited.share.end(),'\\','/');
-    std::replace(edited.path.begin(),edited.path.end(),'\\','/');
-    while(!edited.share.empty()&&edited.share.front()=='/')edited.share.erase(edited.share.begin());
-    while(!edited.share.empty()&&edited.share.back()=='/')edited.share.pop_back();
-    while(!edited.path.empty()&&edited.path.front()=='/')edited.path.erase(edited.path.begin());
-    while(!edited.path.empty()&&edited.path.back()=='/')edited.path.pop_back();
+  bool done=false,saved=false;
+  beginScreenFx();
+
+  auto cleanServer=[&](){
+    edited.server=trim(edited.server);
+    if(edited.server.rfind("smb://",0)==0) edited.server.erase(0,6);
+    while(!edited.server.empty()&&edited.server.back()=='/') edited.server.pop_back();
   };
-  auto validate=[&](){
-    clean();
-    if(edited.id.empty()){modalMessageStatic("SMB limit reached",{"No free SMB device identifier is available."});return false;}
-    if(edited.name.empty()){modalMessageStatic("Display name required",{"Enter a name used to identify this share in Vita3K."});return false;}
-    if(edited.server.empty()||edited.server.find('/')!=std::string::npos||edited.server.find('\\')!=std::string::npos){
-      modalMessageStatic("Invalid SMB server",{"Enter only a host name or IP address.","Example: 192.168.1.20"});return false;
+  auto cleanShare=[&](){
+    std::string combined=trim(edited.share);
+    if(!edited.path.empty()) combined+="/"+edited.path;
+    std::replace(combined.begin(),combined.end(),'\\','/');
+    while(!combined.empty()&&combined.front()=='/') combined.erase(combined.begin());
+    while(!combined.empty()&&combined.back()=='/') combined.pop_back();
+    std::string normalized; bool slash=false;
+    for(char value:combined){
+      if(value=='/'){ if(slash) continue; slash=true; }
+      else slash=false;
+      normalized+=value;
     }
-    if(edited.share.empty()||edited.share.find('/')!=std::string::npos||!validSmbSubpath(edited.share)||!validSmbSubpath(edited.path)){
-      modalMessageStatic("Invalid shared folder",{"Enter the Windows share name separately from its optional start folder.","The path cannot contain . or .. components."});return false;
+    size_t separator=normalized.find('/');
+    edited.share=trim(normalized.substr(0,separator));
+    edited.path=separator==std::string::npos?std::string{}:trim(normalized.substr(separator+1));
+  };
+  auto sharedFolder=[&](){ return edited.path.empty()?edited.share:edited.share+"/"+edited.path; };
+  auto validate=[&](){
+    if(edited.id.empty()){ modalMessageStatic("SMB limit reached",{"No free SMB device identifier is available."}); return false; }
+    edited.name=trim(edited.name); cleanServer(); cleanShare();
+    if(edited.name.empty()){ modalMessageStatic("Display name required",{"Enter a name used to identify this share in Vita3K."}); return false; }
+    if(edited.server.empty()||edited.server.find('/')!=std::string::npos||edited.server.find('\\')!=std::string::npos){
+      modalMessageStatic("Invalid SMB server",{"Enter only a host name or IP address.","Example: 192.168.1.20"}); return false;
+    }
+    bool invalidPath=edited.share.empty()||edited.share.find(':')!=std::string::npos;
+    size_t start=0;
+    while(!invalidPath&&start<=edited.path.size()){
+      size_t slash=edited.path.find('/',start);
+      std::string component=trim(edited.path.substr(start,slash==std::string::npos?std::string::npos:slash-start));
+      if((component.empty()&&!edited.path.empty())||component=="."||component==".."||component.find(':')!=std::string::npos) invalidPath=true;
+      if(slash==std::string::npos) break;
+      start=slash+1;
+    }
+    if(invalidPath){
+      modalMessageStatic("Invalid SMB share",{"Enter a share name, optionally followed by folders.","Do not include a drive letter or smb:// prefix."}); return false;
     }
     return true;
   };
-  auto editText=[&](int field){
-    char buffer[512];const char *title="SMB value";const std::string *value=nullptr;bool password=false,allowEmpty=false;
-    switch(field){
-      case 0:title="Display name";value=&edited.name;break;
-      case 1:title="Server or IP address";value=&edited.server;break;
-      case 2:title="Shared folder";value=&edited.share;break;
-      case 3:title="Optional start folder";value=&edited.path;allowEmpty=true;break;
-      case 4:title="Username (optional)";value=&edited.user;allowEmpty=true;break;
-      case 5:title="Password (optional)";value=&edited.password;password=true;allowEmpty=true;break;
-      case 6:title="Domain (optional)";value=&edited.domain;allowEmpty=true;break;
-      default:return;
-    }
-    if(promptTextAdvanced(title,value->c_str(),buffer,sizeof(buffer),password,allowEmpty)){
-      switch(field){
-        case 0:edited.name=buffer;break;case 1:edited.server=buffer;break;
-        case 2:edited.share=buffer;break;case 3:edited.path=buffer;break;
-        case 4:edited.user=buffer;break;case 5:edited.password=buffer;break;
-        case 6:edited.domain=buffer;break;
-      }
+  auto editField=[&](int index){
+    char value[256]; bool accepted=false;
+    if(index==0) accepted=promptTextAdvanced("SMB display name",edited.name.c_str(),value,sizeof(value),false,false,
+      "Friendly name shown in the Vita3K file browser.","Example: Living room NAS");
+    else if(index==1) accepted=promptTextAdvanced("Server or IP address",edited.server.c_str(),value,sizeof(value),false,false,
+      "Enter the network host only. Do not include smb:// or a folder.","Example: 192.168.1.20 or NAS.local");
+    else if(index==2){ std::string folder=sharedFolder(); accepted=promptTextAdvanced("Shared folder",folder.c_str(),value,sizeof(value),false,false,
+      "Enter the share and an optional folder path inside it.","Nested folders are supported."); }
+    else if(index==3) accepted=promptTextAdvanced("Username",edited.user.c_str(),value,sizeof(value),false,true,
+      "Account used by the SMB server. Leave blank for guest access.","Leave blank for guest");
+    else if(index==4) accepted=promptTextAdvanced("Password",edited.password.c_str(),value,sizeof(value),true,true,
+      "Password for the SMB account. It is stored in launcher.ini.","Leave blank when no password is required");
+    else if(index==5) accepted=promptTextAdvanced("Workgroup",edited.domain.c_str(),value,sizeof(value),false,true,
+      "Usually optional on a home network.","Example: WORKGROUP, or leave blank");
+    if(!accepted) return;
+    if(index==0) edited.name=value;
+    else if(index==1){ edited.server=value; cleanServer(); }
+    else if(index==2){ edited.share=value; edited.path.clear(); cleanShare(); }
+    else if(index==3) edited.user=value;
+    else if(index==4) edited.password=value;
+    else if(index==5) edited.domain=value;
+    beginScreenFx();
+  };
+  auto activate=[&](){
+    if(sel<6) editField(sel);
+    else if(sel==6) edited.auto_mount=!edited.auto_mount;
+    else if(validate()){
+      share=std::move(edited); saved=true; done=true;
     }
   };
-  static const char *labels[rowCount]={"Display name","Server","Shared folder","Start folder","Username","Password","Domain","Connect at startup","Save share"};
-  const SettingsPage open;
+
+  static const char *labels[totalRows]={"Display name","Server / IP address","Shared folder","Username","Password",
+                                        "Workgroup","Connect at startup",""};
   const auto row=[&](int index){
-    const auto required=[](const std::string &value){ return value.empty()?uiText("Not set"):value; };
-    const std::string values[]={required(edited.name),required(edited.server),required(edited.share),
-      edited.path.empty()?uiText("Root"):edited.path,
+    const std::string values[fieldCount-1]={
+      edited.name.empty()?uiText("Not set"):edited.name,
+      edited.server.empty()?uiText("Not set"):edited.server,
+      edited.share.empty()?uiText("Not set"):sharedFolder(),
       edited.user.empty()?uiText("Guest"):edited.user,
-      edited.password.empty()?uiText("Not set"):std::string(std::min<size_t>(edited.password.size(),12),'*'),
-      edited.domain.empty()?uiText("Default"):edited.domain};
+      edited.password.empty()?uiText("Not set"):std::string(std::min<size_t>(16,edited.password.size()),'*'),
+      edited.domain.empty()?uiText("Optional"):edited.domain
+    };
     ui::Row item;
-    item.label=tr(labels[index]);
+    item.label=tr(index==saveRow?(creating?"Connect and save":"Save changes"):labels[index]);
     if(index==saveRow) item.icon=ui::Icon::Check;
-    else if(index==saveRow-1){ item.kind=ui::Row::Toggle; item.on=edited.auto_mount; }
+    else if(index==fieldCount-1){ item.kind=ui::Row::Toggle; item.on=edited.auto_mount; }
     else { item.kind=ui::Row::Opens; item.value=values[index]; }
     return item;
   };
   ui::List list;
   const PageScope page([&]{
-    list.Layout(drawPageFrame(uiText(creating?"Add SMB share":"Edit SMB share"),creating?std::string{}:edited.name),rowCount,
-                {{0,""},{saveRow,""}},g_rail!=nullptr);
+    const SDL_FRect panel=drawPageFrame(uiText(creating?"Add SMB network share":"Edit SMB network share"),edited.name);
+    list.Layout(panel,totalRows,{{0,""},{saveRow,""}});
     drawRows(list,sel,row);
+    static const char *help[totalRows]={
+      "A friendly name shown only in Vita3K.","The host name or IP of your SMB server.","The share name and optional folder path.",
+      "Leave blank when the share allows guests.","The password for the selected account.","Usually optional on home networks.",
+      "Reconnect this share when the launcher opens.","Validate the fields and connect to the share."
+    };
+    const SDL_FRect &rows=list.PanelRect();
+    ui::Line({rows.x+30,rows.y+rows.h+14,rows.w-60,30},tr(help[sel]),18,ui::SOFT);
+    const std::string address="smb://"+(edited.server.empty()?std::string("server"):edited.server)+"/"+
+                              (edited.share.empty()?std::string("share"):sharedFolder());
+    ui::Line({rows.x+30,rows.y+rows.h+44,rows.w-60,30},address,18,ui::BLUE,-1,true);
   });
-  beginScreenFx();
-  for(;;){
-    if(!beginUiFrame()||railLeaving())return false;
-    SDL_Event event;navRepeat();
-    while(pollUiEvent(event)){
-      const RowInput input=rowInput(event,list,rowCount,sel,row);
-      if(input.kind==RowInput::Back)return false;
-      if(input.kind==RowInput::Choose){
-        if(sel<saveRow-1){editText(sel);clean();}
-        else if(sel==saveRow-1)edited.auto_mount=!edited.auto_mount;
-        else if(validate()){share=std::move(edited);return true;}
-      } else if(input.kind==RowInput::Button&&input.value==BTN_X){
-        static const char *help[rowCount]={
-          "Friendly name shown by Vita3K.","Computer name or IP address; do not include smb://.",
-          "The exported Windows or Samba share name.","Optional folder opened inside the share.",
-          "Leave empty for guest access.","Stored locally in launcher.ini; leave empty for guest access.",
-          "Optional Windows domain or workgroup.","Connect this share when the launcher starts.",
-          "Validate and save this network share."};
-        showHelpCard("SMB network share",labels[sel],"SMB configuration",help[sel],nullptr,"Library & storage");
-      }
+  while(!done){
+    if(!beginUiFrame()||railLeaving()) break;
+    SDL_Event event; navRepeat();
+    while(!done&&pollUiEvent(event)){
+      const RowInput input=rowInput(event,list,totalRows,sel,row);
+      if(input.kind==RowInput::Back) done=true;
+      else if(input.kind==RowInput::Choose) activate();
     }
     g_page();
-    drawPageHints({{"A",sel==saveRow?"Save":sel==saveRow-1?"Change":"Edit"},{"X","Info"},{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
+    drawPageHints({{"A",sel==saveRow?"Save":sel==fieldCount-1?"Change":"Edit"},{"B","Cancel"}});
+    drawFadeIn(); presentUi(); waitForNextFrame();
   }
+  return saved;
 }
 
 static const char *smbStateText(const Vita3KLauncher::Storage::SmbShare &share){
