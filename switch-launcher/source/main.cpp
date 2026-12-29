@@ -3696,10 +3696,7 @@ static void startStorageWorker(){
   const auto shares=loadSmbSharesFromStore();
   const bool networkReady=g_networkReady;
   g_storageWorker=std::thread([shares,networkReady]{
-    // (no USB host on the Switch 2: kaiHEN never answers usb:hs)
-#ifndef __SWITCH2__
     Vita3KLauncher::Storage::InitializeUsb();
-#endif
     if(networkReady)for(const auto &share:shares){
       if(g_storageWorkerCancel.load(std::memory_order_acquire))break;
       if(!share.auto_mount)continue;
@@ -4277,7 +4274,7 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
           if(current.empty())return g_pendingInstall;
           leave(parentFolder(current));rebuild=true;
         } else if(input.kind==RowInput::Button){
-          if(input.value==SDL_CONTROLLER_BUTTON_START&&current.empty()&&!item.storageId.empty()){
+          if(Vita3KLauncher::Storage::CanEjectUsb&&input.value==SDL_CONTROLLER_BUTTON_START&&current.empty()&&!item.storageId.empty()){
             if(confirmBox("Safely eject USB?",{item.label,uiText("Close files using this drive before ejecting.")})){
               std::string error;
               if(Vita3KLauncher::Storage::SafelyEjectUsb(item.storageId,&error)){
@@ -4313,7 +4310,7 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
       std::vector<FootItem> hints{{"A","Select"}};
       if(!imageMode&&entry)hints.push_back({"X","Actions"});
       if(!imageMode&&!current.empty()&&!g_fileClipboard.path.empty())hints.push_back({"Y","Paste"});
-      if(current.empty()&&!item.storageId.empty())hints.push_back({"+","Safely eject"});
+      if(Vita3KLauncher::Storage::CanEjectUsb&&current.empty()&&!item.storageId.empty())hints.push_back({"+","Safely eject"});
       hints.push_back({"B","Back"});
       drawPageHints(hints);
       drawFadeIn();presentUi();waitForNextFrame();

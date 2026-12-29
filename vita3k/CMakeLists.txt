@@ -181,7 +181,6 @@ elseif(SWITCH)
 			-Wl,--wrap=hidInitializeMouse
 			-Wl,--wrap=hidInitializeTouchScreen
 			-Wl,--wrap=__syscall_thread_create
-			-Wl,--wrap=smGetServiceWrapper
 			-Wl,-u,__nx_gpu_exit)
 	endif()
 else()

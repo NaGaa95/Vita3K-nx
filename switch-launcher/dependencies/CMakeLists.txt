@@ -29,16 +29,19 @@ FetchContent_MakeAvailable(libsmb2)
 target_compile_options(smb2 PRIVATE -UNEED_READV -UNEED_WRITEV)
 target_compile_definitions(smb2 PRIVATE AES128_ECB_encrypt=smb2_AES128_ECB_encrypt)
 
-# The Switch 2 build (ouncebrew's libounce toolchain) has no USB drives: kaiHEN
-# never answers usb:hs, and every later program's services then hang until a
-# reboot. It gets libsmb2 alone, and the launcher a stand-in usbhsfs.h.
+# The Switch 2 has another version of usb:hs.
 if(NINTENDO_SWITCH2)
+    set(USBHS2_GUARD_FILE "sdmc:/switch/vita3k/.usb_init")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/libusbhsfs/switch2/UsbHsFs.cmake")
+    usbhsfs_switch2_fetch()
     file(REMOVE_RECURSE "${CMAKE_BINARY_DIR}/include/smb2")
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/include")
     file(COPY "${libsmb2_SOURCE_DIR}/include/smb2"
         DESTINATION "${CMAKE_BINARY_DIR}/include")
+    configure_file("${USBHSFS_SWITCH2_SOURCE_DIR}/include/usbhsfs.h"
+        "${CMAKE_BINARY_DIR}/include/usbhsfs.h" COPYONLY)
     add_library(vita3k_launcher_storage_dependencies INTERFACE)
-    target_link_libraries(vita3k_launcher_storage_dependencies INTERFACE smb2)
+    target_link_libraries(vita3k_launcher_storage_dependencies INTERFACE smb2 libusbhsfs)
     add_library(Vita3KLauncher::StorageDependencies ALIAS
         vita3k_launcher_storage_dependencies)
     return()

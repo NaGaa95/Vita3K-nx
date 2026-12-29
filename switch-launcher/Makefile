@@ -9,7 +9,7 @@
 #   make SWITCH2=1 [SWITCH2_MESA_SDK=<Switch 2 Mesa SDK>] SWITCH2_EMU_NRO=<Vita3K-NX2.nro>
 # builds Vita3K-NX2.nro with libounce's switch2_rules, in its own build and RomFS
 # directories (build-switch2), with nx2_platform (vita3k/switch/nx2) and without
-# USB drives (kaiHEN never answers usb:hs) or HOME forwarders (no ns/ncm/spl).
+# HOME forwarders (no ns/ncm/spl).
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 .DEFAULT_GOAL := all
@@ -60,19 +60,22 @@ STORAGE_CMAKE_ARGS ?=
 
 STORAGE_CONFIG_STAMP := $(STORAGE_BUILD)/.vita3k-storage-configured
 STORAGE_BUILD_STAMP := $(STORAGE_BUILD)/.vita3k-storage-built
+ifeq ($(SWITCH2),1)
+STORAGE_PATCH_INPUTS := $(wildcard $(STORAGE_DEPS_SOURCE)/libusbhsfs/switch2/*.patch) \
+	$(STORAGE_DEPS_SOURCE)/libusbhsfs/switch2/UsbHsFs.cmake
+STORAGE_USB_INPUTS := $(wildcard $(STORAGE_DEPS_SOURCE)/libusbhsfs/switch2/*.c) \
+	$(wildcard $(STORAGE_DEPS_SOURCE)/libusbhsfs/switch2/*.h) \
+	$(STORAGE_DEPS_SOURCE)/libusbhsfs/switch2/manager_switch2.inc
+else
 STORAGE_PATCH_INPUTS := $(wildcard $(STORAGE_DEPS_SOURCE)/libusbhsfs/*.patch)
-STORAGE_UASP_INPUTS := $(STORAGE_DEPS_SOURCE)/libusbhsfs/usbhsfs_uasp.c \
+STORAGE_USB_INPUTS := $(STORAGE_DEPS_SOURCE)/libusbhsfs/usbhsfs_uasp.c \
 	$(STORAGE_DEPS_SOURCE)/libusbhsfs/usbhsfs_uasp.h
+endif
 STORAGE_INCLUDE := $(STORAGE_BUILD)/include
 LIBSMB2_ARCHIVE := $(STORAGE_BUILD)/_deps/libsmb2-build/lib/libsmb2.a
 LIBUSBHSFS_ARCHIVE := $(STORAGE_BUILD)/_deps/libusbhsfs-build/liblibusbhsfs.a
 LIBNTFS3G_ARCHIVE := $(PORTLIBS)/lib/libntfs-3g.a
-ifeq ($(SWITCH2),1)
-# libsmb2 only (dependencies/CMakeLists.txt builds no libusbhsfs for the Switch 2).
-STORAGE_LIBS := $(LIBSMB2_ARCHIVE)
-else
 STORAGE_LIBS := $(LIBSMB2_ARCHIVE) $(LIBUSBHSFS_ARCHIVE) $(LIBNTFS3G_ARCHIVE)
-endif
 
 APP_TITLE	:=	Vita3K
 APP_AUTHOR	:=	naga
@@ -140,7 +143,7 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs $(ARCH) -Wl,-Map,$(notdir $*
 			-flto=auto -Wl,--gc-sections -Wl,--build-id=none -Wl,--wrap=writev \
 			-Wl,--wrap=hidInitializeKeyboard -Wl,--wrap=hidInitializeMouse \
 			-Wl,--wrap=hidInitializeTouchScreen -Wl,--wrap=__syscall_thread_create \
-			-Wl,--wrap=smGetServiceWrapper -Wl,-u,__nx_gpu_exit
+			-Wl,-u,__nx_gpu_exit
 else
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) -Wl,-Map,$(notdir $*.map) \
 			-flto=auto -Wl,--gc-sections -Wl,--build-id=none -Wl,--wrap=writev
@@ -256,24 +259,9 @@ $(STORAGE_CONFIG_STAMP): $(STORAGE_DEPS_SOURCE)/CMakeLists.txt $(STORAGE_TOOLCHA
 		touch "$@"; \
 	fi
 
-ifeq ($(SWITCH2),1)
-$(STORAGE_BUILD_STAMP): $(STORAGE_CONFIG_STAMP) storage-deps-force
+$(STORAGE_BUILD_STAMP): $(STORAGE_CONFIG_STAMP) $(STORAGE_USB_INPUTS) storage-deps-force
 	@set -e; \
-	if [ ! -f "$@" ] || [ "$(STORAGE_CONFIG_STAMP)" -nt "$@" ] || \
-	   [ ! -f "$(LIBSMB2_ARCHIVE)" ] || \
-	   [ ! -f "$(STORAGE_INCLUDE)/smb2/libsmb2.h" ]; then \
-		echo "building pinned launcher storage dependencies (Switch 2: libsmb2)"; \
-		$(STORAGE_CMAKE) --build "$(STORAGE_BUILD)" --target smb2; \
-		test -f "$(LIBSMB2_ARCHIVE)"; \
-		test -f "$(STORAGE_INCLUDE)/smb2/libsmb2.h"; \
-		touch "$@"; \
-	fi
-else
-$(STORAGE_BUILD_STAMP): $(STORAGE_CONFIG_STAMP) $(STORAGE_UASP_INPUTS) storage-deps-force
-	@set -e; \
-	if [ ! -f "$@" ] || [ "$(STORAGE_CONFIG_STAMP)" -nt "$@" ] || \
-	   [ "$(word 1,$(STORAGE_UASP_INPUTS))" -nt "$@" ] || \
-	   [ "$(word 2,$(STORAGE_UASP_INPUTS))" -nt "$@" ] || \
+	if [ ! -f "$@" ] || [ -n "$(filter-out storage-deps-force,$?)" ] || \
 	   [ ! -f "$(LIBSMB2_ARCHIVE)" ] || [ ! -f "$(LIBUSBHSFS_ARCHIVE)" ] || \
 	   [ ! -f "$(STORAGE_INCLUDE)/smb2/libsmb2.h" ] || \
 	   [ ! -f "$(STORAGE_INCLUDE)/usbhsfs.h" ]; then \
@@ -285,7 +273,6 @@ $(STORAGE_BUILD_STAMP): $(STORAGE_CONFIG_STAMP) $(STORAGE_UASP_INPUTS) storage-d
 		test -f "$(STORAGE_INCLUDE)/usbhsfs.h"; \
 		touch "$@"; \
 	fi
-endif
 
 storage-deps: $(STORAGE_BUILD_STAMP)
 

@@ -45,6 +45,12 @@ std::uint64_t UsbStatusGeneration();
 void SetUsbStatusCallback(UsbStatusCallback callback, void *user_data = nullptr);
 UsbSnapshot GetUsbSnapshot();
 std::vector<Location> ListUsbLocations();
+// A drive of the Switch 2 can't be ejected: it can be unplugged as soon as nothing is written to it.
+#ifdef __SWITCH2__
+inline constexpr bool CanEjectUsb = false;
+#else
+inline constexpr bool CanEjectUsb = true;
+#endif
 bool SafelyEjectUsb(const std::string &id, std::string *error = nullptr);
 
 // Mounts a share as v3ksmb_<id>:/. The sockets have to stay initialized. A connection that drops is noticed (a failed
