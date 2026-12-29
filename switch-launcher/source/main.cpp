@@ -2459,10 +2459,18 @@ static bool promptText(const char *header, const char *initial, char *out, size_
   return promptTextAdvanced(header,initial,out,outSize,false,false);
 }
 
+static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
+#ifdef __SWITCH2__
+  return option.key&&!strcmp(option.key,CPU_BOOST_KEY);
+#else
+  return false;
+#endif
+}
+
 // The settings of a game don't have these: they are for all of them.
 static bool isGlobalOption([[maybe_unused]] const Opt &option) {
 #ifdef __SWITCH2__
-  return option.key&&(!strcmp(option.key,CPU_BOOST_KEY)||!strcmp(option.key,GAMESHARE_PLAYER_KEY));
+  return isCpuBoostOption(option)||(option.key&&!strcmp(option.key,GAMESHARE_PLAYER_KEY));
 #else
   return false;
 #endif
@@ -2606,6 +2614,11 @@ static ui::Row optionRow(const Opt &option){
   if(isSwitchOption(option)){
     row.kind=ui::Row::Toggle;
     row.on=!strcmp(option.ch[choiceIdx(option)].label,"On");
+    if(isCpuBoostOption(option)){
+      row.kind=ui::Row::Card;
+      row.value=tr(row.on?"On":"Off");
+      row.detail=tr("Higher CPU clock, lower GPU clock");
+    }
     return row;
   }
   char value[256]; optValue(option,value,sizeof(value));
@@ -3280,7 +3293,8 @@ static void runSettings(int scr,const char *ctx) {
   ui::List list;
   const auto row=[&](int index){ return optionRow(options[index]); };
   const PageScope page([&]{
-    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr);
+    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr,
+                !options.empty()&&isCpuBoostOption(options[0]));
     drawRows(list,sel,row);
   });
   for(;;){
