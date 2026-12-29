@@ -236,6 +236,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "cpu-opt", true, cpu_opt)                                                                \
     code(bool, "switch-lsfg-enabled", false, switch_lsfg_enabled)                                       \
     code(std::string, "switch-lsfg-mode", "adaptive", switch_lsfg_mode)                                 \
+    code(std::string, "switch-lsfg-model", "3", switch_lsfg_model)                                      \
     code(int, "switch-lsfg-multiplier", 2, switch_lsfg_multiplier)                                      \
     code(int, "switch-lsfg-target-fps", 0, switch_lsfg_target_fps)                                      \
     code(float, "switch-lsfg-flow-scale", VITA3K_DEFAULT_LSFG_FLOW_SCALE, switch_lsfg_flow_scale)       \

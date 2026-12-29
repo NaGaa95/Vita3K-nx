@@ -20,8 +20,8 @@
 
 namespace Deko3DLSFG {
 
-PreparedShaders PrepareShaders(bool performance, bool requestFp16, const std::atomic<bool> &cancel, const std::string &dll,
-							   const std::string &cacheRoot) {
+PreparedShaders PrepareShaders(bool performance, bool requestFp16, bool requestLsfg4, const std::atomic<bool> &cancel,
+							   const std::string &dll, const std::string &cacheRoot) {
 	PreparedShaders result;
 	try {
 		if (cancel) {
@@ -41,6 +41,7 @@ PreparedShaders PrepareShaders(bool performance, bool requestFp16, const std::at
 			result.error = "Lossless.dll could not be read";
 			return result;
 		}
+		result.usedLsfg4 = requestLsfg4 && lsfg::shaders::has_lsfg4(image);
 		const auto digest = lsfg::sha256(image);
 		const auto t1 = std::chrono::steady_clock::now();
 		result.readHashMs = static_cast<uint32_t>(
@@ -52,6 +53,7 @@ PreparedShaders PrepareShaders(bool performance, bool requestFp16, const std::at
 			lsfg::prepare::Options options;
 			options.precision = shaderPrecision;
 			options.graph.performance = performance;
+			options.graph.lsfg4 = result.usedLsfg4;
 			const auto key = lsfg::cache::cache_key({image, lsfg::cache::extractor_version, lsfg::version::spirv_cross_revision,
 													 lsfg::version::uam_revision, options.translation.glsl_version,
 													 lsfg::cache::pack_options(cachePrecision, options.graph),

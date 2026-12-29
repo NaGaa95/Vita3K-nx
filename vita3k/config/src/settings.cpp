@@ -38,6 +38,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.guest_cores = cfg.guest_cores;
     current.switch_lsfg_enabled = cfg.switch_lsfg_enabled;
     current.switch_lsfg_mode = cfg.switch_lsfg_mode;
+    current.switch_lsfg_model = cfg.switch_lsfg_model;
     current.switch_lsfg_multiplier = cfg.switch_lsfg_multiplier;
     current.switch_lsfg_target_fps = cfg.switch_lsfg_target_fps;
     current.switch_lsfg_flow_scale = cfg.switch_lsfg_flow_scale;
@@ -116,6 +117,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.guest_cores = current.guest_cores;
     cfg.switch_lsfg_enabled = current.switch_lsfg_enabled;
     cfg.switch_lsfg_mode = current.switch_lsfg_mode;
+    cfg.switch_lsfg_model = current.switch_lsfg_model;
     cfg.switch_lsfg_multiplier = current.switch_lsfg_multiplier;
     cfg.switch_lsfg_target_fps = current.switch_lsfg_target_fps;
     cfg.switch_lsfg_flow_scale = current.switch_lsfg_flow_scale;
@@ -273,6 +275,8 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
             out.switch_lsfg_enabled = value.as_bool();
         if (const auto value = cpu.attribute("switch-lsfg-mode"); !value.empty())
             out.switch_lsfg_mode = value.as_string("adaptive");
+        if (const auto value = cpu.attribute("switch-lsfg-model"); !value.empty())
+            out.switch_lsfg_model = value.as_string("3");
         if (const auto value = cpu.attribute("switch-lsfg-multiplier"); !value.empty())
             out.switch_lsfg_multiplier = std::clamp(value.as_int(2), 2, 4);
         if (const auto value = cpu.attribute("switch-lsfg-target-fps"); !value.empty())
@@ -418,6 +422,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     cpu_child.append_attribute("cpu-opt") = cc.cpu_opt;
     cpu_child.append_attribute("switch-lsfg-enabled") = cc.switch_lsfg_enabled;
     cpu_child.append_attribute("switch-lsfg-mode") = cc.switch_lsfg_mode.c_str();
+    cpu_child.append_attribute("switch-lsfg-model") = cc.switch_lsfg_model.c_str();
     cpu_child.append_attribute("switch-lsfg-multiplier") = cc.switch_lsfg_multiplier;
     cpu_child.append_attribute("switch-lsfg-target-fps") = cc.switch_lsfg_target_fps;
     cpu_child.append_attribute("switch-lsfg-flow-scale") = cc.switch_lsfg_flow_scale;

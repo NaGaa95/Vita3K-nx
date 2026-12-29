@@ -15,12 +15,14 @@ struct PreparedShaders {
 	std::string error;
 	bool cancelled = false;
 	bool usedFp16 = false;
+	bool usedLsfg4 = false;
 	bool cacheHit = false;
 	uint32_t readHashMs = 0;
 	uint32_t prepareMs = 0;
 };
 
-PreparedShaders PrepareShaders(bool performance, bool requestFp16, const std::atomic<bool> &cancel,
+// LSFG 4 needs the Lossless.dll of Lossless Scaling 3.3 or later: with an older one it prepares LSFG 3.1.
+PreparedShaders PrepareShaders(bool performance, bool requestFp16, bool requestLsfg4, const std::atomic<bool> &cancel,
 							   const std::string &dll, const std::string &cacheRoot);
 
 } // namespace Deko3DLSFG

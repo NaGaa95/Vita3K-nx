@@ -51,6 +51,7 @@
 #include "launcher_update.h"
 #include "localization.h"
 #include "storage.h"
+#include "lsfg/dll.hpp"
 #include "ui_audio.h"
 #include "ui_image.h"
 #include "ui_kit.h"
@@ -248,6 +249,18 @@ static bool lsfgDllInstalled() {
   return installed;
 }
 
+// Whether half precision (FP16) does something: Lossless Scaling 3.3 and later have no shaders for it.
+static bool lsfgDllHasFp16() {
+  static bool has=false;
+  static Uint32 checked=0;
+  const Uint32 now=SDL_GetTicks();
+  if(!checked||now-checked>=1000){
+    has=lsfg::dll_has_half_precision(regularFileExists(LSFG_SHARED_DLL_FILE)?LSFG_SHARED_DLL_FILE:LSFG_DLL_FILE);
+    checked=now?now:1;
+  }
+  return has;
+}
+
 static bool recoverAtomicFile(const std::string &path) {
   const std::string tmp = path + ".tmp";
   const std::string old = path + ".old";
@@ -402,6 +415,7 @@ static const Choice C_launcherLanguage[] = { {"System","system"}, {"English","en
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
 static const Choice C_startPage[] = { {"Recent","recent"}, {"All games","all"}, {"Favorites","favorites"} };
+static const Choice C_lsfgModel[] = { {"LSFG 3.1","3"}, {"LSFG 4","4"} };
 static const Choice C_lsfgMode[] = { {"Adaptive","adaptive"}, {"Fixed","fixed"} };
 static const Choice C_lsfgMult[] = { {"2x","2"}, {"3x","3"}, {"4x","4"} };
 static const Choice C_lsfgTarget[] = {
@@ -439,6 +453,8 @@ enum { SCR_FRAMEGEN, SCR_EMULATION, SCR_GRAPHICS, SCR_AUDIO, SCR_SYSTEM, SCR_NET
 static const Opt S_framegen[] = {
   O_CHOICE("LSFG", "switch-lsfg-enabled", C_bool, "false"),
   O_STATUS("Lossless.dll", "lsfg-dll"),
+  O_CHOICEG("Model", "switch-lsfg-model", C_lsfgModel,
+            "3", "switch-lsfg-enabled", "false"),
   O_CHOICEG("Mode", "switch-lsfg-mode", C_lsfgMode,
             "adaptive", "switch-lsfg-enabled", "false"),
   O_CHOICEG("Multiplier", "switch-lsfg-multiplier", C_lsfgMult,
@@ -2665,6 +2681,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"file-loading-delay","Compatibility","Adds a delay to file reads for games that depend on storage timing. 0 ms disables it."},
   {"switch-lsfg-enabled","Frame generation","Prepares LSFG frame generation (2x-4x Fixed or Adaptive) for this game. Open the in-game quick menu with L + R + Plus to turn it on or off or adjust mode and post-processing live. It does not increase emulation speed."},
   {"lsfg-dll","Frame generation","Shows whether Lossless.dll (from your own copy of Lossless Scaling) is installed in sdmc:/config/lsfg/Lossless.dll (or sdmc:/switch/vita3k/lsfg/Lossless.dll). MAKO Scaler and MAKO SMAA do not require Lossless.dll."},
+  {"switch-lsfg-model","Frame generation model","Chooses which of Lossless Scaling's models makes the extra frames. LSFG 4 needs the Lossless.dll of Lossless Scaling 3.3 or later; with an older one, LSFG 3.1 runs."},
   {"switch-lsfg-mode","Frame generation","Adaptive adjusts the number of generated frames dynamically (up to 4x) to hit the target refresh rate and handles 25/30/50/60 FPS cadences automatically. Fixed inserts a constant multiplier (2x, 3x, or 4x) per game frame."},
   {"switch-lsfg-multiplier","Frame generation","Sets the constant frame multiplication factor (2x, 3x, or 4x) when Mode is set to Fixed."},
   {"switch-lsfg-target-fps","Frame generation","Sets the target output frame rate when Mode is set to Adaptive. Auto matches the active display refresh rate."},
@@ -3250,25 +3267,34 @@ static void editTouchPoints(const char *ctx){
 }
 
 static int s_setSel[2][SCR_COUNT]{};   // per-screen position, remembered across re-entry
+// Whether LSFG 4 runs: a Lossless.dll that still has half precision is older, and runs LSFG 3.1 instead.
+// LSFG 4 has no lighter shaders, so Performance mode does nothing for it.
+static bool lsfg4Runs() {
+  return !strcmp(iniGet("switch-lsfg-model","3"),"4") && !lsfgDllHasFp16();
+}
+
 static void runSettings(int scr,const char *ctx) {
   const Screen &source=g_screens[scr];
   std::vector<Opt> options;
   std::string shownBackend;
   std::string shownFgMode;
   bool shownLsfgOn=false;
+  bool shownLsfg4=false;
   bool shownMakoScalerOn=false;
   int &sel=s_setSel[g_active==&g_global?0:1][scr];
   auto refreshOptions=[&]{
     const char *backend=iniGet("backend-renderer",DEFAULT_BACKEND);
     const bool lsfgOn=!strcmp(iniGet("switch-lsfg-enabled","false"),"true");
+    const bool lsfg4=lsfg4Runs();
     const bool makoScalerOn=!strcmp(iniGet("switch-mako-scaler","false"),"true");
     const char *fgMode=!strcmp(iniGet("switch-lsfg-mode","adaptive"),"fixed")?"fixed":"adaptive";
     if(!options.empty() && shownBackend==backend && shownFgMode==fgMode
-       && shownLsfgOn==lsfgOn && shownMakoScalerOn==makoScalerOn) return;
+       && shownLsfgOn==lsfgOn && shownLsfg4==lsfg4 && shownMakoScalerOn==makoScalerOn) return;
     const char *selectedKey=sel>=0 && sel<(int)options.size()?options[sel].key:nullptr;
     shownBackend=backend;
     shownFgMode=fgMode;
     shownLsfgOn=lsfgOn;
+    shownLsfg4=lsfg4;
     shownMakoScalerOn=makoScalerOn;
     options.clear();
     for(int i=0;i<source.n;i++){
@@ -3276,10 +3302,12 @@ static void runSettings(int scr,const char *ctx) {
       if(g_active!=&g_global && isGlobalOption(o)) continue;
       if(o.key && !strcmp(o.key,"switch-gl-thread") &&
          shownBackend!="OpenGL" && shownBackend!="Zink") continue;
-      if(o.key && (!strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
+      if(o.key && (!strcmp(o.key,"switch-lsfg-model") || !strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
                    !strcmp(o.key,"switch-lsfg-target-fps") || !strcmp(o.key,"switch-lsfg-flow-scale") ||
                    !strcmp(o.key,"switch-lsfg-performance") || !strcmp(o.key,"switch-lsfg-fp16") ||
                    !strcmp(o.key,"switch-lsfg-120hz")) && !shownLsfgOn) continue;
+      if(o.key && !strcmp(o.key,"switch-lsfg-fp16") && !lsfgDllHasFp16()) continue;
+      if(o.key && !strcmp(o.key,"switch-lsfg-performance") && shownLsfg4) continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-multiplier") && shownFgMode!="fixed") continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-target-fps") && shownFgMode=="fixed") continue;
       if(o.key && !strcmp(o.key,"switch-mako-sharpness") && !shownMakoScalerOn) continue;

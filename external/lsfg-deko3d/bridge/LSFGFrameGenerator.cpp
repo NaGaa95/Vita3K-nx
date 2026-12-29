@@ -41,6 +41,10 @@ DkImageFormat ImageFormat(graph::Format format) {
 		return DkImageFormat_R8_Unorm;
 	case graph::Format::rgba16f:
 		return DkImageFormat_RGBA16_Float;
+	case graph::Format::rg16f:
+		return DkImageFormat_RG16_Float;
+	case graph::Format::r16f:
+		return DkImageFormat_R16_Float;
 	}
 	return DkImageFormat_None;
 }
@@ -52,6 +56,7 @@ public:
 		config_.generated_frames = std::clamp(config.generatedFrames, 1u, graph::max_generated_frames);
 		config_.flow_numerator = 1;
 		config_.flow_denominator = config.flowDenominator;
+		config_.lsfg4 = config.lsfg4;
 	}
 	~Generator() override {
 		for (auto *block : {&code_, &imagesMemory_, &descriptorsMemory_, &uniformsMemory_}) {
@@ -109,6 +114,7 @@ private:
 };
 
 bool Generator::Initialize(const std::string &directory, uint32_t width, uint32_t height) {
+	graph::fit(config_, {width, height});
 	if (!width || !height || !lsfg::succeeded(lsfg::cache::read(directory, cache_)) ||
 		!lsfg::succeeded(graph::build(config_, cache_.graph))) {
 		return Fail("shader cache is missing or invalid");
@@ -185,7 +191,7 @@ bool Generator::Initialize(const std::string &directory, uint32_t width, uint32_
 		waitsPlain = std::max(waitsPlain, backend::waves::waits(plain));
 		waitsWaves = std::max(waitsWaves, backend::waves::waits(waves_[phase]));
 	}
-	services_.log("Native LSFG ready: " + std::to_string(width) + "x" + std::to_string(height) +
+	services_.log(std::string("Native LSFG ") + (config_.lsfg4 ? "4" : "3.1") + " ready: " + std::to_string(width) + "x" + std::to_string(height) +
 				  ", cap=" + std::to_string(config_.generated_frames + 1) + "x, flow=1/" +
 				  std::to_string(config_.flow_denominator) + (config_.performance ? ", performance" : ", quality") +
 				  (useFp16_ ? ", fp16" : ", fp32") +
@@ -315,7 +321,7 @@ void Generator::UpdateUniformSlot(uint32_t ringSlot, const float *timestamps, ui
 		}
 		auto constants = graph::constant_buffer(bufIdx, config_);
 		if (timestamps) {
-			constants.timestamp = std::clamp(timestamps[i], 0.05f, 0.95f);
+			graph::set_timestamp(constants, config_, std::clamp(timestamps[i], 0.05f, 0.95f));
 		}
 		memcpy(bytes + slotOffset + bufIdx * backend::uniform_buffer_stride, &constants, sizeof(constants));
 	}

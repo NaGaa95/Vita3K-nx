@@ -44,7 +44,9 @@
 #include <overlay/display_manager.h>
 #include <overlay/pause_overlay.h>
 #include <renderer/functions.h>
+#include <lsfg/dll.hpp>
 #include <renderer/lsfg_config.h>
+#include <renderer/lsfg_file.h>
 #include <renderer/vulkan/lsfg.h>
 #include <renderer/deko3d/lsfg_session.h>
 #include <renderer/frame_host.h>
@@ -1513,6 +1515,7 @@ enum LiveSetting {
     LIVE_SCREEN_FILTER = 0,
     LIVE_FSR_SHARPNESS,
     LIVE_LSFG_ENABLED,
+    LIVE_LSFG_MODEL,
     LIVE_LSFG_MODE,
     LIVE_LSFG_MULTIPLIER,
     LIVE_LSFG_TARGET_FPS,
@@ -1562,7 +1565,7 @@ static bool switch_framegen_menu_available(const EmuEnvState &emuenv) {
 }
 
 static bool is_framegen_live_setting(int setting) {
-    return setting == LIVE_LSFG_ENABLED || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER
+    return setting == LIVE_LSFG_ENABLED || setting == LIVE_LSFG_MODEL || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER
         || setting == LIVE_LSFG_TARGET_FPS || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
 #ifdef __SWITCH2__
         || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
@@ -1597,6 +1600,9 @@ static std::vector<int> shown_live_framegen_settings(const EmuEnvState &emuenv) 
     const bool lsfg_on = lsfg_avail && switch_lsfg_enabled(emuenv);
     const bool lsfg_ready = lsfg_on && switch_lsfg_prepared(emuenv);
     const bool lsfg_fixed = cc.switch_lsfg_mode == "fixed";
+    // Lossless Scaling 3.3 and later have no shaders in half precision, and LSFG 4, which only they have, no lighter ones
+    static const bool lsfg_has_fp16 = lsfg::dll_has_half_precision(renderer::lsfg_file::path());
+    const bool lsfg4_runs = cc.switch_lsfg_model == "4" && !lsfg_has_fp16;
     for (int setting = 0; setting < LIVE_SETTING_COUNT; setting++) {
         if (!is_framegen_live_setting(setting))
             continue;
@@ -1604,13 +1610,19 @@ static std::vector<int> shown_live_framegen_settings(const EmuEnvState &emuenv) 
             continue;
         if (setting == LIVE_MAKO_SHARPNESS && !cc.switch_mako_scaler)
             continue;
-        if ((setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER || setting == LIVE_LSFG_TARGET_FPS
+        if ((setting == LIVE_LSFG_MODEL || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER || setting == LIVE_LSFG_TARGET_FPS
                 || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
 #ifdef __SWITCH2__
                 || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
 #endif
                 )
             && !lsfg_ready)
+            continue;
+#ifdef __SWITCH2__
+        if (setting == LIVE_LSFG_FP16 && !lsfg_has_fp16)
+            continue;
+#endif
+        if (setting == LIVE_LSFG_PERFORMANCE && lsfg4_runs)
             continue;
         if (setting == LIVE_LSFG_MULTIPLIER && !lsfg_fixed)
             continue;
@@ -1665,6 +1677,10 @@ static overlay::list_row build_live_setting_row(const EmuEnvState &emuenv, int s
     case LIVE_LSFG_ENABLED:
         row.primary = "LSFG";
         row.toggle = switch_lsfg_available(emuenv) && switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODEL:
+        row.primary = "Model";
+        row.value = cc.switch_lsfg_model == "4" ? "LSFG 4" : "LSFG 3.1";
         break;
     case LIVE_LSFG_MODE:
         row.primary = "Mode";
@@ -1809,6 +1825,10 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
         if (!switch_request_lsfg(emuenv, !switch_lsfg_enabled(emuenv)))
             return false;
         cc.switch_lsfg_enabled = switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODEL:
+        cc.switch_lsfg_model = cc.switch_lsfg_model == "4" ? "3" : "4";
+        renderer::lsfg_config::set_from_config(cc);
         break;
     case LIVE_LSFG_MODE:
         cc.switch_lsfg_mode = cc.switch_lsfg_mode == "fixed" ? "adaptive" : "fixed";

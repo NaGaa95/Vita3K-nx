@@ -21,6 +21,7 @@ struct Config {
 	unsigned flowDenominator = 4;
 	uint32_t generatedFrames = 1; // 1..3 (2x..4x)
 	bool useFp16 = false;
+	bool lsfg4 = false; // as the shaders were prepared
 };
 
 struct Services {

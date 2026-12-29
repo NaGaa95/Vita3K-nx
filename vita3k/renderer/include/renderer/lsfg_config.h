@@ -25,6 +25,7 @@ struct RuntimeOptions {
     float flow_scale = 0.25f;
 #endif
     bool performance_mode = true;
+    bool lsfg4 = false; // LSFG 4 if Lossless.dll has it, else LSFG 3.1
     bool output_120hz = false; // Switch 2 only
     bool use_fp16 = false;     // Switch 2 only (forced false on Switch 1)
     uint32_t generation = 0;
@@ -40,6 +41,7 @@ inline std::atomic<float> flow_scale{ 0.5f };
 inline std::atomic<float> flow_scale{ 0.25f };
 #endif
 inline std::atomic<bool> performance_mode{ true };
+inline std::atomic<bool> lsfg4{ false };
 inline std::atomic<bool> output_120hz{ false };
 inline std::atomic<bool> use_fp16{ false };
 inline std::atomic<uint32_t> generation{ 0 };
@@ -60,11 +62,12 @@ inline const char *mode_name(SwitchLSFGMode mode) {
 }
 
 inline void set_options(SwitchLSFGMode mode, int multiplier, int target_fps,
-    float flow_scale, bool performance_mode, bool output_120hz, bool use_fp16) {
+    float flow_scale, bool performance_mode, bool output_120hz, bool use_fp16, bool lsfg4) {
     detail::mode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
     detail::multiplier.store(static_cast<uint32_t>(std::clamp(multiplier, 2, 4)), std::memory_order_relaxed);
     detail::flow_scale.store(clamp_flow_scale(flow_scale), std::memory_order_relaxed);
     detail::performance_mode.store(performance_mode, std::memory_order_relaxed);
+    detail::lsfg4.store(lsfg4, std::memory_order_relaxed);
 #ifdef __SWITCH2__
     const uint32_t clamped_target = target_fps <= 0 ? 0u : static_cast<uint32_t>(std::clamp(target_fps, 40, 120));
     detail::target_fps.store(clamped_target, std::memory_order_relaxed);
@@ -85,7 +88,8 @@ inline void set_options(SwitchLSFGMode mode, int multiplier, int target_fps,
 template <typename CurrentConfig>
 inline void set_from_config(const CurrentConfig &cc) {
     set_options(parse_mode(cc.switch_lsfg_mode), cc.switch_lsfg_multiplier, cc.switch_lsfg_target_fps,
-        cc.switch_lsfg_flow_scale, cc.switch_lsfg_performance, cc.switch_lsfg_120hz, cc.switch_lsfg_fp16);
+        cc.switch_lsfg_flow_scale, cc.switch_lsfg_performance, cc.switch_lsfg_120hz, cc.switch_lsfg_fp16,
+        cc.switch_lsfg_model == "4");
 }
 
 inline RuntimeOptions get_options() {
@@ -96,6 +100,7 @@ inline RuntimeOptions get_options() {
     opts.target_fps = detail::target_fps.load(std::memory_order_relaxed);
     opts.flow_scale = detail::flow_scale.load(std::memory_order_relaxed);
     opts.performance_mode = detail::performance_mode.load(std::memory_order_relaxed);
+    opts.lsfg4 = detail::lsfg4.load(std::memory_order_relaxed);
     opts.output_120hz = detail::output_120hz.load(std::memory_order_relaxed);
 #ifdef __SWITCH2__
     opts.use_fp16 = detail::use_fp16.load(std::memory_order_relaxed);

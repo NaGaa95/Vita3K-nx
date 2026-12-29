@@ -61,6 +61,7 @@ struct SessionState {
     uint32_t runtime_capacity = 0;
     float runtime_flow_scale = 0.0f;
     bool runtime_performance = true;
+    bool runtime_lsfg4 = false;
     bool runtime_fp16 = false;
 
     bool generated_last = false;
@@ -141,6 +142,7 @@ bool ensure_runtime_locked(VKState &state, VkQueue queue, const lsfg_config::Run
         && (s_state.runtime_capacity != capacity
             || s_state.runtime_flow_scale != flow_scale
             || s_state.runtime_performance != opts.performance_mode
+            || s_state.runtime_lsfg4 != opts.lsfg4
             || s_state.runtime_fp16 != allow_fp16)) {
         destroy_runtime_locked();
         s_state.initialization_attempted = false;
@@ -168,6 +170,7 @@ bool ensure_runtime_locked(VKState &state, VkQueue queue, const lsfg_config::Run
         .performance_mode = opts.performance_mode,
         .max_generated_frames = capacity,
         .allow_fp16 = allow_fp16,
+        .allow_lsfg4 = opts.lsfg4,
     };
     s_state.runtime = lsfg_nx_create(&create_info);
     if (!s_state.runtime) {
@@ -180,6 +183,7 @@ bool ensure_runtime_locked(VKState &state, VkQueue queue, const lsfg_config::Run
     s_state.runtime_capacity = capacity;
     s_state.runtime_flow_scale = flow_scale;
     s_state.runtime_performance = opts.performance_mode;
+    s_state.runtime_lsfg4 = opts.lsfg4;
     s_state.runtime_fp16 = allow_fp16;
     LOG_INFO("LSFG: lsfg-vk ready at {}x{} (cap {}x, flow {}, {}, {})",
         s_state.extent.width, s_state.extent.height, capacity + 1u, flow_scale,
@@ -212,7 +216,7 @@ void begin_session(bool prepare, bool start_on, float flow_scale, bool performan
     s_state.scheduler.Reset();
 
     if (!lsfg_config::is_configured()) {
-        lsfg_config::set_options(SwitchLSFGMode::Adaptive, 2, 0, flow_scale, performance_mode, output_120hz, false);
+        lsfg_config::set_options(SwitchLSFGMode::Adaptive, 2, 0, flow_scale, performance_mode, output_120hz, false, false);
     }
 
     if (!prepare) {

@@ -79,6 +79,7 @@ struct Config {
         int guest_cores = 3;
         bool switch_lsfg_enabled = false;
         std::string switch_lsfg_mode = "adaptive";
+        std::string switch_lsfg_model = "3"; // "3" (LSFG 3.1) or "4" (LSFG 4, when Lossless.dll has it)
         int switch_lsfg_multiplier = 2;
         int switch_lsfg_target_fps = 0;
         float switch_lsfg_flow_scale = VITA3K_DEFAULT_LSFG_FLOW_SCALE;

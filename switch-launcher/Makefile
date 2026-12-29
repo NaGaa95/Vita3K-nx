@@ -33,14 +33,14 @@ TARGET		:=	Vita3K-NX2
 BUILD		:=	build-switch2
 SOURCES		:=	source ../vita3k/switch/nx2
 DATA		:=	data
-INCLUDES	:=	include ../vita3k/touch/include ../vita3k/switch/nx2
+INCLUDES	:=	include ../vita3k/touch/include ../external/lsfg-shared/public ../vita3k/switch/nx2
 ROMFS		:=	build-switch2/romfs
 else
 TARGET		:=	Vita3K
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
-INCLUDES	:=	include ../vita3k/touch/include
+INCLUDES	:=	include ../vita3k/touch/include ../external/lsfg-shared/public
 ROMFS		:=	romfs		# launcher assets plus the bundled emulator (romfs/emu/Vita3K.nro)
 endif
 

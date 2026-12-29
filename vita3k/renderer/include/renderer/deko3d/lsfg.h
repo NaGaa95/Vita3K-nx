@@ -79,6 +79,7 @@ private:
     struct PreparedShaderCacheEntry {
         std::string directory;
         bool used_fp16 = false;
+        bool used_lsfg4 = false;
     };
 
     DKState &state;
@@ -87,6 +88,7 @@ private:
     SwitchLSFGScheduler scheduler;
     Deko3DLSFG::Config active_config{};
     bool active_req_fp16 = false;
+    bool active_req_lsfg4 = false;
     bool was_enabled = false;
     bool high_refresh_requested = false;
     bool last_high_rate = false;
@@ -95,14 +97,16 @@ private:
     bool generating = false;
     bool failed = false;
 
-    // 4-slot in-memory shader directory cache indexed by (performance ? 1 : 0) | (fp16 ? 2 : 0)
-    std::array<PreparedShaderCacheEntry, 4> shader_cache{};
+    // In-memory shader directory cache indexed by (performance ? 1 : 0) | (fp16 ? 2 : 0) | (lsfg4 ? 4 : 0)
+    std::array<PreparedShaderCacheEntry, 8> shader_cache{};
     std::string shader_directory;
     bool prepared_fp16 = false;
+    bool prepared_lsfg4 = false;
     pthread_t preparation_thread{};
     bool is_preparing = false;
     bool preparation_performance = true;
     bool preparation_fp16 = false;
+    bool preparation_lsfg4 = false;
     std::atomic<bool> cancel_preparation{ false };
     std::atomic<bool> preparation_done{ false };
     Deko3DLSFG::PreparedShaders prepared;
@@ -110,7 +114,7 @@ private:
     static double now_sec();
     static uint32_t current_refresh_hz();
     static void *prepare(void *self);
-    void update_shaders(bool performance, bool request_fp16, bool enabled);
+    void update_shaders(bool performance, bool request_fp16, bool request_lsfg4, bool enabled);
     void update_display_rate(bool enabled, bool output_120hz);
     uint32_t generate(bool new_frame);
     // for the performance overlay and SaltyNX

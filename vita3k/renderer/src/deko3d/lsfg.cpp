@@ -59,7 +59,7 @@ static void set_runtime_status(bool preparing, bool high_rate) {
 void begin_session(bool prepare, bool start_on, float flow_scale, bool performance_mode, bool output_120hz) {
     end_session();
     if (!lsfg_config::is_configured()) {
-        lsfg_config::set_options(SwitchLSFGMode::Adaptive, 2, 0, flow_scale, performance_mode, output_120hz, false);
+        lsfg_config::set_options(SwitchLSFGMode::Adaptive, 2, 0, flow_scale, performance_mode, output_120hz, false, false);
     }
     if (!prepare)
         return;
@@ -115,8 +115,8 @@ namespace {
 // the shader compiler (uam / uam2rt) needs a deep stack
 constexpr size_t PREPARATION_STACK_SIZE = 4 * 1024 * 1024;
 
-uint32_t shader_cache_slot(bool performance, bool fp16) {
-    return (performance ? 1u : 0u) | (fp16 ? 2u : 0u);
+uint32_t shader_cache_slot(bool performance, bool fp16, bool lsfg4) {
+    return (performance ? 1u : 0u) | (fp16 ? 2u : 0u) | (lsfg4 ? 4u : 0u);
 }
 
 unsigned flow_denominator(float flow_scale) {
@@ -143,7 +143,8 @@ void *FrameGeneration::prepare(void *self) {
     svcSetThreadPriority(CUR_THREAD_HANDLE, 63);
     const private_heap::ThreadHeap heap;
     generation.prepared = Deko3DLSFG::PrepareShaders(generation.preparation_performance,
-        generation.preparation_fp16, generation.cancel_preparation, lsfg_file::path(), lsfg::CACHE_PATH);
+        generation.preparation_fp16, generation.preparation_lsfg4, generation.cancel_preparation, lsfg_file::path(),
+        lsfg::CACHE_PATH);
     generation.preparation_done.store(true, std::memory_order_release);
     return nullptr;
 }
@@ -159,10 +160,11 @@ void FrameGeneration::prewarm() {
 #else
     active_req_fp16 = false;
 #endif
-    update_shaders(active_config.performance, active_req_fp16, lsfg::is_enabled());
+    active_req_lsfg4 = opts.lsfg4;
+    update_shaders(active_config.performance, active_req_fp16, active_req_lsfg4, lsfg::is_enabled());
 }
 
-void FrameGeneration::update_shaders(bool performance, bool request_fp16, bool enabled) {
+void FrameGeneration::update_shaders(bool performance, bool request_fp16, bool request_lsfg4, bool enabled) {
 #ifndef __SWITCH2__
     request_fp16 = false;
 #endif
@@ -170,27 +172,31 @@ void FrameGeneration::update_shaders(bool performance, bool request_fp16, bool e
         pthread_join(preparation_thread, nullptr);
         is_preparing = false;
         if (prepared.error.empty() && !prepared.cancelled) {
-            const uint32_t finished_slot = shader_cache_slot(preparation_performance, preparation_fp16);
+            const uint32_t finished_slot = shader_cache_slot(preparation_performance, preparation_fp16, preparation_lsfg4);
             shader_cache[finished_slot].directory = std::move(prepared.directory);
             shader_cache[finished_slot].used_fp16 = prepared.usedFp16;
-            LOG_INFO("LSFG: shaders ready in {} ({}, cache {}, dll+sha256={}ms, {}={}ms)",
+            shader_cache[finished_slot].used_lsfg4 = prepared.usedLsfg4;
+            LOG_INFO("LSFG: LSFG {} shaders ready in {} ({}, cache {}, dll+sha256={}ms, {}={}ms)",
+                prepared.usedLsfg4 ? "4" : "3.1",
                 shader_cache[finished_slot].directory,
                 prepared.usedFp16 ? "fp16" : "fp32",
                 prepared.cacheHit ? "HIT" : "MISS",
                 prepared.readHashMs,
                 prepared.cacheHit ? "load" : "compile",
                 prepared.prepareMs);
-        } else if (!prepared.cancelled && enabled && preparation_performance == performance && preparation_fp16 == request_fp16) {
+        } else if (!prepared.cancelled && enabled && preparation_performance == performance && preparation_fp16 == request_fp16
+            && preparation_lsfg4 == request_lsfg4) {
             LOG_ERROR("LSFG: {}", prepared.error);
             failed = true;
         }
         prepared = {};
     }
 
-    const uint32_t slot = shader_cache_slot(performance, request_fp16);
+    const uint32_t slot = shader_cache_slot(performance, request_fp16, request_lsfg4);
     if (shader_directory.empty() && !shader_cache[slot].directory.empty()) {
         shader_directory = shader_cache[slot].directory;
         prepared_fp16 = shader_cache[slot].used_fp16;
+        prepared_lsfg4 = shader_cache[slot].used_lsfg4;
     }
 
     // Pre-warm in the background whenever LSFG is prepared for this session, even if toggled off,
@@ -202,6 +208,7 @@ void FrameGeneration::update_shaders(bool performance, bool request_fp16, bool e
         performance ? "performance" : "quality", request_fp16 ? "fp16" : "fp32");
     preparation_performance = performance;
     preparation_fp16 = request_fp16;
+    preparation_lsfg4 = request_lsfg4;
     cancel_preparation.store(false, std::memory_order_release);
     preparation_done.store(false, std::memory_order_release);
     pthread_attr_t attributes;
@@ -251,6 +258,7 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
     desired.flowDenominator = flow_denominator(opts.flow_scale);
     desired.generatedFrames = SwitchLSFGScheduler::RequiredGeneratedCapacity(sched_cfg);
     desired.useFp16 = prepared_fp16;
+    desired.lsfg4 = prepared_lsfg4;
 
     const bool enabled = lsfg::is_enabled();
     const bool enabled_changed = enabled != was_enabled;
@@ -258,17 +266,20 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
     if (!enabled || enabled_changed || !lsfg::session_failed.load(std::memory_order_relaxed))
         failed = false;
 
-    const bool shader_opts_changed = (desired.performance != active_config.performance) || (req_fp16 != active_req_fp16);
+    const bool shader_opts_changed = (desired.performance != active_config.performance) || (req_fp16 != active_req_fp16)
+        || (opts.lsfg4 != active_req_lsfg4);
     const bool config_changed = shader_opts_changed
         || (desired.flowDenominator != active_config.flowDenominator)
         || (desired.generatedFrames != active_config.generatedFrames)
         || (generator && (display.width != width || display.height != height));
 
     if (shader_opts_changed) {
-        if (is_preparing && (preparation_performance != desired.performance || preparation_fp16 != req_fp16))
+        if (is_preparing
+            && (preparation_performance != desired.performance || preparation_fp16 != req_fp16 || preparation_lsfg4 != opts.lsfg4))
             cancel_preparation.store(true, std::memory_order_release);
         shader_directory.clear();
         prepared_fp16 = false;
+        prepared_lsfg4 = false;
         failed = false;
     }
     if (config_changed || enabled_changed)
@@ -276,9 +287,11 @@ Image *FrameGeneration::begin_frame(uint32_t width, uint32_t height) {
 
     active_config = desired;
     active_req_fp16 = req_fp16;
+    active_req_lsfg4 = opts.lsfg4;
 
-    update_shaders(desired.performance, req_fp16, enabled);
+    update_shaders(desired.performance, req_fp16, opts.lsfg4, enabled);
     active_config.useFp16 = prepared_fp16;
+    active_config.lsfg4 = prepared_lsfg4;
 
     update_display_rate(enabled && !failed, opts.output_120hz);
     const bool ui_preparing = enabled && shader_directory.empty() && is_preparing;
@@ -421,9 +434,11 @@ void FrameGeneration::cleanup() {
     for (auto &entry : shader_cache) {
         entry.directory.clear();
         entry.used_fp16 = false;
+        entry.used_lsfg4 = false;
     }
     shader_directory.clear();
     prepared_fp16 = false;
+    prepared_lsfg4 = false;
     was_enabled = false;
     failed = false;
     lsfg::set_runtime_status(false, false);

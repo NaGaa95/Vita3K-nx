@@ -68,6 +68,10 @@ if(SWITCH)
 		src/deko3d/mako_post.cpp
 		src/vulkan/lsfg.cpp
 	)
+	# Lossless Scaling 3.3's shaders and LSFG 4, for the Vulkan and the Deko3D frame generation
+	add_subdirectory("${CMAKE_SOURCE_DIR}/external/lsfg-shared" "${CMAKE_BINARY_DIR}/external/lsfg-shared")
+	target_include_directories(renderer PUBLIC "${CMAKE_SOURCE_DIR}/external/lsfg-shared/public")
+
 	set(LSFG_ROOT "${CMAKE_SOURCE_DIR}/external/lsfg-vk")
 	add_library(vita3k_switch_lsfg STATIC
 		"${LSFG_ROOT}/bridge/lsfg_bridge.cpp"
@@ -98,6 +102,7 @@ if(SWITCH)
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/gamma0.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/gamma1.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/generate.cpp"
+		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/lsfg4.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/mipmaps.cpp"
 	)
 	target_include_directories(vita3k_switch_lsfg PUBLIC
@@ -116,7 +121,7 @@ if(SWITCH)
 		# namespace once the Switch executable is merged by LTO.
 		vk=lsfg_internal_vk
 	)
-	target_link_libraries(vita3k_switch_lsfg PRIVATE vulkan)
+	target_link_libraries(vita3k_switch_lsfg PRIVATE lsfg-shared vulkan)
 	target_link_libraries(renderer PRIVATE vita3k_switch_lsfg)
 
 	# deko3d on the Switch, drako3d on the Switch 2 (cmake/switch_deko3d.cmake)
