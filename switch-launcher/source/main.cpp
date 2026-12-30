@@ -1179,6 +1179,7 @@ static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int
                     bool localizeChoices=false);
 static void beginScreenFx();
 static void firmwareSetupFlow();
+static void setupScreen();
 static void runUpdateScreen();
 static std::string launcherUpdateStatusText();
 static SDL_Texture *g_flag[4] = { nullptr, nullptr, nullptr, nullptr }; // [1]=US [2]=EU [3]=JP
@@ -4534,8 +4535,8 @@ static void homebrewModulesScreen(){
 
 static void libraryStorageScreen(){
   static int sel=0;
-  constexpr int rowCount=7;
-  static const char *labels[rowCount]={"File manager","Firmware setup","SMB network shares","Download covers","Compatibility database","Homebrew modules","Library filters"};
+  constexpr int rowCount=8;
+  static const char *labels[rowCount]={"File manager","PS Vita firmware","SMB network shares","Download covers","Compatibility database","Homebrew modules","Library filters","First steps"};
   // These ask the SD card, so only when the page opens and after something was done.
   bool firmware=false;
   int installedModules=0;
@@ -4548,7 +4549,7 @@ static void libraryStorageScreen(){
   refresh();
   const SettingsPage open;
   const auto row=[&](int index){
-    static const ui::Icon icons[rowCount]={ui::Icon::File,ui::Icon::System,ui::Icon::Network,ui::Icon::Image,ui::Icon::Check,ui::Icon::Wrench,ui::Icon::Grid};
+    static const ui::Icon icons[rowCount]={ui::Icon::File,ui::Icon::System,ui::Icon::Network,ui::Icon::Image,ui::Icon::Check,ui::Icon::Wrench,ui::Icon::Grid,ui::Icon::Star};
     ui::Row item;
     item.label=tr(labels[index]);
     item.icon=icons[index];
@@ -4583,7 +4584,8 @@ static void libraryStorageScreen(){
     else if(sel==3)downloadAllCovers();
     else if(sel==4)downloadCompatibilityDatabase();
     else if(sel==5)homebrewModulesScreen();
-    else libraryFilterMenu(list.RowRect(sel));
+    else if(sel==6)libraryFilterMenu(list.RowRect(sel));
+    else setupScreen();
   };
   for(;;){
     if(!beginUiFrame()||railLeaving())return;
@@ -4598,12 +4600,13 @@ static void libraryStorageScreen(){
       } else if(input.kind==RowInput::Button&&input.value==BTN_X){
         static const char *descriptions[rowCount]={
           "Browse every file and folder on SD, USB, and SMB. Copy, move, rename, pin folders, and install Vita PKGs, licenses, or PUP firmware from a selected file's Actions menu.",
-          "Download official Vita firmware, inspect staged PUP files, or start the Vita3K firmware installer.",
+          "Downloads and installs the official PS Vita firmware, or installs it from your own PUP files.",
           "Add, edit, connect, disconnect, and remove reusable SMB network locations for the file manager.",
           "Downloads missing covers and background artwork from SteamGridDB. Existing local artwork is preserved.",
           "Downloads the Vita3K compatibility database, which colours a small dot on each cover with that game's reported playability. The emulator reads the same file.",
           "Installs the optional modules some titles and homebrew ports expect to already be present: the SceShaccCg shader compiler, and the kubridge and FdFix plugins. Each is fetched from its own latest GitHub release.",
-          "Search the library or open a collection. Favorites and recently played games have their own library tabs."};
+          "Search the library or open a collection. Favorites and recently played games have their own library tabs.",
+          "What a new installation needs: the firmware, games, and optional downloads."};
         showHelpCard("Library & storage",labels[sel],"Storage category",descriptions[sel],nullptr,"Launcher tools");
       }
     }
@@ -6275,30 +6278,55 @@ static void renderGrid(int selection){
 
 // The firmware's files: downloaded, or copied from elsewhere. The emulator installs them.
 static void firmwareSetupFlow() {
-  bool installed = firmware_is_installed();
-  int sel = 0;
-  static const char *labels[3]={"Download & install firmware  (~350 MB)","Open file manager for PUP files","Install staged PUP files"};
-  static const ui::Icon icons[3]={ui::Icon::Download,ui::Icon::File,ui::Icon::Check};
+  enum Item { State, Copied, Download, Browse };
+  std::vector<Item> items;
+  std::vector<std::string> missing;
+  bool installed=false;
+  const auto look=[&]{
+    installed=firmware_is_installed();
+    firmware_local_files_present(&missing);
+    items={State};
+    if(missing.size()<std::size(FIRMWARE_PUP_NAMES)) items.push_back(Copied);
+    items.insert(items.end(),{Download,Browse});
+  };
+  look();
+  int sel=1;
   const SettingsPage open;
   const auto row=[&](int index){
     ui::Row item;
-    item.label=tr(labels[index]);
-    item.icon=icons[index];
+    switch(items[index]){
+      case State:
+        item.label=tr("PS Vita firmware");
+        item.value=tr(installed?"Installed":"Not installed");
+        item.valueColor=installed?ui::GOOD:ui::WARNING;
+        break;
+      case Copied:
+        item.label=tr("Install the copied files");
+        item.icon=ui::Icon::Check;
+        item.value=std::to_string(std::size(FIRMWARE_PUP_NAMES)-missing.size())+" / "+std::to_string(std::size(FIRMWARE_PUP_NAMES));
+        break;
+      case Download:
+        item.label=tr("Download and install");
+        item.icon=ui::Icon::Network;
+        item.value="350 MB";
+        break;
+      case Browse:
+        item.label=tr("Install from a file");
+        item.icon=ui::Icon::Folder;
+        item.kind=ui::Row::Opens;
+        break;
+    }
     return item;
   };
   ui::List list;
   const PageScope page([&]{
-    SDL_FRect panel=drawPageFrame(uiText("Firmware setup"));
-    const SDL_FRect status{panel.x,panel.y,panel.w,g_launcherPortrait?188.f:140.f};
-    ui::Round(status,22,ui::TILE);
-    ui::Symbol(installed?ui::Icon::Check:ui::Icon::Info,status.x+52,status.y+48,50,installed?ui::GREEN:ui::ORANGE);
-    const float x=status.x+100,width=status.w-128;
-    ui::Line({x,status.y+20,width,36},uiText("Firmware:")+" "+uiText(installed?"Installed":"Not installed"),25,installed?ui::GREEN:ui::ORANGE,-1,false,true);
-    ui::Wrapped(x,status.y+66,width,tr("The PS Vita firmware provides system fonts, video playback and the on-screen dialogs games rely on."),18,4,ui::SOFT);
-    panel.y+=status.h+18;
-    panel.h-=status.h+18;
-    list.Layout(panel,3,{},g_rail!=nullptr);
+    const SDL_FRect panel=drawPageFrame(uiText("PS Vita firmware"));
+    list.Layout({panel.x,panel.y,panel.w,panel.h-150},(int)items.size(),{{0,""},{1,""}});
     drawRows(list,sel,row);
+    const SDL_FRect &rows=list.PanelRect();
+    ui::Wrapped(rows.x+30,rows.y+rows.h+18,rows.w-60,
+      tr("Games need the PS Vita's system software for fonts, videos and system dialogs. The launcher downloads its three files from Sony's update server, or installs your own PUP files from the SD card, a USB drive or the network."),
+      18,5,ui::SOFT);
   });
   beginScreenFx();
 
@@ -6337,12 +6365,12 @@ static void firmwareSetupFlow() {
   };
   auto doImport = [&]() -> bool {
     const bool ready=runFileManager();
-    installed=firmware_is_installed();
+    look();
+    sel=std::min(sel,(int)items.size()-1);
     beginScreenFx();
     return ready;
   };
   auto doLocal = [&]() -> bool {
-    std::vector<std::string> missing;
     if(firmware_local_files_present(&missing)) return requestInstall({});
     std::vector<std::string> lines = {
       uiText("Copy the PS Vita firmware PUP files into:"),
@@ -6359,10 +6387,10 @@ static void firmwareSetupFlow() {
     SDL_Event e;
     navRepeat();
     while (pollUiEvent(e)) {
-      const RowInput input=rowInput(e,list,3,sel,row);
+      const RowInput input=rowInput(e,list,(int)items.size(),sel,row);
       if(input.kind==RowInput::Back) return;
-      if(input.kind!=RowInput::Choose) continue;
-      if(sel==0?doDownload():sel==1?doImport():doLocal()) return;
+      if(input.kind!=RowInput::Choose||items[sel]==State) continue;
+      if(items[sel]==Download?doDownload():items[sel]==Browse?doImport():doLocal()) return;
       if(railLeaving()) return;
     }
     g_page();
@@ -6371,6 +6399,86 @@ static void firmwareSetupFlow() {
     presentUi();
     waitForNextFrame();
   }
+}
+
+static constexpr char SETUP_DONE_KEY[]="Wrapper/SetupDone";
+
+// What a new installation needs. It opens at every start until it was closed once, and stays in Library & storage.
+static void setupScreen(){
+  enum Step { Firmware, Games, Compatibility, Modules, Library };
+  const int count=g_rail?Library:Library+1;
+  bool firmware=false;
+  int modules=0;
+  const auto look=[&]{
+    firmware=firmware_is_installed();
+    modules_refresh();
+    modules=0;
+    for(int index=0;index<modules_count();index++) if(modules_installed(index)) modules++;
+  };
+  look();
+  const auto step=[](ui::Icon icon,const char *label,const char *detail,const std::string &value={},SDL_Color color=ui::SOFT){
+    ui::Row item;
+    item.kind=ui::Row::Opens;
+    item.icon=icon;
+    item.label=tr(label);
+    item.detail=tr(detail);
+    item.value=value;
+    item.valueColor=color;
+    return item;
+  };
+  const auto row=[&](int index){
+    switch(index){
+      case Firmware:
+        return step(ui::Icon::System,"PS Vita firmware","Fonts, videos and system dialogs for your games. From Sony, as a download or as files.",
+                    tr(firmware?"Installed":"Needed"),firmware?ui::GOOD:ui::WARNING);
+      case Games:
+        return step(ui::Icon::Download,"Install games","Packages (.pkg), archives (.vpk, .zip, .7z) and folders, from the SD card, USB or the network.",
+                    g_games.empty()?tr("Optional"):std::to_string(g_games.size()),g_games.empty()?ui::SOFT:ui::GOOD);
+      case Compatibility:
+        return step(ui::Icon::Check,"Compatibility database","Shows in the library how well each game runs.",
+                    tr(compatdb_loaded()?"Done":"Optional"),compatdb_loaded()?ui::GOOD:ui::SOFT);
+      case Modules:
+        return step(ui::Icon::Wrench,"Homebrew modules","The shader compiler and plugins that some homebrew needs.",
+                    modules?std::to_string(modules)+" / "+std::to_string(modules_count()):tr("Optional"),modules==modules_count()?ui::GOOD:ui::SOFT);
+      default:
+        return step(ui::Icon::Play,"Go to the library","This page stays in Settings > Library & storage.");
+    }
+  };
+  int sel=!firmware?Firmware:g_games.empty()?Games:count-1;
+  const SettingsPage open;
+  ui::List list;
+  const PageScope page([&]{
+    list.Layout(drawPageFrame(uiText("First steps")),count,count>Library?std::vector<ui::List::Group>{{0,""},{Library,""}}:std::vector<ui::List::Group>{},
+                g_rail!=nullptr,false,74);
+    drawRows(list,sel,row);
+  });
+  beginScreenFx();
+  for(bool finished=false;!finished;){
+    if(!beginUiFrame()||railLeaving()) return;
+    SDL_Event event;
+    navRepeat();
+    while(!finished&&pollUiEvent(event)){
+      const RowInput input=rowInput(event,list,count,sel,row);
+      if(input.kind==RowInput::Back||(input.kind==RowInput::Choose&&sel==Library)){ finished=true; continue; }
+      if(input.kind!=RowInput::Choose) continue;
+      switch(sel){
+        case Firmware: firmwareSetupFlow(); break;
+        case Games: runFileManager(); break;
+        case Compatibility: downloadCompatibilityDatabase(); break;
+        case Modules: homebrewModulesScreen(); break;
+      }
+      // (the emulator's installer comes back to this page)
+      if(g_pendingInstall||railLeaving()) return;
+      look();
+    }
+    g_page();
+    drawPageHints({{"A",sel==Library?"Continue":"Open"},{"B",g_rail?"Back":"Continue"}});
+    drawFadeIn();
+    presentUi();
+    waitForNextFrame();
+  }
+  storeSet(g_global,SETUP_DONE_KEY,"true");
+  storeSave(g_global,LAUNCHER_INI);
 }
 
 // The emulator is copied from romfs to the SD card, where it can be started: at the first start after an update.
@@ -6866,16 +6974,11 @@ int main(int argc, char **argv){
   }
 #endif
 
-  // Once
-  if(!launch && !firmware_is_installed() && strcmp(storeGet(g_global,"Wrapper/FwPromptShown","0"),"1")!=0){
-    storeSet(g_global,"Wrapper/FwPromptShown","1"); storeSave(g_global,LAUNCHER_INI);
-    if(confirmBoxStatic("PS Vita firmware not installed", {
-          "Vita games need the PS Vita firmware for fonts, videos and system dialogs.",
-          "",
-          "Set it up now? About 350 MB are downloaded." })){
-      firmwareSetupFlow();
-      if(g_pendingInstall) running=false;
-    }
+  if(!firstRun&&!storeHas(g_global,SETUP_DONE_KEY)&&firmware_is_installed()) storeSet(g_global,SETUP_DONE_KEY,"true");
+  if(!launch&&strcmp(storeGet(g_global,SETUP_DONE_KEY,"false"),"true")){
+    setupScreen();
+    if(g_pendingInstall) running=false;
+    else if(std::exchange(g_rescanAfterSettings,false)) startGameScan();
   }
 
   auto selectGame=[&](Game &game){
