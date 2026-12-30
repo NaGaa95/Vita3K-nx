@@ -21,7 +21,7 @@ struct EmuEnvState;
 
 // On-device installer for the Switch build. Scans "sdmc:/switch/vita3k/install/"
 // and installs any firmware (.pup), licenses (work.bin / .rif), packages (.pkg)
-// and homebrew archives (.vpk) it finds, then returns. Renders progress on the
-// libnx text console (the caller must not hold the Vulkan window). This exists
+// and homebrew archives (.vpk) it finds, then returns. Shows its progress
+// (installer_ui.h), for which nothing else may use the window. This exists
 // because the Switch build has no Qt/Compose GUI to drive install_pup/install_pkg.
 void run_switch_installer(EmuEnvState &emuenv);

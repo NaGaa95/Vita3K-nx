@@ -145,6 +145,7 @@ elseif(SWITCH)
 		switch/switch_state.cpp
 		switch/switch_bootstrap.cpp
 		switch/switch_installer.cpp
+		switch/installer_ui.cpp
 		switch/seven_zip.cpp
 		switch/switch_ime.cpp
 		switch/switch_pthread_tls.cpp
@@ -154,7 +155,7 @@ elseif(SWITCH)
 		performance.cpp
 	)
 	target_include_directories(vita3k PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-	target_link_libraries(vita3k PRIVATE SDL3::SDL3 pugixml::pugixml crypto vita3k_7zip)
+	target_link_libraries(vita3k PRIVATE SDL3::SDL3 pugixml::pugixml crypto stb vita3k_7zip)
 	# libnx exposes only twelve process-wide pthread TLS keys. Vita3K's static
 	# dependencies (libgcc/libstdc++, SDL, OpenSSL and Mesa's Rust runtime) need
 	# more than that, and libstdc++'s __cxa_thread_atexit path does not handle an
@@ -225,6 +226,8 @@ if(SWITCH)
 		COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/vita3k/shaders-builtin" "${VITA3K_SWITCH_ROMFS}/shaders-builtin"
 		# The overlay dialogs load their button glyphs from romfs:/icons at runtime.
 		COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/vita3k/icons" "${VITA3K_SWITCH_ROMFS}/icons"
+		# The installer shows it.
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/switch-launcher/romfs/logo.png" "${VITA3K_SWITCH_ROMFS}/logo.png"
 		COMMENT "Staging Switch romfs (data + builtin shaders + icons)")
 
 	nx_generate_nacp(
