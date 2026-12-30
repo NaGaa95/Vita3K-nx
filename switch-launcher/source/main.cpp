@@ -2485,10 +2485,10 @@ static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
 #endif
 }
 
-// The settings of a game don't have these: they are for all of them.
+// The settings of a game don't have this one: it is for all of them.
 static bool isGlobalOption([[maybe_unused]] const Opt &option) {
 #ifdef __SWITCH2__
-  return isCpuBoostOption(option)||(option.key&&!strcmp(option.key,GAMESHARE_PLAYER_KEY));
+  return option.key&&!strcmp(option.key,GAMESHARE_PLAYER_KEY);
 #else
   return false;
 #endif
@@ -7057,7 +7057,9 @@ libraryLoop:
   std::string args=std::string(EMU_NRO)+(g_pendingInstall?" --install":" -r "+launchKey);
 #ifdef __SWITCH2__
   if(!g_pendingInstall){
-    if(!strcmp(storeGet(g_global,CPU_BOOST_KEY,"false"),"true")) args+=" --cpu-boost";
+    Store perGame;
+    storeLoad(perGame,(std::string(GAMECFG_DIR)+"/"+launchKey+".ini").c_str());
+    if(!strcmp(storeGet(perGame,CPU_BOOST_KEY,storeGet(g_global,CPU_BOOST_KEY,"false")),"true")) args+=" --cpu-boost";
     if(g_gameShareRequested){
       args+=" --gameshare";
       if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
