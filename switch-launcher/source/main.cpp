@@ -361,11 +361,7 @@ static const Choice C_backend[]  = { {DEKO3D_NAME,"Deko3D"}, {"Vulkan (NVK)","Vu
                                      {"Zink (OpenGL on NVK)","Zink"}
 };
 // The core has the same default (config.h)
-#ifdef __SWITCH2__
-#define DEFAULT_BACKEND "Vulkan"
-#else
 #define DEFAULT_BACKEND "Deko3D"
-#endif
 static const Choice C_resmult[]  = {
   {"0.5x","0.5"},   {"0.75x","0.75"}, {"1.0x","1.0"},   {"1.25x","1.25"},
   {"1.5x","1.5"},   {"1.75x","1.75"}, {"2.0x","2.0"},   {"2.25x","2.25"},
