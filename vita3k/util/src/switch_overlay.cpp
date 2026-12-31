@@ -433,4 +433,19 @@ void frame(uint32_t width, uint32_t height, uint8_t api, uint32_t count) {
     }
 }
 } // namespace switch_overlay
+#elif defined(__SWITCH2__)
+#include <nx2_fps.h>
+
+namespace switch_overlay {
+void start() {}
+
+void stop() {
+    nx2FpsStop();
+}
+
+void frame(uint32_t width, uint32_t height, uint8_t, uint32_t count) {
+    nx2FpsSetResolution(width, height, width, height);
+    nx2FpsFrame(count);
+}
+} // namespace switch_overlay
 #endif

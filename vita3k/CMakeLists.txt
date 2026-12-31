@@ -176,7 +176,8 @@ elseif(SWITCH)
 		# nx2_platform.c and the link wraps it needs (see nx2_platform.h); libounce's
 		# exit calls Mesa's __nx_gpu_exit only when it is linked in.
 		target_sources(vita3k PRIVATE switch/nx2/nx2_platform.c switch/nx2/nx2_platform.h
-			switch/nx2/nx2_gameshare.c switch/nx2/nx2_gameshare.h)
+			switch/nx2/nx2_gameshare.c switch/nx2/nx2_gameshare.h
+			switch/nx2/nx2_fps.c switch/nx2/nx2_fps.h)
 		target_link_options(vita3k PRIVATE
 			-Wl,--wrap=hidInitializeKeyboard
 			-Wl,--wrap=hidInitializeMouse

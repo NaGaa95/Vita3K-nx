@@ -345,7 +345,7 @@ struct State {
     PerformanceOverlayState perf_overlay;
     // The frames frame generation (LSFG) has shown, for the performance overlay
     std::atomic<uint64_t> generated_frames{ 0 };
-    // Delta of generated frames presented since the last SaltyNX report (Switch 1)
+    // Delta of generated frames presented since the last report to overlays
     mutable std::atomic<uint32_t> saltynx_generated_frames{ 0 };
     // Set by the render loop before render_frame/swap_window so Vulkan LSFG distinguishes new game frames
     bool last_present_is_new_frame = false;
