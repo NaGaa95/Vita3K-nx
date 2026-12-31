@@ -2068,8 +2068,7 @@ private:
 
 // Per-game boot + event loop. Mirrors main_android.cpp's SDL_main body without
 // the JNI/IME plumbing.
-SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
-    [[maybe_unused]] bool keep_cpu_boost) {
+SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
     SwitchRunResult result{};
     result.title_id = title_id;
     // After the last consoleExit, which resets the stderr device libnx owns.
@@ -2096,12 +2095,6 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 
     do {
         relaunch_requested = false;
-#ifdef __SWITCH2__
-        std::optional<SwitchCpuBoost> game_boost;
-        if (keep_cpu_boost)
-            game_boost.emplace("gameplay");
-        const auto boost_active = [&] { return game_boost && game_boost->is_active(); };
-#endif
         SwitchFrameHost frame_host(nwindow);
         std::optional<AppLaunchRequest> pending_launch_request;
 
@@ -2413,10 +2406,8 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                         *emuenv, *session_controller, touch_tracker, quick_menu_selection,
                         virtual_mouse.menu_mode());
 #ifdef __SWITCH2__
-                    if (quick_menu_overlay) {
-                        quick_menu_overlay->set_switch_menu_cpu_boost(boost_active());
+                    if (quick_menu_overlay)
                         quick_menu_overlay->set_switch_menu_gameshare(nx2GameShareActive(), nx2GameShareSwapRoles());
-                    }
 #endif
                     quick_menu_open = static_cast<bool>(quick_menu_overlay);
                 }
@@ -2587,14 +2578,6 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                                     virtual_mouse.menu_mode());
                             break;
 #ifdef __SWITCH2__
-                        case QUICK_MENU_CPU_BOOST:
-                            if (boost_active())
-                                game_boost.reset();
-                            else
-                                game_boost.emplace("gameplay");
-                            if (quick_menu_overlay)
-                                quick_menu_overlay->set_switch_menu_cpu_boost(boost_active());
-                            break;
                         case QUICK_MENU_GAMESHARE:
                             // The other console plays with this one (Shared) or alone (Guest only)
                             if (!nx2GameShareActive())
@@ -2800,15 +2783,12 @@ int main(int argc, char *argv[]) {
     // memory pool, no Vulkan, no threads) so nothing heavyweight survives the
     // envSetNextLoad chainload back to the launcher.
     bool install_mode = false;
-    bool keep_cpu_boost = false;
     std::string return_path;
     for (int i = 1; i < argc; i++) {
         const std::string argument = argv[i];
         if (argument == "--install") {
             install_mode = true;
 #ifdef __SWITCH2__
-        } else if (argument == "--cpu-boost") {
-            keep_cpu_boost = true;
         } else if (argument == "--gameshare") {
             // Minus on the game in the launcher: it starts with a GameShare session
             nx2GameShareConfigure(true, nx2GameShareSwapRoles());
@@ -2927,7 +2907,7 @@ int main(int argc, char *argv[]) {
     SwitchRunResult run_result{};
     if (!title_id.empty()) {
         NWindow *nwindow = nwindowGetDefault();
-        run_result = run_game(title_id, nwindow, keep_cpu_boost);
+        run_result = run_game(title_id, nwindow);
         exit_code = run_result.exit_code;
     }
 

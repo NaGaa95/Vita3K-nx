@@ -474,16 +474,12 @@ static const Opt S_framegen[] = {
 };
 
 #ifdef __SWITCH2__
-static constexpr char CPU_BOOST_KEY[]="switch-keep-cpu-boost";
 // GameShare (Minus on a game): the other console plays with this one, or alone. The core gets it as an
 // argument, not through config.yml.
 static constexpr char GAMESHARE_PLAYER_KEY[]="switch-gameshare-player";
 #endif
 
 static const Opt S_emulation[] = {
-#ifdef __SWITCH2__
-  O_CHOICE("CPU Boost", CPU_BOOST_KEY, C_bool, "false"),
-#endif
   O_CHOICE("Modules mode",      "modules-mode",  C_modules, "0"),
   O_MULTIG("Manual module list", "lle-modules",  "", "modules-mode", "0"),
   O_CHOICE("CPU optimisations", "cpu-opt",       C_bool,    "true"),
@@ -623,7 +619,7 @@ static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
       const Opt &o = g_screens[s].opts[i];
       if (!o.key || o.type == OT_STATUS) continue;
 #ifdef __SWITCH2__
-      if (strcmp(o.key,CPU_BOOST_KEY)==0 || strcmp(o.key,GAMESHARE_PLAYER_KEY)==0) continue;
+      if (strcmp(o.key,GAMESHARE_PLAYER_KEY)==0) continue;
 #endif
       const char *v = nullptr;
       for (auto &e : perGame.kv)  if (e.k == o.key) { v = e.v.c_str(); break; }
@@ -2474,14 +2470,6 @@ static bool promptText(const char *header, const char *initial, char *out, size_
   return promptTextAdvanced(header,initial,out,outSize,false,false);
 }
 
-static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
-#ifdef __SWITCH2__
-  return option.key&&!strcmp(option.key,CPU_BOOST_KEY);
-#else
-  return false;
-#endif
-}
-
 // The settings of a game don't have this one: it is for all of them.
 static bool isGlobalOption([[maybe_unused]] const Opt &option) {
 #ifdef __SWITCH2__
@@ -2629,11 +2617,6 @@ static ui::Row optionRow(const Opt &option){
   if(isSwitchOption(option)){
     row.kind=ui::Row::Toggle;
     row.on=!strcmp(option.ch[choiceIdx(option)].label,"On");
-    if(isCpuBoostOption(option)){
-      row.kind=ui::Row::Card;
-      row.value=tr(row.on?"On":"Off");
-      row.detail=tr("Higher CPU clock, lower GPU clock");
-    }
     return row;
   }
   char value[256]; optValue(option,value,sizeof(value));
@@ -2658,7 +2641,6 @@ static std::vector<FootItem> optionHints(const Opt &option){
 struct SettingHelpEntry { const char *key; const char *kind; const char *text; };
 static const SettingHelpEntry SETTING_HELP[] = {
 #ifdef __SWITCH2__
-  {CPU_BOOST_KEY, "Console clocks", "Keeps CPU boost active throughout the game. It raises the CPU clock and lowers the GPU clock. The quick menu can change it for the current session."},
   {GAMESHARE_PLAYER_KEY, "GameShare", "Press Minus on a game to play it with another Nintendo Switch or Switch 2 console. Shared lets both consoles drive the Vita; the other console's touch screen also reaches the front touch, and its gyro the motion. Guest only gives the controls to the other console alone, this console keeping the quick menu. The quick menu of either console can change it during play."},
 #endif
   {"modules-mode","Compatibility","Controls whether Vita system modules are loaded automatically or from a manual list. Automatic is recommended for most games."},
@@ -3320,8 +3302,7 @@ static void runSettings(int scr,const char *ctx) {
   ui::List list;
   const auto row=[&](int index){ return optionRow(options[index]); };
   const PageScope page([&]{
-    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr,
-                !options.empty()&&isCpuBoostOption(options[0]));
+    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr);
     drawRows(list,sel,row);
   });
   for(;;){
@@ -6445,7 +6426,7 @@ static void setupScreen(){
   ui::List list;
   const PageScope page([&]{
     list.Layout(drawPageFrame(uiText("First steps")),count,count>Library?std::vector<ui::List::Group>{{0,""},{Library,""}}:std::vector<ui::List::Group>{},
-                g_rail!=nullptr,false,74);
+                g_rail!=nullptr,74);
     drawRows(list,sel,row);
   });
   beginScreenFx();
@@ -7155,14 +7136,9 @@ libraryLoop:
   // With --return, the emulator starts this launcher again at its end.
   std::string args=std::string(EMU_NRO)+(g_pendingInstall?" --install":" -r "+launchKey);
 #ifdef __SWITCH2__
-  if(!g_pendingInstall){
-    Store perGame;
-    storeLoad(perGame,(std::string(GAMECFG_DIR)+"/"+launchKey+".ini").c_str());
-    if(!strcmp(storeGet(perGame,CPU_BOOST_KEY,storeGet(g_global,CPU_BOOST_KEY,"false")),"true")) args+=" --cpu-boost";
-    if(g_gameShareRequested){
-      args+=" --gameshare";
-      if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
-    }
+  if(!g_pendingInstall&&g_gameShareRequested){
+    args+=" --gameshare";
+    if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
   }
 #endif
   if(!g_forwarderSelfPath.empty()) args+=" --return \""+g_forwarderSelfPath+"\"";

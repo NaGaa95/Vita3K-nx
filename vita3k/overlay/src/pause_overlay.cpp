@@ -87,9 +87,6 @@ pause_overlay::pause_overlay() {
 
     constexpr std::array<const char *, k_menu_entries> menu_text = {
         "Resume Game",
-#ifdef __SWITCH2__
-        "CPU Boost",
-#endif
         "Frame generation",
         "Virtual mouse",
 #ifdef __SWITCH2__
@@ -115,7 +112,6 @@ pause_overlay::pause_overlay() {
     update_frame_generation(false, false);
     update_virtual_mouse(0);
 #ifdef __SWITCH2__
-    m_menu_slots[QUICK_MENU_CPU_BOOST].toggle = false;
     m_menu_slots[QUICK_MENU_GAMESHARE].name.fore_color = k_text_disabled;
 #endif
 
@@ -415,21 +411,6 @@ void pause_overlay::set_switch_menu_lsfg(bool available, bool enabled) {
     }
     overlay::refresh();
 }
-
-#ifdef __SWITCH2__
-void pause_overlay::set_switch_menu_cpu_boost(bool enabled) {
-    {
-        std::lock_guard lock(m_mutex);
-        auto &entry = m_menu_slots[QUICK_MENU_CPU_BOOST];
-        if (entry.toggle == enabled)
-            return;
-
-        entry.toggle = enabled;
-        layout();
-    }
-    overlay::refresh();
-}
-#endif
 
 #ifdef __SWITCH2__
 void pause_overlay::set_switch_menu_gameshare(bool active, bool guest_only) {

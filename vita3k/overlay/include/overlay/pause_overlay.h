@@ -32,9 +32,6 @@ namespace overlay {
 
 enum QuickMenuEntry {
     QUICK_MENU_RESUME,
-#ifdef __SWITCH2__
-    QUICK_MENU_CPU_BOOST,
-#endif
     QUICK_MENU_FRAME_GEN,
     QUICK_MENU_VIRTUAL_MOUSE,
 #ifdef __SWITCH2__
@@ -75,7 +72,6 @@ struct pause_overlay : public overlay {
     void set_switch_menu_selection(int selected);
     void set_switch_menu_lsfg(bool available, bool enabled);
 #ifdef __SWITCH2__
-    void set_switch_menu_cpu_boost(bool enabled);
     // GameShare: greyed out without a session; guest_only: the other console plays alone
     void set_switch_menu_gameshare(bool active, bool guest_only);
 #endif

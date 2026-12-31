@@ -146,9 +146,6 @@ public:
     ~SwitchCpuBoost();
     SwitchCpuBoost(const SwitchCpuBoost &) = delete;
     SwitchCpuBoost &operator=(const SwitchCpuBoost &) = delete;
-#ifdef __SWITCH2__
-    bool is_active() const { return m_held; }
-#endif
 
 private:
     bool m_held = false;

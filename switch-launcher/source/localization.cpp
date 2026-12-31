@@ -285,12 +285,6 @@ constexpr Entry ENTRIES[] = {
     {"Installation failed", "Échec de l'installation", "Installation fehlgeschlagen", "Error de instalación", "Installazione non riuscita", "Falha na instalação", "安装失败", "安裝失敗"},
     {"Try again", "Réessayer", "Erneut versuchen", "Reintentar", "Riprova", "Tentar novamente", "重试", "重試"},
     {"Install", "Installer", "Installieren", "Instalar", "Installa", "Instalar", "安装", "安裝"},
-#ifdef __SWITCH2__
-    {"CPU Boost", "Boost CPU", "CPU-Boost", "Aceleración de CPU", "Boost CPU", "Boost da CPU", "CPU 加速", "CPU 加速"},
-    {"Higher CPU clock, lower GPU clock", "Fréquence CPU plus élevée, fréquence GPU réduite", "Höherer CPU-Takt, niedrigerer GPU-Takt", "Mayor frecuencia de CPU, menor frecuencia de GPU", "Frequenza CPU più alta, frequenza GPU più bassa", "Frequência de CPU mais alta, frequência de GPU mais baixa", "提高 CPU 频率，降低 GPU 频率", "提高 CPU 頻率，降低 GPU 頻率"},
-    {"Console clocks", "Fréquences de la console", "Konsolentakt", "Frecuencias de la consola", "Frequenze della console", "Frequências da consola", "主机频率", "主機頻率"},
-    {"Keeps CPU boost active throughout the game. It raises the CPU clock and lowers the GPU clock. The quick menu can change it for the current session.", "Maintient le boost CPU actif pendant toute la partie. Il augmente la fréquence du CPU et réduit celle du GPU. Le menu rapide permet de le modifier pour la session en cours.", "Hält den CPU-Boost während des gesamten Spiels aktiv. Er erhöht den CPU-Takt und senkt den GPU-Takt. Im Schnellmenü lässt er sich für die laufende Sitzung ändern.", "Mantiene activa la aceleración de CPU durante toda la partida. Aumenta la frecuencia de CPU y reduce la de GPU. El menú rápido permite cambiarla para la sesión actual.", "Mantiene attivo il boost CPU per tutta la partita. Aumenta la frequenza della CPU e riduce quella della GPU. Il menu rapido consente di cambiarlo per la sessione corrente.", "Mantém o boost da CPU ativo durante todo o jogo. Aumenta a frequência da CPU e reduz a da GPU. O menu rápido permite alterá-lo para a sessão atual.", "在整个游戏期间保持 CPU 加速，提高 CPU 频率并降低 GPU 频率。可在快捷菜单中为当前游戏调整。", "在整個遊戲期間保持 CPU 加速，提高 CPU 頻率並降低 GPU 頻率。可在快捷選單中為目前遊戲調整。"},
-#endif
     {"Favorite", "Favori", "Favorit", "Favorito", "Preferito", "Favorito", "收藏", "收藏"},
     {"Off", "Désactivé", "Aus", "Desactivado", "Disattivato", "Desativado", "关闭", "關閉"},
     {"On", "Activé", "Ein", "Activado", "Attivato", "Ativado", "开启", "開啟"},
