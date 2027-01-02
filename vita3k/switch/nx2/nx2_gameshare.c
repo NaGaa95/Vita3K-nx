@@ -23,6 +23,8 @@ static GameShareHost s_host;
 static bool s_hostOpen = false;
 static NWindow s_guestWindow;
 static bool s_guestWindowOpen = false;
+static Vi2Layer* s_guestLayer;
+static u64 s_guestSlots; // every image slot of the window's layer
 static bool s_accountReady = false;
 
 // The guest's input
@@ -117,6 +119,13 @@ bool nx2GameShareActive(void) { return atomic_load(&s_active); }
 bool nx2GameShareSeparateActive(void) { return atomic_load(&s_active) && atomic_load(&s_separate); }
 void* nx2GameShareGuestWindow(void) { return nx2GameShareSeparateActive() ? &s_guestWindow : NULL; }
 
+bool nx2GameShareImageFree(int image_count)
+{
+	u64 slots = 0;
+	return s_guestWindowOpen && R_SUCCEEDED(vi2GetLayerAvailability(s_guestLayer, &slots)) &&
+		   __builtin_popcountll(s_guestSlots & ~slots) < image_count;
+}
+
 bool nx2GameShareGuestConnected(void)
 {
 	if (!nx2GameShareActive())
@@ -144,13 +153,18 @@ Nx2GameShareResult nx2GameShareBegin(const Nx2GameShareScreen* screen, char* err
 	const bool separate_screen = screen && screen->open;
 	if (separate_screen)
 	{
-		const Result rc = nwindowCreateForDisplay(&s_guestWindow, "player1");
+		Result rc = nwindowCreateForDisplay(&s_guestWindow, "player1");
+		s_guestWindowOpen = R_SUCCEEDED(rc);
+		if (R_SUCCEEDED(rc))
+			rc = nwindowGetVi2Layer(&s_guestWindow, &s_guestLayer);
+		if (R_SUCCEEDED(rc))
+			rc = vi2GetLayerAvailability(s_guestLayer, &s_guestSlots);
 		if (R_FAILED(rc))
 		{
 			nx2GameShareFail(error, error_size, "opening the guest's display", rc);
+			nx2GameShareCloseWindow();
 			return Nx2GameShare_Failed;
 		}
-		s_guestWindowOpen = true;
 		s_screen = *screen;
 		if (!s_screen.open(&s_guestWindow, NX2_GAMESHARE_GUEST_WIDTH, NX2_GAMESHARE_GUEST_HEIGHT, s_screen.user))
 		{
@@ -203,7 +217,10 @@ void nx2GameShareUpdate(void)
 	if (!nx2GameShareActive())
 		return;
 	mutexLock(&s_hostMutex);
-	const bool left = R_SUCCEEDED(gameshareHostUpdate(&s_host)) && gameshareHostGetGuestsLeft(&s_host);
+	// (a session that the system closed has no state to read, and no guest)
+	if (R_FAILED(gameshareHostUpdate(&s_host)))
+		s_host.guests_cur = 0;
+	const bool left = gameshareHostGetGuestsLeft(&s_host) != 0;
 	mutexUnlock(&s_hostMutex);
 	if (left)
 	{

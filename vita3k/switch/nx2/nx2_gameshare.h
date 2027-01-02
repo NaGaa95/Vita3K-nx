@@ -93,6 +93,10 @@ bool nx2GameShareSeparateActive(void);
 void* nx2GameShareGuestWindow(void);
 // A guest is connected now
 bool nx2GameShareGuestConnected(void);
+// The guest's display goes away when the guest leaves or the session closes, and then never gives an image back. Whether
+// it has given back the next of the renderer's image_count images: asked before the renderer acquires one, whose
+// release this console would otherwise wait for. The renderer presents it with calls that can fail.
+bool nx2GameShareImageFree(int image_count);
 
 // The guest's audio in a session with separate views: 48 kHz interleaved stereo s16 frames. What the guest's queue
 // has no room for is dropped. Cheap and ignored otherwise.

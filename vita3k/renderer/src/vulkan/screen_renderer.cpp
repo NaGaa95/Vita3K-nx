@@ -46,6 +46,7 @@
 #endif
 
 #ifdef __SWITCH2__
+#include <nx2_gameshare.h>
 #include <nx2_platform.h>
 #endif
 
@@ -809,7 +810,9 @@ void ScreenRenderer::destroy_guest_screen() {
 bool ScreenRenderer::record_guest_copy() {
     if (!guest_swapchain || !swapchain_copyable || swapchain_image_idx >= swapchain_images.size())
         return false;
-    // No image free (the guest's display shows them slower): this frame is not copied
+    // No image free (the guest's display shows them slower, or is gone): this frame is not copied
+    if (!nx2GameShareImageFree(static_cast<int>(guest_images.size())))
+        return false;
     uint32_t index = 0;
     const vk::Result acquired = state.device.acquireNextImageKHR(guest_swapchain, 0,
         guest_acquired[current_frame % guest_acquired.size()], vk::Fence(), &index);
