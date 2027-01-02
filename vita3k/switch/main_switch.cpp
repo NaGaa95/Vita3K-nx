@@ -676,6 +676,16 @@ struct SwitchTouchTracker {
     }
 };
 
+// A place on the screen (0 to 1) in the overlays' 960x544, which cover the game's picture
+static bool switch_touch_to_overlay(const EmuEnvState &emuenv, float x, float y, float &vx, float &vy) {
+    const auto &display = emuenv.display;
+    if (display.viewport_w <= 0.f || display.viewport_h <= 0.f)
+        return false;
+    vx = (x * display.viewport_drawable_w - display.viewport_x) / display.viewport_w * 960.f;
+    vy = (y * display.viewport_drawable_h - display.viewport_y) / display.viewport_h * 544.f;
+    return true;
+}
+
 static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, bool accept_input,
     VirtualMouseState &vmouse) {
     static bool inited = false;
@@ -695,6 +705,16 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
 
     uint32_t cur[8];
     int cur_n = 0;
+
+    // The first contact is also the one that the game's system windows (the save list, messages) get
+    bool tapped = false;
+    const auto tap_window = [&](float x, float y) {
+        float vx = 0.f, vy = 0.f;
+        if (std::exchange(tapped, true) || !switch_touch_to_overlay(emuenv, x, y, vx, vy))
+            return;
+        emuenv.ctrl.overlay_mouse.x.store(vx, std::memory_order_relaxed);
+        emuenv.ctrl.overlay_mouse.y.store(vy, std::memory_order_relaxed);
+    };
 
     const auto inject = [&emuenv](SDL_EventType type, uint32_t finger_id, float x, float y) {
         SDL_TouchFingerEvent f{};
@@ -718,6 +738,7 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
                 was_down = true;
                 break;
             }
+        tap_window(x, y);
         inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, fid, x, y);
         cur[cur_n++] = fid;
     }
@@ -726,6 +747,7 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
     // down/move/up bookkeeping below carries it without a special case.
     const bool pointer_down = vmouse.enabled && vmouse.pressed && accept_input;
     if (pointer_down && cur_n < 8) {
+        tap_window(vmouse.x, vmouse.y);
         inject(vmouse.was_pressed ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN,
             VirtualMouseState::finger_id, vmouse.x, vmouse.y);
         cur[cur_n++] = VirtualMouseState::finger_id;
@@ -738,12 +760,15 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
         bool was_down = false;
         for (int j = 0; j < tracker.previous_count; j++)
             was_down |= tracker.previous[j] == GUEST_FINGER_ID;
-        inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, GUEST_FINGER_ID,
-            std::clamp(s_guest_input.touch_x / static_cast<float>(NX2_GAMESHARE_GUEST_WIDTH), 0.0f, 1.0f),
-            std::clamp(s_guest_input.touch_y / static_cast<float>(NX2_GAMESHARE_GUEST_HEIGHT), 0.0f, 1.0f));
+        const float x = std::clamp(s_guest_input.touch_x / static_cast<float>(NX2_GAMESHARE_GUEST_WIDTH), 0.0f, 1.0f);
+        const float y = std::clamp(s_guest_input.touch_y / static_cast<float>(NX2_GAMESHARE_GUEST_HEIGHT), 0.0f, 1.0f);
+        tap_window(x, y);
+        inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, GUEST_FINGER_ID, x, y);
         cur[cur_n++] = GUEST_FINGER_ID;
     }
 #endif
+
+    emuenv.ctrl.overlay_mouse.pressed.store(tapped, std::memory_order_relaxed);
 
     // Up for fingers that were down last frame but are gone now.
     for (int j = 0; j < tracker.previous_count; j++) {
