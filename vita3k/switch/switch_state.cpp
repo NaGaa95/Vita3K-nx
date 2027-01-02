@@ -62,10 +62,11 @@ Root &get_root_paths() {
 
 namespace {
 constexpr uint64_t PREEMPT_QUANTUM_NS = 2'000'000; // 2 ms, close to a Vita slice
-// A yield only reaches threads of equal or higher priority; a spin that outlasts
-// this many quanta gives its core up instead, which is the only way a lower
-// priority thread it may be waiting on ever runs.
-constexpr unsigned PREEMPT_RELEASE_AFTER = 24; // ~48 ms of unbroken translated code
+// A yield only reaches threads of equal or higher priority; every this many quanta
+// a long spin gives its core up instead, which is the only way a lower priority
+// thread it may be waiting on ever runs. All of them in the same quantum: two that
+// share a core would take turns on it otherwise.
+constexpr unsigned PREEMPT_RELEASE_EVERY = 8;
 std::thread preemption_thread;
 std::atomic<bool> preemption_running{ false };
 
@@ -74,18 +75,16 @@ void preemption_watchdog(EmuEnvState &emuenv) {
     // saturated, which is the only time it does anything.
     switch_pin_to_helper_core("preemption watchdog", 42);
 
-    struct Watched {
-        uint64_t ticks = 0;
-        unsigned quanta = 0;
-    };
-    std::unordered_map<SceUID, Watched> seen;
+    std::unordered_map<SceUID, uint64_t> seen_imports;
     std::vector<std::pair<SceUID, ThreadStateRef>> threads;
     uint64_t next_refresh = 0;
+    unsigned quantum = 0;
 
     while (preemption_running.load(std::memory_order_relaxed)) {
         svcSleepThread(PREEMPT_QUANTUM_NS);
         if (emuenv.kernel.is_threads_paused())
             continue;
+        const bool release_cores = ++quantum % PREEMPT_RELEASE_EVERY == 0;
 
         // The thread list changes far more slowly than the quantum, and the kernel
         // lock guards every create, lookup and exit.
@@ -101,24 +100,15 @@ void preemption_watchdog(EmuEnvState &emuenv) {
         for (const auto &[id, thread] : threads) {
             if (!thread || !thread->cpu)
                 continue;
-            Watched &watched = seen[id];
             // A thread parked in host code inside an import looks identical to a
             // spinning one, so only translated code qualifies. A thread the
             // kernel has asked to suspend looks identical too - status run, no
             // imports - until it reaches the boundary where it parks.
-            if (!thread->can_preempt()) {
-                watched.quanta = 0;
+            if (!thread->can_preempt())
                 continue;
-            }
-            const uint64_t ticks = thread->cpu->import_serial.load(std::memory_order_relaxed);
-            const bool stayed_in_jit = watched.ticks == ticks;
-            watched.ticks = ticks;
-            if (!stayed_in_jit) {
-                watched.quanta = 0;
-                continue;
-            }
-            watched.quanta++;
-            thread->cpu->preempt(watched.quanta >= PREEMPT_RELEASE_AFTER);
+            const uint64_t imports = thread->cpu->import_serial.load(std::memory_order_relaxed);
+            if (std::exchange(seen_imports[id], imports) == imports)
+                thread->cpu->preempt(release_cores);
         }
     }
 }

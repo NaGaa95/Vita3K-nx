@@ -48,6 +48,11 @@ class DynarmicCPU : public CPUState {
 #ifdef __SWITCH__
     // Set by the watchdog before it halts this core; read once the halt lands.
     std::atomic<bool> preempt_release_core{ false };
+    // This thread's CPU time when it last gave its core up, and since when it made no import
+    uint64_t preempt_slice_start = 0;
+    uint64_t preempt_spin_start = 0;
+    uint64_t preempt_import_serial = 0;
+    void give_core_up_if_used();
 
     // Guest wait-hint (WFE/YIELD) spin tracking, only written by the executor.
     uint32_t wait_hints = 0;

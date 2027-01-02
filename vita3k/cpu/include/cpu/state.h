@@ -79,8 +79,9 @@ struct CPUState {
 #ifdef __SWITCH__
     // Called by any thread
     // Forces the CPU out of translated code at the next block boundary, a no-op for a CPU that
-    // cannot be preempted. release_core asks the executor to sleep rather than yield, which is the
-    // only way a lower-priority thread ever gets to run on a strict-priority kernel.
+    // cannot be preempted. It gives its core up there if it has used it. release_core asks one that
+    // has for long to sleep rather than yield, which is the only way a lower-priority thread ever
+    // gets to run on a strict-priority kernel.
     virtual void preempt(bool release_core) {}
 #endif
 

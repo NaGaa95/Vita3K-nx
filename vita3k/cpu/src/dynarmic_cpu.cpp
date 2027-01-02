@@ -743,10 +743,40 @@ DynarmicCPU::~DynarmicCPU() {
 // guest spin-waiting on a plain load holds its core indefinitely and a sibling
 // of equal priority never runs. The watchdog halts such a thread here; the
 // return to the host yields, or sleeps, and hands the core over.
-constexpr int64_t PREEMPT_RELEASE_NS = 100'000;
+constexpr int64_t PREEMPT_RELEASE_NS = 1'000'000;
+// In the system counter's 19.2 MHz: most of the watchdog's 2 ms, and 24 times those
+constexpr uint64_t PREEMPT_SLICE_TICKS = 28'800;
+constexpr uint64_t PREEMPT_RELEASE_AFTER_TICKS = 921'600;
 void DynarmicCPU::preempt(const bool release_core) {
     preempt_release_core.store(release_core, std::memory_order_relaxed);
     jit->HaltExecution(HALT_PREEMPT);
+}
+
+// The watchdog only sees that a thread makes no imports, which is also true of one that waits for
+// the spinning thread's core. That one keeps the core when it gets it: giving it back at once left
+// it a few instructions per slice.
+void DynarmicCPU::give_core_up_if_used() {
+    // Horizon tells a thread's CPU time from 13.0.0 on. With the clock in its place every halted
+    // thread gives its core up.
+    const auto cpu_ticks = [] {
+        u64 ticks = 0;
+        return R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, threadGetCurHandle(), UINT64_MAX)) ? ticks : armGetSystemTick();
+    };
+    const uint64_t now = cpu_ticks();
+    if (const uint64_t serial = import_serial.load(std::memory_order_relaxed); serial != preempt_import_serial) {
+        preempt_import_serial = serial;
+        preempt_spin_start = now;
+    }
+    // A yield only offers the core to equal or higher priorities. When the thread this one is
+    // spinning on sits below it - a worker pool waiting on its own scheduler thread - nothing but
+    // giving the core up outright will ever let that thread run.
+    if (preempt_release_core.load(std::memory_order_relaxed) && now - preempt_spin_start >= PREEMPT_RELEASE_AFTER_TICKS)
+        svcSleepThread(PREEMPT_RELEASE_NS);
+    else if (now - preempt_slice_start >= PREEMPT_SLICE_TICKS)
+        svcSleepThread(0);
+    else
+        return;
+    preempt_slice_start = cpu_ticks();
 }
 #endif
 
@@ -766,13 +796,7 @@ GuestExit DynarmicCPU::run(RunMode mode) {
             // an import, a breakpoint - still has to be handled, so only yield when
             // preemption is all there was.
             if (reason == HALT_PREEMPT) {
-                // A yield only offers the core to equal or higher priorities. When
-                // the thread this one is spinning on sits below it - a worker pool
-                // waiting on its own scheduler thread - nothing but giving the core
-                // up outright will ever let that thread run.
-                svcSleepThread(preempt_release_core.load(std::memory_order_relaxed)
-                        ? PREEMPT_RELEASE_NS
-                        : 0);
+                give_core_up_if_used();
                 continue;
             }
             reason = reason & ~HALT_PREEMPT;
