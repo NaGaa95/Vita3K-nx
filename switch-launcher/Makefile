@@ -89,6 +89,8 @@ EMU_NRO_BUNDLED := $(CURDIR)/$(strip $(ROMFS))/emu/Vita3K-NX2.nro
 EMU_HASH_BUNDLED := $(CURDIR)/$(strip $(ROMFS))/emu/Vita3K-NX2.sha256
 ROMFS_LOGO_BUNDLED := $(CURDIR)/$(strip $(ROMFS))/logo.png
 else
+# The Switch core, staged into the RomFS when it is newer than the one there.
+SWITCH_EMU_NRO ?= $(TOPDIR)/../build-switch-unified/Vita3K.nro
 EMU_NRO_BUNDLED := $(CURDIR)/romfs/emu/Vita3K.nro
 EMU_HASH_BUNDLED := $(CURDIR)/romfs/emu/Vita3K.sha256
 endif
@@ -308,6 +310,12 @@ forwarder-assets:
 	@$(MAKE) --no-print-directory -C $(TOPDIR)/fwd
 
 prepare-romfs: $(EMU_HASH_BUNDLED)
+
+ifneq ($(wildcard $(SWITCH_EMU_NRO)),)
+$(EMU_NRO_BUNDLED): $(SWITCH_EMU_NRO)
+	@mkdir -p "$(dir $@)"
+	@cp -f "$<" "$@"
+endif
 endif
 
 $(EMU_HASH_BUNDLED): $(EMU_NRO_BUNDLED)
