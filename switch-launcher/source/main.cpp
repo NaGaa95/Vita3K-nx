@@ -95,6 +95,7 @@ static const char *INSTALL_ZRIF = "sdmc:/switch/vita3k/install_zrif.txt";     //
 // The release each build last installed: the two consoles' builds can share one SD card.
 #ifdef __SWITCH2__
 static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTagNX2";
+static const char *DRAKO3D_DEFAULT_KEY = "Wrapper/Drako3DDefault";
 #else
 static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTag";
 #endif
@@ -6967,6 +6968,9 @@ int main(int argc, char **argv){
     storeSet(g_global, "Wrapper/CheckUpdatesOnStartup", "true");
     storeSet(g_global, "Storage/SmbCount", "0");
     storeSet(g_global, "Browser/FavoriteCount", "0");
+#ifdef __SWITCH2__
+    storeSet(g_global, DRAKO3D_DEFAULT_KEY, "1");
+#endif
     commitAll();
     storeSave(g_global, LAUNCHER_INI);
   } else {
@@ -6975,6 +6979,13 @@ int main(int argc, char **argv){
       storeSet(g_global,"Wrapper/LauncherRotation",!strcmp(storeGet(g_global,"Wrapper/LauncherPortrait","false"),"true")?"1":"0");
       storeRemove(g_global,"Wrapper/LauncherPortrait");changed=true;
     }
+#ifdef __SWITCH2__
+    // Up to 1.5.3 the default was Vulkan, and was saved like a choice: Drako3D takes over once
+    if(!storeHas(g_global,DRAKO3D_DEFAULT_KEY)){
+      if(!strcmp(storeGet(g_global,"backend-renderer",""),"Vulkan")) storeSet(g_global,"backend-renderer","Deko3D");
+      storeSet(g_global,DRAKO3D_DEFAULT_KEY,"1");changed=true;
+    }
+#endif
     // The network share of the first versions
     if(!storeHas(g_global,"Storage/SmbCount")){
       const std::string server=trim(storeGet(g_global,"Wrapper/SmbServer",""));
