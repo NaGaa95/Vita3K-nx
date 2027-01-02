@@ -28,7 +28,8 @@ int main() {
     assert(clamped[0].x == 0 && clamped[0].y == 1087);
     assert(clamped[1].x == 1919 && clamped[1].y == 108);
     for (const char *invalid : { "a,front,1", "a,front,1,2,3", "a,back,1,2", "unknown,front,1,2",
-             "a,front,1x,2", "a,front,,2", "a,front,2147483648,2", "a,front,1,2x" })
+             "a,front,1x,2", "a,front,,2", "a,front,2147483648,2", "a,front,1,2x",
+             "a,front,1,2,", "a,front,1,2,sideways", "a,front,1,2,up,up" })
         assert(parse_bindings(invalid)[0].button == Button::None);
     auto bindings = parse_bindings("broken;;a,front,1919,1087;b,rear,0,889");
     assert(bindings[0].button == Button::None && bindings[1].button == Button::None);
@@ -103,5 +104,36 @@ int main() {
     sample(0);
     assert(reports.empty());
     assert(pressed_bindings(disabled, ~uint64_t{}, buttons).consumed == 0);
-    std::cout << "Touch mapping: parsing, button consumption, panel routing, contact lifetime and capacity passed\n";
+
+    // A swipe
+    bindings = parse_bindings("a,front,960,544,right;b,rear,960,200,up;x,front,100,100");
+    assert(bindings[0].swipe == Swipe::Right && bindings[1].swipe == Swipe::Up && bindings[2].swipe == Swipe::None);
+    assert(serialize(parse_bindings(serialize(bindings))) == serialize(bindings));
+    assert(serialize(bindings).starts_with("a,front,960,544,right;b,rear,960,200,up;x,front,100,100;"));
+    contacts = {};
+    sample(0);
+    sample(1);
+    assert(reports.size() == 1 && reports[0].binding.x == 960);
+    const uint8_t swipe_id = reports[0].id;
+    int last_x = 960;
+    for (int i = 1; i < swipe_samples; ++i) {
+        sample(0); // let go of: the finger still goes to the end
+        assert(reports.size() == 1 && reports[0].id == swipe_id);
+        assert(reports[0].binding.x > last_x && reports[0].binding.y == 544);
+        last_x = reports[0].binding.x;
+    }
+    assert(last_x == 960 + swipe_length);
+    sample(0);
+    assert(reports.empty());
+    for (int i = 0; i < swipe_samples; ++i)
+        sample(3);
+    assert(reports.size() == 2 && reports[1].binding.y == min_y(Panel::Rear));
+    sample(3); // held: no second swipe
+    assert(reports.empty());
+    sample(0);
+    sample(1);
+    sample(0);
+    sample(1); // pressed again during the swipe: a new one
+    assert(reports.size() == 1 && reports[0].binding.x == 960);
+    std::cout << "Touch mapping: parsing, button consumption, panel routing, contact lifetime, capacity and swipes passed\n";
 }

@@ -18,9 +18,17 @@ enum class Button : uint8_t {
 };
 enum class Panel : uint8_t { Front, Rear };
 enum class Mode { Off, RearPreset, Custom };
+// A press slides the finger from the point, once, instead of holding it there
+enum class Swipe : uint8_t { None, Right, Left, Up, Down, Count };
+constexpr int swipe_length = 480; // a quarter of the screen's width
+constexpr int swipe_samples = 10; // about a sixth of a second
 
 inline constexpr std::array<std::string_view, static_cast<size_t>(Button::Count)> button_names = {
     "none", "a", "b", "x", "y", "l", "r", "zl", "zr", "ls", "rs", "up", "down", "left", "right", "plus", "minus"
+};
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(Swipe::Count)> swipe_names = {
+    "none", "right", "left", "up", "down"
 };
 
 struct Binding {
@@ -28,11 +36,22 @@ struct Binding {
     Panel panel = Panel::Front;
     int x = 960;
     int y = 544;
+    Swipe swipe = Swipe::None;
 };
 using Bindings = std::array<Binding, slot_count>;
 
 constexpr int min_y(Panel panel) { return panel == Panel::Rear ? 108 : 0; }
 constexpr int max_y(Panel panel) { return panel == Panel::Rear ? 889 : 1087; }
+
+// Where the finger of a swipe is at a sample, from 0 (the point) to swipe_samples - 1 (its end)
+inline Binding swiped(Binding binding, int sample) {
+    const int moved = swipe_length * sample / (swipe_samples - 1);
+    const int dx = binding.swipe == Swipe::Right ? moved : binding.swipe == Swipe::Left ? -moved : 0;
+    const int dy = binding.swipe == Swipe::Down ? moved : binding.swipe == Swipe::Up ? -moved : 0;
+    binding.x = std::clamp(binding.x + dx, 0, max_x);
+    binding.y = std::clamp(binding.y + dy, min_y(binding.panel), max_y(binding.panel));
+    return binding;
+}
 
 inline Mode parse_mode(std::string_view text) {
     if (text == "custom")
@@ -65,20 +84,21 @@ inline Bindings parse_bindings(std::string_view text, bool swap_shoulders = fals
         const size_t end = text.find(';');
         std::string_view entry = text.substr(0, end);
         text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
-        std::array<std::string_view, 4> fields{};
-        bool valid = true;
-        for (size_t i = 0; i < fields.size(); ++i) {
+        // The fifth field is there for a swipe only
+        std::array<std::string_view, 5> fields{};
+        size_t count = 0;
+        for (bool more = true; more && count <= fields.size(); ++count) {
             const size_t comma = entry.find(',');
-            if ((i + 1 < fields.size() && comma == std::string_view::npos)
-                || (i + 1 == fields.size() && comma != std::string_view::npos)) {
-                valid = false;
-                break;
-            }
-            fields[i] = entry.substr(0, comma);
-            if (comma != std::string_view::npos)
+            more = comma != std::string_view::npos;
+            if (count < fields.size())
+                fields[count] = entry.substr(0, comma);
+            if (more)
                 entry.remove_prefix(comma + 1);
         }
-        if (!valid || (fields[1] != "front" && fields[1] != "rear"))
+        if (count < 4 || count > fields.size() || (fields[1] != "front" && fields[1] != "rear"))
+            continue;
+        const auto swipe = count == 4 ? swipe_names.begin() : std::find(swipe_names.begin(), swipe_names.end(), fields[4]);
+        if (swipe == swipe_names.end())
             continue;
         const auto button = std::find(button_names.begin(), button_names.end(), fields[0]);
         int x = 0, y = 0;
@@ -86,7 +106,8 @@ inline Bindings parse_bindings(std::string_view text, bool swap_shoulders = fals
             continue;
         const Panel panel = fields[1] == "rear" ? Panel::Rear : Panel::Front;
         bindings[slot] = { static_cast<Button>(button - button_names.begin()), panel,
-            std::clamp(x, 0, max_x), std::clamp(y, min_y(panel), max_y(panel)) };
+            std::clamp(x, 0, max_x), std::clamp(y, min_y(panel), max_y(panel)),
+            static_cast<Swipe>(swipe - swipe_names.begin()) };
     }
     return bindings;
 }
@@ -100,6 +121,8 @@ inline std::string serialize(const Bindings &bindings) {
         text += binding.panel == Panel::Rear ? ",rear," : ",front,";
         text += std::to_string(std::clamp(binding.x, 0, max_x)) + ',';
         text += std::to_string(std::clamp(binding.y, min_y(binding.panel), max_y(binding.panel)));
+        if (binding.swipe != Swipe::None)
+            text += ',' + std::string(swipe_names[static_cast<size_t>(binding.swipe)]);
     }
     return text;
 }
@@ -166,6 +189,8 @@ inline Presses<Mask> pressed_bindings(const Bindings &bindings, Mask held,
 
 class Contacts {
     std::array<int, slot_count> ids = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    std::array<int, slot_count> swipe_left{}; // samples that a swipe still has
+    uint8_t pressed_before = 0;
     int next_id = 64;
 
 public:
@@ -173,8 +198,15 @@ public:
     void update(const Bindings &bindings, uint8_t pressed, uint8_t sampled_panels, Emit emit) {
         for (size_t i = 0; i < bindings.size(); ++i) {
             const Binding &binding = bindings[i];
-            if (!(pressed & (1u << i)) || binding.button == Button::None ||
-                !(sampled_panels & (1u << static_cast<unsigned>(binding.panel)))) {
+            const bool sampled = binding.button != Button::None && (sampled_panels & (1u << static_cast<unsigned>(binding.panel)));
+            // Each press is a new swipe, which goes to its end even if the button is let go of
+            if (!sampled || binding.swipe == Swipe::None) {
+                swipe_left[i] = 0;
+            } else if (pressed & ~pressed_before & (1u << i)) {
+                swipe_left[i] = swipe_samples;
+                ids[i] = -1;
+            }
+            if (!sampled || (binding.swipe == Swipe::None ? !(pressed & (1u << i)) : swipe_left[i] == 0)) {
                 ids[i] = -1;
                 continue;
             }
@@ -185,9 +217,11 @@ public:
                 ids[i] = next_id;
                 next_id = 64 + ((next_id + 1) & 63);
             }
-            if (!emit(binding, static_cast<uint8_t>(ids[i])))
+            const Binding contact = binding.swipe == Swipe::None ? binding : swiped(binding, swipe_samples - swipe_left[i]--);
+            if (!emit(contact, static_cast<uint8_t>(ids[i])))
                 ids[i] = -1;
         }
+        pressed_before = pressed;
     }
 };
 

@@ -2725,7 +2725,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"switch-swap-shoulders","Controls","Swaps L/R with ZL/ZR for Vita buttons, the rear preset and the touch modifier. Custom touch mappings use physical buttons."},
   {"switch-rear-touch","Touch controls","Routes physical touchscreen input to the rear panel while holding the chosen button, or to both panels together. Not used with the rear preset."},
   {"switch-touch-mode","Touch controls","Rear preset maps L2/R2 and L3/R3 to the four rear corners. Custom assigns physical buttons to precise front or rear touch points. Mapped buttons replace their normal Vita button input. The rear preset is inactive in PS TV mode."},
-  {"switch-touch-bindings","Touch controls","Configure up to eight touch points. Hold a mapped button to keep touching that position. The same button can press several points, including both panels. Set a point to Unassigned to disable it."},
+  {"switch-touch-bindings","Touch controls","Configure up to eight touch points. Hold a mapped button to keep touching that position, or give the point a swipe direction to slide from it at each press. The same button can press several points, including both panels. Set a point to Unassigned to disable it."},
   {"switch-button-a","Controls","Chooses which Vita face button is produced by Nintendo Switch A."},
   {"switch-button-b","Controls","Chooses which Vita face button is produced by Nintendo Switch B."},
   {"switch-button-x","Controls","Chooses which Vita face button is produced by Nintendo Switch X."},
@@ -3073,6 +3073,8 @@ static const char *const TOUCH_BUTTON_LABELS[] = {
   "Left stick click", "Right stick click", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "+", "-"
 };
 static_assert(std::size(TOUCH_BUTTON_LABELS)==static_cast<size_t>(touch_mapping::Button::Count));
+static const char *const TOUCH_SWIPE_LABELS[] = { "Off", "Right", "Left", "Up", "Down" };
+static_assert(std::size(TOUCH_SWIPE_LABELS)==static_cast<size_t>(touch_mapping::Swipe::Count));
 
 static void editTouchPoints(const char *ctx){
   using namespace touch_mapping;
@@ -3098,8 +3100,9 @@ static void editTouchPoints(const char *ctx){
   const auto rowRect=[&](int i){
     return SDL_FRect{list.x+inset+i/perColumn*columnW,list.y+inset+i%perColumn*rowH,columnW,rowH};
   };
-  const SDL_FRect buttonField{detail.x+inset,detail.y+inset,(detail.w-inset*2-10)/2,68};
+  const SDL_FRect buttonField{detail.x+inset,detail.y+inset,(detail.w-inset*2-20)/3,68};
   const SDL_FRect panelField{buttonField.x+buttonField.w+10,buttonField.y,buttonField.w,68};
+  const SDL_FRect swipeField{panelField.x+panelField.w+10,buttonField.y,buttonField.w,68};
   constexpr float above=inset+68+16,below=74;
   const float previewH=std::floor(std::min(detail.h-above-below,(detail.w-inset*2)*1088/1920));
   const float previewW=std::floor(previewH*1920/1088);
@@ -3132,7 +3135,8 @@ static void editTouchPoints(const char *ctx){
       const float y=row.y+(row.h-height-(used?20:0))/2;
       ui::Line({x,y,width,height},tr(TOUCH_BUTTON_LABELS[static_cast<size_t>(b.button)]),20,current?ui::ON_INK:used?ui::INK:ui::SOFT,-1,current);
       if(used)
-        ui::Line({x,y+height-4,width,24},uiText(b.panel==Panel::Front?"Front touch":"Rear touch")+"  "+std::to_string(b.x)+", "+std::to_string(b.y),
+        ui::Line({x,y+height-4,width,24},uiText(b.panel==Panel::Front?"Front touch":"Rear touch")+"  "+std::to_string(b.x)+", "+std::to_string(b.y)+
+                 (b.swipe==Swipe::None?std::string{}:"  "+uiText(TOUCH_SWIPE_LABELS[static_cast<size_t>(b.swipe)])),
                  16,current?ui::ON_INK:ui::SOFT);
     }
     const auto &current=bindings[selected];
@@ -3144,6 +3148,7 @@ static void editTouchPoints(const char *ctx){
     };
     field(buttonField,"X","Button",TOUCH_BUTTON_LABELS[static_cast<size_t>(current.button)]);
     field(panelField,"Y","Panel",current.panel==Panel::Front?"Front touch":"Rear touch");
+    field(swipeField,"-","Swipe",TOUCH_SWIPE_LABELS[static_cast<size_t>(current.swipe)]);
     ui::Round({preview.x-2,preview.y-2,preview.w+4,preview.h+4},12,{180,197,216,120});
     ui::Round(preview,10,ui::POPUP);
     if(current.panel==Panel::Rear){
@@ -3161,6 +3166,13 @@ static void editTouchPoints(const char *ctx){
       if(b.panel!=current.panel||(b.button==Button::None&&i!=selected))return;
       const SDL_FPoint p=pointPosition(b);const float size=i==selected?32:26;
       const SDL_FRect circle{p.x-size/2,p.y-size/2,size,size};
+      // The way of a swipe, larger towards its end
+      for(int dot=1;b.swipe!=Swipe::None&&dot<=6;dot++){
+        const SDL_FPoint end=pointPosition(swiped(b,swipe_samples-1));
+        const float at=dot/6.f,width=4+8*at;
+        SDL_Color color=i==selected?ui::ACCENT:ui::SOFT;color.a=(Uint8)(90+165*at);
+        ui::Round({p.x+(end.x-p.x)*at-width/2,p.y+(end.y-p.y)*at-width/2,width,width},width/2,color);
+      }
       ui::Round(circle,size/2,i==selected?ui::ACCENT:ui::SOFT);
       ui::Line(circle,std::to_string(i+1),16,ui::ON_INK,0,false,true);
     };
@@ -3174,6 +3186,11 @@ static void editTouchPoints(const char *ctx){
     const int choice=dropdown(buttonField,TOUCH_BUTTON_LABELS,(int)std::size(TOUCH_BUTTON_LABELS),
       static_cast<int>(bindings[selected].button),true);
     if(choice>=0)bindings[selected].button=static_cast<Button>(choice);
+    lastTick=SDL_GetTicks();g_touch={};
+  };
+  const auto chooseSwipe=[&]{
+    const int choice=dropdown(swipeField,TOUCH_SWIPE_LABELS,(int)std::size(TOUCH_SWIPE_LABELS),static_cast<int>(bindings[selected].swipe),true);
+    if(choice>=0)bindings[selected].swipe=static_cast<Swipe>(choice);
     lastTick=SDL_GetTicks();g_touch={};
   };
   g_touch={};beginScreenFx();
@@ -3205,6 +3222,7 @@ static void editTouchPoints(const char *ctx){
         if(y<ui::TOP-8)return;
         if(ui::Contains(buttonField,(float)x,(float)y))chooseButton();
         else if(ui::Contains(panelField,(float)x,(float)y))changePanel();
+        else if(ui::Contains(swipeField,(float)x,(float)y))chooseSwipe();
         else for(int i=0;i<(int)bindings.size();i++)if(ui::Contains(rowRect(i),(float)x,(float)y)){
           selected=i;remainderX=remainderY=0.f;break;
         }
@@ -3221,6 +3239,7 @@ static void editTouchPoints(const char *ctx){
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN:b.y=std::min(max_y(b.panel),b.y+1);break;
         case BTN_X:chooseButton();break;
         case BTN_Y:changePanel();break;
+        case SDL_CONTROLLER_BUTTON_BACK:chooseSwipe();break;
         case SDL_CONTROLLER_BUTTON_START:bindings=rear_preset(shouldersSwapped());break;
         case BTN_CONFIRM:iniSet("switch-touch-bindings",serialize(bindings).c_str());return;
         case BTN_CANCEL:return;
@@ -3240,7 +3259,7 @@ static void editTouchPoints(const char *ctx){
       b.x=std::clamp(b.x+dx,0,max_x);b.y=std::clamp(b.y+dy,min_y(b.panel),max_y(b.panel));
     }
     g_page();
-    drawFooterHints({{"L/R","Point"},{"D-pad","Move"},{"X","Button"},{"Y","Panel"},{"+","Reset"},{"A","Save"},{"B","Cancel"}});
+    drawFooterHints({{"L/R","Point"},{"D-pad","Move"},{"X","Button"},{"Y","Panel"},{"-","Swipe"},{"+","Reset"},{"A","Save"},{"B","Cancel"}});
     drawFadeIn();presentUi();waitForNextFrame(moving);
   }
 }
