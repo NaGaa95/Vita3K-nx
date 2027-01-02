@@ -560,6 +560,48 @@ private:
     bool m_pressed = false;
 };
 
+// Says for a moment which panel the touchscreen is, after the trigger that switches it.
+class TouchPanelNotice final : public ::overlay::overlay {
+public:
+    TouchPanelNotice() {
+        m_background.back_color = { 0.f, 0.f, 0.f, 0.7f };
+        m_background.border_radius = 15;
+        m_label.fore_color = { 1.f, 1.f, 1.f, 1.f };
+        m_label.back_color = { 0.f, 0.f, 0.f, 0.f };
+        m_label.set_font(::overlay::default_font_name, 14);
+    }
+
+    void show(const std::string &text) {
+        m_label.set_text(text);
+        m_label.auto_resize();
+        m_background.set_size(static_cast<uint16_t>(m_label.w + 36), 30);
+        m_background.set_pos(static_cast<int16_t>((virtual_width - m_background.w) / 2), 18);
+        m_label.set_pos(static_cast<int16_t>(m_background.x + 18), static_cast<int16_t>(m_background.y + 3));
+        m_shown_tick = armGetSystemTick();
+        visible = true;
+        refresh();
+    }
+
+    void hide_when_read() {
+        if (visible && armTicksToNs(armGetSystemTick() - m_shown_tick) > 1'500'000'000ull)
+            visible = false;
+    }
+
+    ::overlay::compiled_resource get_compiled() override {
+        ::overlay::compiled_resource result;
+        if (!visible)
+            return result;
+        result.add(m_background.get_compiled());
+        result.add(m_label.get_compiled());
+        return result;
+    }
+
+private:
+    ::overlay::rounded_rect m_background;
+    ::overlay::label m_label;
+    u64 m_shown_tick = 0;
+};
+
 struct VirtualMouseState {
     bool enabled = false;
     float x = 0.5f;
@@ -1007,6 +1049,10 @@ struct SwitchControllerStatus {
     u32 style = 0;
     // Pressed for the quick menu or the keyboard and still held, so the game must not get them
     u64 swallowed = 0;
+    // The touchscreen is the rear touchpad until the trigger is pressed again
+    bool rear_switched = false;
+    bool rear_switch_held = false;
+    bool rear_switch_changed = false;
 };
 
 // Buttons the pointer claims while it is on. The Vita has no mouse, so a game
@@ -1193,15 +1239,29 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
     set_ext(nx_shoulder_r, SCE_CTRL_R1);
     const bool rear_triggers = emuenv.touch.button_touch_rear_preset;
 
-    const bool rear_zl = !rear_triggers && emuenv.cfg.switch_rear_touch == "zl" && (held & nx_trigger_l);
-    const bool rear_zr = !rear_triggers && emuenv.cfg.switch_rear_touch == "zr" && (held & nx_trigger_r);
-    emuenv.touch.touchscreen_port = (rear_zl || rear_zr) && !vmouse.uses_stick()
+    const std::string &rear_mode = emuenv.cfg.switch_rear_touch;
+
+    const bool rear_zl = !rear_triggers && rear_mode == "zl" && (held & nx_trigger_l);
+    const bool rear_zr = !rear_triggers && rear_mode == "zr" && (held & nx_trigger_r);
+    // "zl-switch", "zr-switch": each press hands the touchscreen to the other panel.
+    const u64 rear_switch = rear_triggers ? 0 : rear_mode == "zl-switch" ? nx_trigger_l
+        : rear_mode == "zr-switch"                                       ? nx_trigger_r
+                                                                         : 0;
+    const bool rear_switch_held = (held & rear_switch) != 0;
+    if (rear_switch == 0) {
+        status.rear_switched = false;
+    } else if (rear_switch_held && !status.rear_switch_held) {
+        status.rear_switched = !status.rear_switched;
+        status.rear_switch_changed = true;
+    }
+    status.rear_switch_held = rear_switch_held;
+    emuenv.touch.touchscreen_port = (rear_zl || rear_zr || status.rear_switched) && !vmouse.uses_stick()
         ? SCE_TOUCH_PORT_BACK
         : SCE_TOUCH_PORT_FRONT;
-    emuenv.touch.touchscreen_both = !rear_triggers && emuenv.cfg.switch_rear_touch == "both" && !vmouse.uses_stick();
-    if (!rear_triggers && emuenv.cfg.switch_rear_touch != "zl")
+    emuenv.touch.touchscreen_both = !rear_triggers && rear_mode == "both" && !vmouse.uses_stick();
+    if (!rear_triggers && rear_mode != "zl" && rear_mode != "zl-switch")
         set_ext(nx_trigger_l, SCE_CTRL_L2);
-    if (!rear_triggers && emuenv.cfg.switch_rear_touch != "zr")
+    if (!rear_triggers && rear_mode != "zr" && rear_mode != "zr-switch")
         set_ext(nx_trigger_r, SCE_CTRL_R2);
     if (!rear_triggers) {
         set_ext(HidNpadButton_StickL, SCE_CTRL_L3);
@@ -2267,6 +2327,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
         const cheat::JitInvalidate cheat_invalidate = switch_cheat_jit_invalidate(*emuenv);
         SwitchControllerStatus controller_status{};
         SwitchTouchTracker touch_tracker{};
+        std::shared_ptr<TouchPanelNotice> touch_panel_notice;
         VirtualMouseState virtual_mouse{};
         // The cursor overlay exists only while the pointer is on, so turning it
         // off leaves nothing of it behind on screen or in the overlay list.
@@ -2416,6 +2477,13 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
 
             SwitchControllerFrame controller = poll_controller();
             controller.down = std::exchange(buttons_down, 0);
+            if (std::exchange(controller_status.rear_switch_changed, false) && emuenv->renderer && emuenv->renderer->overlay_manager) {
+                if (!touch_panel_notice)
+                    touch_panel_notice = emuenv->renderer->overlay_manager->create<TouchPanelNotice>();
+                touch_panel_notice->show(controller_status.rear_switched ? "Rear touch" : "Front touch");
+            } else if (touch_panel_notice) {
+                touch_panel_notice->hide_when_read();
+            }
             if (is_menu_chord(controller)) {
                 if (quick_menu_open) {
                     hide_switch_quick_menu(*session_controller, quick_menu_overlay);

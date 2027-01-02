@@ -388,10 +388,12 @@ static const Choice C_aniso[]    = { {"Off","1"}, {"2x","2"}, {"4x","4"}, {"8x",
 static const Choice C_memmap[]   = { {"External host","external-host"}, {"Double buffer","double-buffer"}, {"Disabled","disabled"} };
 #endif
 static const Choice C_analog[]   = { {"0.5x","0.5"}, {"1.0x","1.0"}, {"1.5x","1.5"}, {"2.0x","2.0"} };
-static const Choice C_reartouch[]= { {"Off","off"}, {"ZL + touchscreen","zl"}, {"ZR + touchscreen","zr"}, {"Front and rear together","both"} };
+static const Choice C_reartouch[]= { {"Off","off"}, {"ZL + touchscreen","zl"}, {"ZR + touchscreen","zr"},
+  {"ZL switches front / rear","zl-switch"}, {"ZR switches front / rear","zr-switch"}, {"Front and rear together","both"} };
 static const Choice C_touchMode[]= { {"Off","off"}, {"Rear preset","rear"}, {"Custom","custom"} };
 // Same values, named for the buttons left once L/R and ZL/ZR are swapped.
-static const Choice C_reartouchSwap[]= { {"Off","off"}, {"L + touchscreen","zl"}, {"R + touchscreen","zr"}, {"Front and rear together","both"} };
+static const Choice C_reartouchSwap[]= { {"Off","off"}, {"L + touchscreen","zl"}, {"R + touchscreen","zr"},
+  {"L switches front / rear","zl-switch"}, {"R switches front / rear","zr-switch"}, {"Front and rear together","both"} };
 
 static bool shouldersSwapped() { return !strcmp(iniGet("switch-swap-shoulders", "false"), "true"); }
 
@@ -2723,7 +2725,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"controller-analog-multiplier","Controls","Scales analog stick movement before it is sent to the emulated Vita."},
   {"switch-stick-deadzone","Controls","Ignores small stick movements to reduce drift. Too high a value reduces fine control."},
   {"switch-swap-shoulders","Controls","Swaps L/R with ZL/ZR for Vita buttons, the rear preset and the touch modifier. Custom touch mappings use physical buttons."},
-  {"switch-rear-touch","Touch controls","Routes physical touchscreen input to the rear panel while holding the chosen button, or to both panels together. Not used with the rear preset."},
+  {"switch-rear-touch","Touch controls","Sends your touches to the rear panel while you hold the chosen button, from one press to the next, or to both panels together. Not used with the rear preset."},
   {"switch-touch-mode","Touch controls","Rear preset maps L2/R2 and L3/R3 to the four rear corners. Custom assigns physical buttons to precise front or rear touch points. Mapped buttons replace their normal Vita button input. The rear preset is inactive in PS TV mode."},
   {"switch-touch-bindings","Touch controls","Configure up to eight touch points. Hold a mapped button to keep touching that position, or give the point a swipe direction to slide from it at each press. The same button can press several points, including both panels. Set a point to Unassigned to disable it."},
   {"switch-button-a","Controls","Chooses which Vita face button is produced by Nintendo Switch A."},
