@@ -197,6 +197,8 @@ static void storeLoad(Store &s, const char *path) {
       storeSet(s,"switch-touch-mode",!strcmp(legacyTouch,"true")?"rear":"off");
     storeRemove(s,"switch-rear-touch-triggers");
   }
+  // CPU Boost is gone: a game with nothing else of its own follows the global settings again
+  storeRemove(s,"switch-keep-cpu-boost");
 }
 
 static bool queryRegularFile(const std::string &path, bool &exists) {
@@ -3269,7 +3271,7 @@ static void editTouchPoints(const char *ctx){
       b.x=std::clamp(b.x+dx,0,max_x);b.y=std::clamp(b.y+dy,min_y(b.panel),max_y(b.panel));
     }
     g_page();
-    drawFooterHints({{"L/R","Point"},{"D-pad","Move"},{"X","Button"},{"Y","Panel"},{"-","Swipe"},{"+","Reset"},{"A","Save"},{"B","Cancel"}});
+    drawFooterHints({{"L/R","Point"},{"X","Button"},{"Y","Panel"},{"-","Swipe"},{"+","Reset"},{"A","Save"},{"B","Cancel"}});
     drawFadeIn();presentUi();waitForNextFrame(moving);
   }
 }
@@ -3290,6 +3292,11 @@ static uint32_t heldButtons(){
   for(const auto &[button,bit]:BUTTONS) if(SDL_GameControllerGetButton(g_pad,button)) held|=touch_mapping::button_bit(bit);
   if(SDL_GameControllerGetAxis(g_pad,SDL_CONTROLLER_AXIS_TRIGGERLEFT)>18000) held|=touch_mapping::button_bit(Button::ZL);
   if(SDL_GameControllerGetAxis(g_pad,SDL_CONTROLLER_AXIS_TRIGGERRIGHT)>18000) held|=touch_mapping::button_bit(Button::ZR);
+#ifdef __SWITCH2__
+  // These click while the Joy-Con mouse is in use
+  if(joyConMouseInUse())
+    for(const Button click:{Button::L,Button::R,Button::ZL,Button::ZR}) held&=~touch_mapping::button_bit(click);
+#endif
   return held;
 }
 

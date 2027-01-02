@@ -162,6 +162,7 @@ int main() {
     assert(!pick.update(button_bit(Button::StickL)) && !pick.update(sticks) && !pick.update(button_bit(Button::StickR)));
     assert(pick.buttons == sticks && pick.update(0) && pick.buttons == sticks);
     assert(!pick.update(menu_shortcut) && !pick.update(0) && pick.refused());
+    assert(!pick.update(menu_shortcut | a_bit) && !pick.refused() && !pick.update(0) && pick.refused());
     assert(!pick.update(a_bit) && !pick.refused() && pick.buttons == a_bit && pick.update(0));
     std::cout << "Touch mapping: parsing, button consumption, panel routing, contact lifetime, capacity, swipes and shortcuts passed\n";
 }

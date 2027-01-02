@@ -231,7 +231,7 @@ public:
 constexpr uint64_t shortcut_hold_ns = 500'000'000;
 
 constexpr uint32_t button_bit(Button button) { return 1u << static_cast<unsigned>(button); }
-// The in-game menu's own
+// The in-game menu's own: no shortcut can have all three
 constexpr uint32_t menu_shortcut = button_bit(Button::L) | button_bit(Button::R) | button_bit(Button::Plus);
 
 inline constexpr std::array<std::string_view, static_cast<size_t>(Button::Count)> shortcut_labels = {
@@ -306,9 +306,12 @@ public:
             pressed = true;
             return false;
         }
-        return std::exchange(pressed, false) && buttons != menu_shortcut;
+        return std::exchange(pressed, false) && !has_menu_shortcut();
     }
-    bool refused() const { return !pressed && buttons == menu_shortcut; }
+    bool refused() const { return !pressed && has_menu_shortcut(); }
+
+private:
+    bool has_menu_shortcut() const { return (buttons & menu_shortcut) == menu_shortcut; }
 };
 
 } // namespace touch_mapping

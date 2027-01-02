@@ -712,9 +712,11 @@ static constexpr uint32_t GUEST_FINGER_ID = 0x5000;
 struct SwitchTouchTracker {
     std::array<uint32_t, 8> previous{};
     int previous_count = 0;
+    bool in_window = false; // these touches are for a system window
 
     void reset() {
         previous_count = 0;
+        in_window = false;
     }
 };
 
@@ -758,6 +760,9 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
         emuenv.ctrl.overlay_mouse.y.store(vy, std::memory_order_relaxed);
     };
 
+    // A touch that starts there stays out of the game until it ends, also when it closes the window
+    const bool in_window = tracker.in_window || emuenv.ctrl.overlay_input_intercepted.load(std::memory_order_relaxed);
+
     const auto inject = [&emuenv](SDL_EventType type, uint32_t finger_id, float x, float y) {
         SDL_TouchFingerEvent f{};
         f.type = type;
@@ -767,6 +772,13 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
         f.y = y;
         f.pressure = 1.0f;
         handle_touch_event(emuenv.touch, f);
+    };
+    const auto contact = [&](bool was_down, uint32_t finger_id, float x, float y) {
+        tap_window(x, y);
+        if (in_window)
+            return;
+        inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, finger_id, x, y);
+        cur[cur_n++] = finger_id;
     };
 
     // Down/move for each active touch; track which finger ids are current.
@@ -780,20 +792,14 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
                 was_down = true;
                 break;
             }
-        tap_window(x, y);
-        inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, fid, x, y);
-        cur[cur_n++] = fid;
+        contact(was_down, fid, x, y);
     }
     // The pointer is one more finger, so a game that tracks touch ids sees a
     // press it cannot tell from a real one. Its id is reserved, so the
     // down/move/up bookkeeping below carries it without a special case.
     const bool pointer_down = vmouse.enabled && vmouse.pressed && accept_input;
-    if (pointer_down && cur_n < 8) {
-        tap_window(vmouse.x, vmouse.y);
-        inject(vmouse.was_pressed ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN,
-            VirtualMouseState::finger_id, vmouse.x, vmouse.y);
-        cur[cur_n++] = VirtualMouseState::finger_id;
-    }
+    if (pointer_down && cur_n < 8)
+        contact(vmouse.was_pressed, VirtualMouseState::finger_id, vmouse.x, vmouse.y);
     vmouse.was_pressed = pointer_down;
 
 #ifdef __SWITCH2__
@@ -804,13 +810,12 @@ static void switch_poll_touch(EmuEnvState &emuenv, SwitchTouchTracker &tracker, 
             was_down |= tracker.previous[j] == GUEST_FINGER_ID;
         const float x = std::clamp(s_guest_input.touch_x / static_cast<float>(NX2_GAMESHARE_GUEST_WIDTH), 0.0f, 1.0f);
         const float y = std::clamp(s_guest_input.touch_y / static_cast<float>(NX2_GAMESHARE_GUEST_HEIGHT), 0.0f, 1.0f);
-        tap_window(x, y);
-        inject(was_down ? SDL_EVENT_FINGER_MOTION : SDL_EVENT_FINGER_DOWN, GUEST_FINGER_ID, x, y);
-        cur[cur_n++] = GUEST_FINGER_ID;
+        contact(was_down, GUEST_FINGER_ID, x, y);
     }
 #endif
 
     emuenv.ctrl.overlay_mouse.pressed.store(tapped, std::memory_order_relaxed);
+    tracker.in_window = in_window && tapped;
 
     // Up for fingers that were down last frame but are gone now.
     for (int j = 0; j < tracker.previous_count; j++) {
@@ -1170,6 +1175,24 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         held &= ~status.pointer_shortcut;
     }
 
+    HidAnalogStickState left = padGetStickPos(&pad, 0);
+    HidAnalogStickState right = padGetStickPos(&pad, 1);
+#ifdef __SWITCH2__
+    if (s_guest_connected || guest_only) {
+        // The stick pushed further wins
+        const auto further = [](HidAnalogStickState a, HidAnalogStickState b) {
+            return static_cast<int64_t>(b.x) * b.x + static_cast<int64_t>(b.y) * b.y
+                    > static_cast<int64_t>(a.x) * a.x + static_cast<int64_t>(a.y) * a.y
+                ? b
+                : a;
+        };
+        const HidAnalogStickState guest_left{ s_guest_input.stick[0], s_guest_input.stick[1] };
+        const HidAnalogStickState guest_right{ s_guest_input.stick[2], s_guest_input.stick[3] };
+        left = guest_only ? guest_left : further(left, guest_left);
+        right = guest_only ? guest_right : further(right, guest_right);
+    }
+#endif
+
 #ifdef __SWITCH2__
     if (vmouse.enabled && vmouse.mouse_mode) {
         switch_poll_joycon_mouse(vmouse, held, emuenv.cfg.switch_swap_shoulders);
@@ -1186,9 +1209,8 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         const u64 now = armGetSystemTick();
         const float seconds = std::min(static_cast<float>(armTicksToNs(now - std::exchange(vmouse.last_poll_tick, now))) / 1e9f, 0.05f);
         constexpr float pointer_deadzone = 0.15f;
-        const HidAnalogStickState stick = padGetStickPos(&pad, 0);
-        float sx = static_cast<float>(stick.x) / 32767.0f;
-        float sy = static_cast<float>(stick.y) / 32767.0f;
+        float sx = static_cast<float>(left.x) / 32767.0f;
+        float sy = static_cast<float>(left.y) / 32767.0f;
         const float magnitude = std::sqrt(sx * sx + sy * sy);
         if (magnitude > pointer_deadzone) {
             // Rescale past the deadzone so the first movement is not a jump.
@@ -1268,7 +1290,7 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
     const bool rear_switch_held = (held & rear_switch) != 0;
     if (rear_switch == 0) {
         status.rear_switched = false;
-    } else if (rear_switch_held && !status.rear_switch_held) {
+    } else if (rear_switch_held && !status.rear_switch_held && !vmouse.uses_stick()) {
         status.rear_switched = !status.rear_switched;
         status.rear_switch_changed = true;
     }
@@ -1286,23 +1308,6 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         set_ext(HidNpadButton_StickR, SCE_CTRL_R3);
     }
 
-    HidAnalogStickState left = padGetStickPos(&pad, 0);
-    HidAnalogStickState right = padGetStickPos(&pad, 1);
-#ifdef __SWITCH2__
-    if (s_guest_connected || guest_only) {
-        // The stick pushed further wins
-        const auto further = [](HidAnalogStickState a, HidAnalogStickState b) {
-            return static_cast<int64_t>(b.x) * b.x + static_cast<int64_t>(b.y) * b.y
-                    > static_cast<int64_t>(a.x) * a.x + static_cast<int64_t>(a.y) * a.y
-                ? b
-                : a;
-        };
-        const HidAnalogStickState guest_left{ s_guest_input.stick[0], s_guest_input.stick[1] };
-        const HidAnalogStickState guest_right{ s_guest_input.stick[2], s_guest_input.stick[3] };
-        left = guest_only ? guest_left : further(left, guest_left);
-        right = guest_only ? guest_right : further(right, guest_right);
-    }
-#endif
     if (vmouse.uses_stick())
         left = HidAnalogStickState{};
 
@@ -2361,6 +2366,9 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                 virtual_mouse.cursor = manager->create<VirtualMouseCursor>();
                 virtual_mouse.cursor->set_position(virtual_mouse.x, virtual_mouse.y);
             } else {
+                // (it can stay in the list for a while)
+                if (virtual_mouse.cursor)
+                    virtual_mouse.cursor->visible = false;
                 manager->remove<VirtualMouseCursor>();
                 virtual_mouse.cursor.reset();
             }
