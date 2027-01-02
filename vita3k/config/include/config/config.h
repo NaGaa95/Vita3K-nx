@@ -287,6 +287,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(std::string, "switch-touch-mode", "rear", switch_touch_mode)                               \
     code(std::string, "switch-home-shortcuts", "", switch_home_shortcuts)                           \
     code(std::string, "switch-touch-bindings", "", switch_touch_bindings)                            \
+    code(std::string, "switch-pointer-shortcut", "ls+rs", switch_pointer_shortcut)                   \
     code(std::string, "switch-button-a", "circle", switch_button_a)                                   \
     code(std::string, "switch-button-b", "cross", switch_button_b)                                    \
     code(std::string, "switch-button-x", "triangle", switch_button_x)                                 \

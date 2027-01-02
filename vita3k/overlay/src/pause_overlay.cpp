@@ -375,8 +375,11 @@ void pause_overlay::update_frame_generation(bool available, bool enabled) {
 void pause_overlay::update_virtual_mouse(int mode) {
     auto &entry = m_menu_slots[QUICK_MENU_VIRTUAL_MOUSE];
     entry.toggle = mode != 0;
+    const std::string shortcut = m_mouse_shortcut.empty() ? std::string() : "Hold " + m_mouse_shortcut;
 #ifdef __SWITCH2__
-    entry.value.set_text(mode == 2 ? "Joy-Con mouse" : mode == 1 ? "Joystick" : "");
+    entry.value.set_text(mode == 2 ? "Joy-Con mouse" : mode == 1 ? "Joystick" : shortcut);
+#else
+    entry.value.set_text(shortcut);
 #endif
 }
 
@@ -426,6 +429,11 @@ void pause_overlay::set_switch_menu_gameshare(bool active, bool guest_only) {
     overlay::refresh();
 }
 #endif
+
+void pause_overlay::set_switch_menu_mouse_shortcut(const std::string &buttons) {
+    std::lock_guard lock(m_mutex);
+    m_mouse_shortcut = buttons;
+}
 
 void pause_overlay::set_switch_menu_virtual_mouse(int mode) {
     {

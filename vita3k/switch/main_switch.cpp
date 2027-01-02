@@ -1053,6 +1053,10 @@ struct SwitchControllerStatus {
     bool rear_switched = false;
     bool rear_switch_held = false;
     bool rear_switch_changed = false;
+    // Held together, these turn the stick's pointer on or off
+    u64 pointer_shortcut = 0;
+    touch_mapping::ShortcutHold pointer_hold;
+    bool pointer_switched = false;
 };
 
 // Buttons the pointer claims while it is on. The Vita has no mouse, so a game
@@ -1067,6 +1071,14 @@ static constexpr std::array<u64, static_cast<size_t>(touch_mapping::Button::Coun
     HidNpadButton_StickL, HidNpadButton_StickR, HidNpadButton_Up, HidNpadButton_Down,
     HidNpadButton_Left, HidNpadButton_Right, HidNpadButton_Plus, HidNpadButton_Minus
 };
+
+// Every button that a shortcut can have
+static constexpr u64 SHORTCUT_BUTTONS = [] {
+    u64 all = 0;
+    for (const u64 button : TOUCH_BUTTONS)
+        all |= button;
+    return all;
+}();
 
 static void switch_configure_touch(EmuEnvState &emuenv) {
     const auto mode = touch_mapping::parse_mode(emuenv.cfg.switch_touch_mode);
@@ -1151,6 +1163,12 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         held = guest_held;
 #endif
     held &= ~status.swallowed;
+
+    if (status.pointer_hold.update(status.pointer_shortcut && (held & SHORTCUT_BUTTONS) == status.pointer_shortcut, armTicksToNs(armGetSystemTick()))) {
+        status.pointer_switched = true;
+        status.swallowed |= status.pointer_shortcut;
+        held &= ~status.pointer_shortcut;
+    }
 
 #ifdef __SWITCH2__
     if (vmouse.enabled && vmouse.mouse_mode) {
@@ -2079,6 +2097,8 @@ static std::shared_ptr<overlay::pause_overlay> show_switch_quick_menu(EmuEnvStat
         menu = manager->create<overlay::pause_overlay>();
     menu->visible = true;
     const bool fg_menu_available = switch_framegen_menu_available(emuenv);
+    menu->set_switch_menu_mouse_shortcut(touch_mapping::shortcut_label(
+        touch_mapping::parse_shortcut(emuenv.cfg.switch_pointer_shortcut), [](std::string_view label) { return label; }));
     menu->set_switch_menu(true, selection,
         fg_menu_available,
         switch_lsfg_available(emuenv) && switch_lsfg_enabled(emuenv),
@@ -2345,6 +2365,10 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                 virtual_mouse.cursor.reset();
             }
         };
+        const uint32_t pointer_shortcut = touch_mapping::parse_shortcut(emuenv->cfg.switch_pointer_shortcut);
+        for (size_t i = 0; i < TOUCH_BUTTONS.size(); ++i)
+            if (pointer_shortcut & (1u << i))
+                controller_status.pointer_shortcut |= TOUCH_BUTTONS[i];
         switch_start_preemption_watchdog(*emuenv);
 
         // Guest process time must not advance while the session is stopped:
@@ -2483,6 +2507,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow) {
                 touch_panel_notice->show(controller_status.rear_switched ? "Rear touch" : "Front touch");
             } else if (touch_panel_notice) {
                 touch_panel_notice->hide_when_read();
+            }
+            if (std::exchange(controller_status.pointer_switched, false)) {
+#ifdef __SWITCH2__
+                switch_set_mouse_mode(virtual_mouse, false);
+#endif
+                set_virtual_mouse(!virtual_mouse.enabled);
             }
             if (is_menu_chord(controller)) {
                 if (quick_menu_open) {

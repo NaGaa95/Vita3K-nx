@@ -77,6 +77,8 @@ struct pause_overlay : public overlay {
 #endif
     // 0 off, 1 stick, 2 Joy-Con mouse (Switch 2).
     void set_switch_menu_virtual_mouse(int mode);
+    // The buttons that turn the virtual mouse on or off in the game ("L3 + R3"), or none. Before set_switch_menu().
+    void set_switch_menu_mouse_shortcut(const std::string &buttons);
     // Only the colour: a game with no cheat file greys the entry out, like frame generation.
     void set_switch_menu_cheats(bool available);
 
@@ -131,6 +133,7 @@ private:
     label m_list_empty_label;
     label m_list_status;
     std::string m_list_status_text;
+    std::string m_mouse_shortcut;
     rounded_rect m_scroll_track;
     rounded_rect m_scroll_thumb;
 

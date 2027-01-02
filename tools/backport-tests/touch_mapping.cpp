@@ -135,5 +135,33 @@ int main() {
     sample(0);
     sample(1); // pressed again during the swipe: a new one
     assert(reports.size() == 1 && reports[0].binding.x == 960);
-    std::cout << "Touch mapping: parsing, button consumption, panel routing, contact lifetime, capacity and swipes passed\n";
+
+    // A shortcut
+    constexpr uint32_t sticks = button_bit(Button::StickL) | button_bit(Button::StickR);
+    assert(parse_shortcut("ls+rs") == sticks && serialize_shortcut(sticks) == "ls+rs");
+    assert(parse_shortcut("minus") == button_bit(Button::Minus));
+    for (const char *none : { "", "off", "none", "ls+wheel", "+ls", "none+ls" })
+        assert(parse_shortcut(none) == 0);
+    assert(serialize_shortcut(0) == "off" && parse_shortcut(serialize_shortcut(0)) == 0);
+    for (uint32_t bits = 2; bits < (1u << static_cast<unsigned>(Button::Count)); bits += 2)
+        assert(parse_shortcut(serialize_shortcut(bits)) == bits);
+    const auto same = [](std::string_view text) { return std::string(text); };
+    assert(shortcut_label(sticks, same) == "L3 + R3" && shortcut_label(menu_shortcut, same) == "L + R + Plus");
+
+    ShortcutHold hold;
+    assert(!hold.update(true, 1'000) && !hold.update(true, shortcut_hold_ns));
+    assert(hold.update(true, shortcut_hold_ns + 1'000));
+    assert(!hold.update(false, shortcut_hold_ns + 2'000));
+    assert(!hold.update(true, 3 * shortcut_hold_ns) && !hold.update(false, 3 * shortcut_hold_ns + 1)); // let go of too early
+    assert(!hold.update(true, 9 * shortcut_hold_ns) && hold.update(true, 10 * shortcut_hold_ns));
+
+    ShortcutPick pick;
+    const uint32_t a_bit = button_bit(Button::A);
+    assert(!pick.update(a_bit) && !pick.update(0) && pick.buttons == 0); // the A that opened it
+    assert(!pick.update(0));
+    assert(!pick.update(button_bit(Button::StickL)) && !pick.update(sticks) && !pick.update(button_bit(Button::StickR)));
+    assert(pick.buttons == sticks && pick.update(0) && pick.buttons == sticks);
+    assert(!pick.update(menu_shortcut) && !pick.update(0) && pick.refused());
+    assert(!pick.update(a_bit) && !pick.refused() && pick.buttons == a_bit && pick.update(0));
+    std::cout << "Touch mapping: parsing, button consumption, panel routing, contact lifetime, capacity, swipes and shortcuts passed\n";
 }

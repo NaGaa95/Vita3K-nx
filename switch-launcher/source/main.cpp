@@ -328,7 +328,7 @@ static const char *iniGet(const char *key, const char *def) {
 static void iniSet(const char *key, const char *val) { storeSet(*g_active, key, val); }
 
 // The settings' pages. The values are those of config.yml.
-enum OType { OT_CHOICE, OT_RANGE, OT_SUBMENU, OT_TEXT, OT_STATUS, OT_MULTI };
+enum OType { OT_CHOICE, OT_RANGE, OT_SUBMENU, OT_TEXT, OT_STATUS, OT_MULTI, OT_SHORTCUT };
 struct Choice { const char *label, *val; };
 struct Opt {
   const char *label;
@@ -349,6 +349,7 @@ struct Opt {
 #define O_TEXT(l,k,d)          { l, k, OT_TEXT, nullptr,0, 0,0,0, d, 0, nullptr, nullptr }
 #define O_STATUS(l,k)           { l, k, OT_STATUS, nullptr,0, 0,0,0, nullptr, 0, nullptr, nullptr }
 #define O_MULTIG(l,k,d,gk,go)   { l, k, OT_MULTI, nullptr,0, 0,0,0, d, 0, gk, go }
+#define O_SHORTCUT(l,k,d)      { l, k, OT_SHORTCUT, nullptr,0, 0,0,0, d, 0, nullptr, nullptr }
 
 static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_gyroSource[] = { {"Right Joy-Con","right"}, {"Left Joy-Con","left"} };
@@ -558,6 +559,7 @@ static const Opt S_touch[] = {
   O_CHOICE("Button mapping", "switch-touch-mode", C_touchMode, "rear"),
   O_TEXT("Edit touch points", "switch-touch-bindings", ""),
   O_CHOICE("Rear touch modifier", "switch-rear-touch", C_reartouch, "zl"),
+  O_SHORTCUT("Virtual mouse shortcut", "switch-pointer-shortcut", "ls+rs"),
 };
 
 // (these are not in config.yml)
@@ -597,7 +599,7 @@ static void commitAll() {
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
       const Opt &o = g_screens[s].opts[i];
-      if (o.key && (o.type == OT_CHOICE || o.type == OT_RANGE || o.type == OT_TEXT || o.type == OT_MULTI)) {
+      if (o.key && (o.type == OT_CHOICE || o.type == OT_RANGE || o.type == OT_TEXT || o.type == OT_MULTI || o.type == OT_SHORTCUT)) {
         // Both consoles share launcher.ini and default to different LSFG flows: keep it unset until chosen.
         if (!strcmp(o.key, "switch-lsfg-flow-scale") && !storeHas(*g_active, o.key)) continue;
         std::string v = iniGet(o.key, o.def);
@@ -2508,6 +2510,10 @@ static bool hasVulkanOptions() {
 static bool isUnavailableVulkanOption(const Opt &o) {
   return isVulkanOnlyOption(o) && !hasVulkanOptions();
 }
+static std::string shortcutLabel(const std::string &value) {
+  const uint32_t buttons=touch_mapping::parse_shortcut(value);
+  return buttons?touch_mapping::shortcut_label(buttons,LauncherLocalization::Translate):tr("Off");
+}
 // Whether an option has an effect with the others as they are
 static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"switch-touch-bindings") &&
@@ -2567,6 +2573,7 @@ static void optValue(const Opt &o, char *out, int n) {
     if(count==0) snprintf(out,n,"%s",LauncherLocalization::Translate("None").data());
     else snprintf(out,n,"%d",count);
   }
+  else if (o.type==OT_SHORTCUT) snprintf(out,n,"%s",shortcutLabel(iniGet(o.key,o.def)).c_str());
   else if (o.type==OT_SUBMENU) snprintf(out,n,">");
   else if (o.type==OT_STATUS) {
 #ifdef __SWITCH2__
@@ -2602,7 +2609,7 @@ static void optAdjust(const Opt &o, int dir) {
 
 static bool canResetOption(const Opt &option){
   return option.key&&option.def&&
-    (option.type==OT_CHOICE||option.type==OT_RANGE||option.type==OT_TEXT||option.type==OT_MULTI);
+    (option.type==OT_CHOICE||option.type==OT_RANGE||option.type==OT_TEXT||option.type==OT_MULTI||option.type==OT_SHORTCUT);
 }
 static bool resetOption(const Opt &option) {
   if(!canResetOption(option))return false;
@@ -2623,7 +2630,7 @@ static ui::Row optionRow(const Opt &option){
   }
   char value[256]; optValue(option,value,sizeof(value));
   row.value=value;
-  if(option.type==OT_TEXT||option.type==OT_MULTI) row.kind=ui::Row::Opens;
+  if(option.type==OT_TEXT||option.type==OT_MULTI||option.type==OT_SHORTCUT) row.kind=ui::Row::Opens;
   else if(option.type!=OT_STATUS) row.kind=ui::Row::Stepped;
   optValueVerdictColor(option,&row.valueColor);
   return row;
@@ -2632,7 +2639,7 @@ static ui::Row optionRow(const Opt &option){
 static std::vector<FootItem> optionHints(const Opt &option){
   std::vector<FootItem> hints;
   if(optEnabled(option)&&option.type!=OT_STATUS)
-    hints.push_back({"A",option.type==OT_SUBMENU?"Open":option.type==OT_TEXT||option.type==OT_MULTI?"Edit":
+    hints.push_back({"A",option.type==OT_SUBMENU?"Open":option.type==OT_TEXT||option.type==OT_MULTI||option.type==OT_SHORTCUT?"Edit":
                          isSwitchOption(option)?"Change":"Select"});
   hints.push_back({"X","Info"});
   if(canResetOption(option)) hints.push_back({"Y","Reset"});
@@ -2727,6 +2734,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"switch-swap-shoulders","Controls","Swaps L/R with ZL/ZR for Vita buttons, the rear preset and the touch modifier. Custom touch mappings use physical buttons."},
   {"switch-rear-touch","Touch controls","Sends your touches to the rear panel while you hold the chosen button, from one press to the next, or to both panels together. Not used with the rear preset."},
   {"switch-touch-mode","Touch controls","Rear preset maps L2/R2 and L3/R3 to the four rear corners. Custom assigns physical buttons to precise front or rear touch points. Mapped buttons replace their normal Vita button input. The rear preset is inactive in PS TV mode."},
+  {"switch-pointer-shortcut","Touch controls","Hold these buttons together for half a second in a game to turn the virtual mouse on or off. The left stick moves it, and A, B or ZR taps. The quick menu has it too."},
   {"switch-touch-bindings","Touch controls","Configure up to eight touch points. Hold a mapped button to keep touching that position, or give the point a swipe direction to slide from it at each press. The same button can press several points, including both panels. Set a point to Unassigned to disable it."},
   {"switch-button-a","Controls","Chooses which Vita face button is produced by Nintendo Switch A."},
   {"switch-button-b","Controls","Chooses which Vita face button is produced by Nintendo Switch B."},
@@ -3266,6 +3274,78 @@ static void editTouchPoints(const char *ctx){
   }
 }
 
+// The buttons held now, as bits of touch_mapping::Button
+static uint32_t heldButtons(){
+  using touch_mapping::Button;
+  static constexpr std::pair<SDL_GameControllerButton,Button> BUTTONS[]={
+    {BTN_CONFIRM,Button::A},{BTN_CANCEL,Button::B},{BTN_X,Button::X},{BTN_Y,Button::Y},
+    {SDL_CONTROLLER_BUTTON_LEFTSHOULDER,Button::L},{SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,Button::R},
+    {SDL_CONTROLLER_BUTTON_LEFTSTICK,Button::StickL},{SDL_CONTROLLER_BUTTON_RIGHTSTICK,Button::StickR},
+    {SDL_CONTROLLER_BUTTON_DPAD_UP,Button::Up},{SDL_CONTROLLER_BUTTON_DPAD_DOWN,Button::Down},
+    {SDL_CONTROLLER_BUTTON_DPAD_LEFT,Button::Left},{SDL_CONTROLLER_BUTTON_DPAD_RIGHT,Button::Right},
+    {SDL_CONTROLLER_BUTTON_START,Button::Plus},{SDL_CONTROLLER_BUTTON_BACK,Button::Minus},
+  };
+  uint32_t held=0;
+  if(!g_pad) return held;
+  for(const auto &[button,bit]:BUTTONS) if(SDL_GameControllerGetButton(g_pad,button)) held|=touch_mapping::button_bit(bit);
+  if(SDL_GameControllerGetAxis(g_pad,SDL_CONTROLLER_AXIS_TRIGGERLEFT)>18000) held|=touch_mapping::button_bit(Button::ZL);
+  if(SDL_GameControllerGetAxis(g_pad,SDL_CONTROLLER_AXIS_TRIGGERRIGHT)>18000) held|=touch_mapping::button_bit(Button::ZR);
+  return held;
+}
+
+// Asks for a shortcut's buttons. None after a while without a press: every button can be one of them.
+static uint32_t pickShortcut(const char *title){
+  constexpr float inset=36,buttonHeight=56;
+  constexpr int textSize=20;
+  constexpr Uint32 patience=6000;
+  const float width=ui::PopupWidth(680);
+  auto lines=ui::Wrap(tr("Hold the buttons you want together, then let go."),width-inset*2,textSize);
+  lines.push_back(tr("Press nothing to cancel."));
+  const float textHeight=lines.size()*ui::LineHeight(textSize),height=78+textHeight+104+buttonHeight+30;
+  const SDL_FRect box=ui::PopupRect(width,height);
+  const SDL_FRect chosen{box.x+inset,box.y+78+textHeight+18,width-inset*2,68};
+  const SDL_FRect cancel{box.x+(width-240)/2,box.y+height-buttonHeight-26,240,buttonHeight};
+  touch_mapping::ShortcutPick pick;
+  Uint32 lastHeld=SDL_GetTicks();
+  while(beginUiFrame()){
+    SDL_Event event;
+    while(pollUiEvent(event)){
+      int x=0,y=0;
+      if(touchFeed(event,&x,&y)==TOUCH_TAP&&ui::Contains(cancel,(float)x,(float)y)) return 0;
+    }
+    const uint32_t held=heldButtons();
+    if(pick.update(held)) return pick.buttons;
+    if(held) lastHeld=SDL_GetTicks();
+    else if(SDL_GetTicks()-lastHeld>patience) return 0;
+    g_page();
+    ui::Popup(width,height);
+    ui::Line({box.x+inset,box.y+22,width-inset*2,40},tr(title),25,ui::INK,0,true,true);
+    for(size_t line=0;line<lines.size();line++)
+      ui::Line({box.x+inset,box.y+70+line*ui::LineHeight(textSize),width-inset*2,ui::LineHeight(textSize)},lines[line],textSize,ui::SOFT,0);
+    if(pick.refused()) ui::Line(chosen,tr("L + R + Plus opens the quick menu."),textSize,ui::INK,0,true);
+    else if(pick.buttons) ui::Line(chosen,touch_mapping::shortcut_label(pick.buttons,LauncherLocalization::Translate),32,ui::ACCENT,0,true,true);
+    ui::Button(cancel,tr("Cancel"),false);
+    drawFooterHints({});
+    presentUi();waitForNextFrame(true);
+  }
+  return 0;
+}
+
+static void chooseShortcut(const Opt &option,const SDL_FRect &row){
+  const std::string current=touch_mapping::serialize_shortcut(touch_mapping::parse_shortcut(iniGet(option.key,option.def)));
+  std::vector<std::string> values{"off",option.def};
+  if(std::find(values.begin(),values.end(),current)==values.end()) values.push_back(current);
+  std::vector<std::string> names;
+  for(const std::string &value:values) names.push_back(shortcutLabel(value));
+  names.push_back(tr("Other buttons"));
+  std::vector<const char*> labels;
+  for(const std::string &name:names) labels.push_back(name.c_str());
+  const int choice=dropdown(row,labels.data(),(int)labels.size(),(int)(std::find(values.begin(),values.end(),current)-values.begin()));
+  if(choice>=0&&choice<(int)values.size()) iniSet(option.key,values[choice].c_str());
+  else if(choice>=0)
+    if(const uint32_t buttons=pickShortcut(option.label)) iniSet(option.key,touch_mapping::serialize_shortcut(buttons).c_str());
+}
+
 static int s_setSel[2][SCR_COUNT]{};   // per-screen position, remembered across re-entry
 // Whether LSFG 4 runs: a Lossless.dll that still has half precision is older, and runs LSFG 3.1 instead.
 // LSFG 4 has no lighter shaders, so Performance mode does nothing for it.
@@ -3340,6 +3420,7 @@ static void runSettings(int scr,const char *ctx) {
         if(o.type==OT_SUBMENU) runSettings(o.sub,ctx);
         else if(o.type==OT_MULTI) moduleListPicker(o);
         else if(o.type==OT_TEXT) editTouchPoints(ctx);
+        else if(o.type==OT_SHORTCUT) chooseShortcut(o,list.RowRect(sel));
         else optActivate(o,list.RowRect(sel));
         if(railLeaving()) return;
       }

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace touch_mapping {
 
@@ -223,6 +224,91 @@ public:
         }
         pressed_before = pressed;
     }
+};
+
+// A shortcut: the buttons that do something once they alone are held together for a moment. It is
+// saved as "ls+rs" ("off" for none), and is a bit for each Button here.
+constexpr uint64_t shortcut_hold_ns = 500'000'000;
+
+constexpr uint32_t button_bit(Button button) { return 1u << static_cast<unsigned>(button); }
+// The in-game menu's own
+constexpr uint32_t menu_shortcut = button_bit(Button::L) | button_bit(Button::R) | button_bit(Button::Plus);
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(Button::Count)> shortcut_labels = {
+    "", "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "L3", "R3", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Plus", "Minus"
+};
+
+inline uint32_t parse_shortcut(std::string_view text) {
+    uint32_t buttons = 0;
+    while (!text.empty()) {
+        const size_t end = text.find('+');
+        const auto name = std::find(button_names.begin() + 1, button_names.end(), text.substr(0, end));
+        if (name == button_names.end())
+            return 0;
+        buttons |= 1u << (name - button_names.begin());
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+    }
+    return buttons;
+}
+
+template <typename Name>
+inline std::string join_shortcut(uint32_t buttons, std::string_view separator, Name name) {
+    std::string text;
+    for (size_t i = 1; i < button_names.size(); ++i) {
+        if (!(buttons & (1u << i)))
+            continue;
+        if (!text.empty())
+            text += separator;
+        text += name(i);
+    }
+    return text;
+}
+
+inline std::string serialize_shortcut(uint32_t buttons) {
+    return buttons ? join_shortcut(buttons, "+", [](size_t i) { return button_names[i]; }) : "off";
+}
+
+// "L3 + R3", with the D-pad's in the player's language
+template <typename Translate>
+inline std::string shortcut_label(uint32_t buttons, Translate translate) {
+    return join_shortcut(buttons, " + ", [&](size_t i) { return translate(shortcut_labels[i]); });
+}
+
+// Whether a shortcut has just been held for long enough
+class ShortcutHold {
+    bool holding = false;
+    uint64_t start = 0;
+
+public:
+    bool update(bool held, uint64_t now_ns) {
+        if (held && !std::exchange(holding, true))
+            start = now_ns;
+        holding = held && now_ns - start < shortcut_hold_ns;
+        return held && !holding;
+    }
+};
+
+// A new shortcut: the buttons that are held together, taken once all of them are let go of
+class ShortcutPick {
+    bool ready = false; // what opened the question is no longer held
+    bool pressed = false;
+
+public:
+    uint32_t buttons = 0;
+
+    bool update(uint32_t held) {
+        if (!ready) {
+            ready = held == 0;
+            return false;
+        }
+        if (held) {
+            buttons = (pressed ? buttons : 0) | held;
+            pressed = true;
+            return false;
+        }
+        return std::exchange(pressed, false) && buttons != menu_shortcut;
+    }
+    bool refused() const { return !pressed && buttons == menu_shortcut; }
 };
 
 } // namespace touch_mapping
